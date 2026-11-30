@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,8 +30,15 @@ func ValidatePingBatch(p model.NetworkPingBatchTaskPayload) error {
 	case len(p.Targets) == 0 || len(p.Targets) > model.PingBatchMaxTargets:
 		return invalid("targets must contain 1 to 64 entries")
 	}
+	if p.CanaryPort != 0 && (p.Mode != model.PingBatchModeTCP || !p.DetectInterception || p.CanaryPort < 1 || p.CanaryPort > 65535) {
+		return invalid("canary_port is only valid for tcp batches with detect_interception")
+	}
+	perTarget := p.Count * (p.IntervalMS + p.TimeoutMS)
+	if p.DetectInterception {
+		perTarget += p.TimeoutMS
+	}
 	waves := (len(p.Targets) + model.PingBatchConcurrency - 1) / model.PingBatchConcurrency
-	if waves*p.Count*(p.IntervalMS+p.TimeoutMS) > model.PingBatchMaxDurationMS {
+	if waves*perTarget > model.PingBatchMaxDurationMS {
 		return invalid("batch would exceed the diagnostic time budget")
 	}
 	seen := make(map[string]bool, len(p.Targets))
@@ -48,6 +56,9 @@ func ValidatePingBatch(p model.NetworkPingBatchTaskPayload) error {
 		}
 		if p.Mode == model.PingBatchModeTCP && (target.Port < 1 || target.Port > 65535) {
 			return invalid("port is out of range")
+		}
+		if p.CanaryPort != 0 && target.Port == p.CanaryPort {
+			return invalid("canary_port must differ from every target port")
 		}
 	}
 	return nil
@@ -102,6 +113,12 @@ func measureBatchTarget(ctx context.Context, resolver Resolver, open transportFa
 		item.MinRTTMS, item.AvgRTTMS, item.MaxRTTMS = ping.MinRTTMS, ping.AvgRTTMS, ping.MaxRTTMS
 		if err != nil {
 			item.Code, item.Error = CodeOf(err), err.Error()
+			return
+		}
+		if p.DetectInterception && ping.Received > 0 {
+			if ip, parseErr := netip.ParseAddr(ping.ResolvedIP); parseErr == nil {
+				item.Intercepted = echoAnsweredAtTTL1(ctx, open, ip, p.TimeoutMS)
+			}
 		}
 		return
 	}
@@ -133,6 +150,44 @@ func measureBatchTarget(ctx context.Context, resolver Resolver, open transportFa
 		}
 	}
 	summarizeBatchItem(item, rtts)
+	if p.DetectInterception && p.CanaryPort > 0 && item.Received > 0 && ctx.Err() == nil {
+		dialCtx, cancel := context.WithTimeout(ctx, time.Duration(p.TimeoutMS)*time.Millisecond)
+		conn, err := dialer.DialContext(dialCtx, "tcp", net.JoinHostPort(ip.String(), strconv.Itoa(p.CanaryPort)))
+		cancel()
+		if err == nil {
+			_ = conn.Close()
+			item.Intercepted = true
+		}
+	}
+}
+
+// echoAnsweredAtTTL1 sends one echo request that expires at the first router.
+// A remote public host can never answer it; an echo reply from the target
+// means something on this host or its first hop answers on the target's
+// behalf, such as a TUN-mode or transparent proxy.
+func echoAnsweredAtTTL1(ctx context.Context, open transportFactory, ip netip.Addr, timeoutMS int) bool {
+	transport, err := open(ip.Is6())
+	if err != nil {
+		return false
+	}
+	defer transport.Close()
+	id, seq := randomID(), 1
+	if err := transport.SendEcho(ip, id, seq, 1, 56); err != nil {
+		return false
+	}
+	deadline := time.Now().Add(time.Duration(timeoutMS) * time.Millisecond)
+	if until, ok := ctx.Deadline(); ok && until.Before(deadline) {
+		deadline = until
+	}
+	for {
+		got, _, err := transport.Receive(deadline)
+		if err != nil {
+			return false
+		}
+		if got.kind == replyEcho && got.from == ip && got.id == id && got.seq == seq {
+			return true
+		}
+	}
 }
 
 func summarizeBatchItem(item *model.NetworkPingBatchItem, rtts []float64) {
