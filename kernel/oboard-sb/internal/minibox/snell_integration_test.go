@@ -357,7 +357,9 @@ func testSnellUDPAccounting(t *testing.T, f *branchDNSFixture, tr *RateLimitTrac
 		t.Fatal(err)
 	}
 	defer c.Close()
-	counters := tr.stateForKey("user:" + entry.AuthUser).currentConfig().counters
+	state := tr.stateForKey("user:" + entry.AuthUser)
+	waitSnellTCPRelaysClosed(t, tr, state.key)
+	counters := state.currentConfig().counters
 	up, down := counters.upload.Load(), counters.download.Load()
 	for _, pc := range echoes {
 		payload := []byte("snell-udp-payload")
@@ -372,5 +374,26 @@ func testSnellUDPAccounting(t *testing.T, f *branchDNSFixture, tr *RateLimitTrac
 	}
 	if counters.upload.Load()-up != 34 || counters.download.Load()-down != 34 {
 		t.Fatalf("UDP payload billing differs: up=%d down=%d", counters.upload.Load()-up, counters.download.Load()-down)
+	}
+}
+
+// waitSnellTCPRelaysClosed waits until earlier TCP relays for a user have
+// closed. A banner client reads part of the reply and hangs up, and the
+// server side may still be crediting the rest when the next check snapshots
+// the counters, so exact UDP billing must start from a drained baseline.
+func waitSnellTCPRelaysClosed(t *testing.T, tr *RateLimitTracker, key string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		tr.mu.RLock()
+		open := len(tr.active[key])
+		tr.mu.RUnlock()
+		if open == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d TCP relays still open for %s", open, key)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
