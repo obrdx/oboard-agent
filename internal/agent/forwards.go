@@ -416,6 +416,7 @@ func (r *Runner) applyResolvedForwards(rules []forwardRule, result *forwardApply
 	if err := r.applyRealmForwards(rules); err != nil {
 		return err
 	}
+	r.syncForwardTrafficAccounting(rules)
 	if result != nil {
 		result.Applied = len(rules)
 		result.RealmRules = len(rules)

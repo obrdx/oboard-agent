@@ -675,6 +675,25 @@ type PortForwardProbeResult struct {
 	CreatedAt     time.Time `json:"created_at"`
 }
 
+type PortForwardTrafficReportItem struct {
+	PortForwardID int64 `json:"port_forward_id"`
+	UploadBytes   int64 `json:"upload_bytes"`
+	DownloadBytes int64 `json:"download_bytes"`
+}
+
+type PortForwardTrafficReport struct {
+	ReportID  string                         `json:"report_id"`
+	SampledAt time.Time                      `json:"sampled_at"`
+	Items     []PortForwardTrafficReportItem `json:"items"`
+}
+
+type PortForwardTrafficReportResponse struct {
+	OK          bool    `json:"ok"`
+	ReportID    string  `json:"report_id,omitempty"`
+	Applied     bool    `json:"applied"`
+	RejectedIDs []int64 `json:"rejected_ids,omitempty"`
+}
+
 type PortForwardPlan struct {
 	Version int64         `json:"version"`
 	Rules   []PortForward `json:"rules"`
@@ -781,6 +800,8 @@ const AgentCapabilityStealth = "stealth_v1"
 const AgentCapabilityStealthActive = "stealth_active_v1"
 
 const AgentCapabilityTrafficPolicy = "traffic_policy_v1"
+
+const AgentCapabilityPortForwardTraffic = "port_forward_traffic_v1"
 
 // AgentCapabilityAuthorizationControl is advertised by Agents that verify and
 // apply signed authorization envelopes outside the task slot and confirm them

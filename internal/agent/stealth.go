@@ -491,6 +491,7 @@ var stateTopLevelFiles = []string{
 	sshInboundHostKey,
 	portForwardsCurrent,
 	portForwardsLastGood,
+	forwardTrafficStateFile,
 	realmConfigFile,
 	realmPIDFile,
 	realmLogFile,
@@ -910,6 +911,7 @@ func (r *Runner) disableStealthLocked(manager string) (result map[string]any, sw
 // their state files stop moving while the tree is copied. The desired state
 // is preserved; the restarted agent restores them.
 func (r *Runner) stopStealthManagedProcesses() error {
+	r.syncForwardTrafficAccounting(nil)
 	if err := stopManagedProcess(r.statePath(realmPIDFile)); err != nil {
 		return err
 	}

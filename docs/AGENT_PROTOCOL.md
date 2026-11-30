@@ -1736,6 +1736,39 @@ Request:
 
 Controller verifies the port forward source server is the authenticated server. Managed proxy-path derived forwards use synthetic IDs and must be included in Controller's desired plan before accepting probe results.
 
+### `POST /api/v1/agent/port-forward-traffic`
+
+Agent-authenticated (rate-limited, available over AgentLink and legacy HTTP). Agents advertising `port_forward_traffic_v1` install dedicated passive netfilter accounting rules (`table inet oboard_fwd_traffic` or neutral `net_fwd_acct` in security-process mode via `nft`, with `iptables`/`ip6tables` fallback) matching each active `realm` listen endpoint (excluding `lo` for non-loopback listeners), sample per-forward upload/download byte deltas every 30 seconds and before rule rebuilds, persist unacknowledged batches in `forward-traffic-state.json` (coalescing when offline without dropping bytes), and report each batch with a unique `report_id`.
+
+Request:
+
+```json
+{
+  "report_id": "4e6c7b20c60d4c918e7a5a68e2b54f01",
+  "sampled_at": "2026-11-30T12:00:00Z",
+  "items": [
+    {
+      "port_forward_id": 2,
+      "upload_bytes": 1048576,
+      "download_bytes": 4194304
+    }
+  ]
+}
+```
+
+Response:
+
+```json
+{
+  "ok": true,
+  "report_id": "4e6c7b20c60d4c918e7a5a68e2b54f01",
+  "applied": true,
+  "rejected_ids": []
+}
+```
+
+Controller enforces per-item server ownership (`403` for another server's forward), records deleted/unknown forward IDs in `rejected_ids` without failing valid items in the batch, deduplicates by `report_id`, accumulates counters in `port_forward_traffic`, and never advances `configuration_revision` or queues deployments.
+
 ### `POST /api/v1/agent/traffic-reports`
 
 Agent-authenticated. This is the current `/api/v1` traffic contract. Delta

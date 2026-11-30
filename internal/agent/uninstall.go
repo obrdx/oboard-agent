@@ -112,6 +112,7 @@ func prepareAgentUninstall(paths uninstallPaths) error {
 	if strings.TrimSpace(paths.StateDir) != "" {
 		_ = stopManagedProcess(filepath.Join(paths.StateDir, realmPIDFile))
 	}
+	cleanupAllForwardTrafficRules()
 	if strings.TrimSpace(paths.RealmPath) != "" {
 		_ = os.Remove(paths.RealmPath)
 	}

@@ -133,6 +133,13 @@ type Runner struct {
 	metricReportState           metricReportLocalState
 	metricReportStateLoaded     bool
 	metricReportWake            chan struct{}
+	forwardTrafficMu            sync.Mutex
+	forwardTrafficState         forwardTrafficLocalState
+	forwardTrafficStateLoaded   bool
+	forwardTrafficRules         []forwardTrafficRule
+	forwardTrafficRulesDigest   string
+	forwardTrafficWake          chan struct{}
+	forwardTrafficBackendOverride forwardTrafficBackend
 	connectionAudit             *connectionAuditAccumulator
 	connectionAuditCoreKnown    bool
 	connectionAuditCoreEnabled  bool
@@ -226,7 +233,7 @@ func New(cfg Config) *Runner {
 	if profile == StorageProfileAuto {
 		profile = detectStorageProfile(cfg.StateDir, StorageProfileAuto)
 	}
-	runner := &Runner{coreClient: unixHTTPClient(coreSocketOrDefault(cfg.CoreSocket)), lastForwardProbe: map[int64]time.Time{}, resources: resources, tuning: tuning, hostInfo: detectHostStaticInfo(), logDir: platformLogDir(), logMaintenanceEvery: logMaintenanceIntervalForProfile(profile), monitoringMode: "lightweight", metricReportWake: make(chan struct{}, 1), authorizationSyncWake: make(chan struct{}, 1), trafficReportWake: make(chan struct{}, 1), usersSyncWake: make(chan struct{}, 1), connectionAudit: newConnectionAuditAccumulator(cfg.ConnectionAuditEnabled, clock.Now), clock: clock}
+	runner := &Runner{coreClient: unixHTTPClient(coreSocketOrDefault(cfg.CoreSocket)), lastForwardProbe: map[int64]time.Time{}, resources: resources, tuning: tuning, hostInfo: detectHostStaticInfo(), logDir: platformLogDir(), logMaintenanceEvery: logMaintenanceIntervalForProfile(profile), monitoringMode: "lightweight", metricReportWake: make(chan struct{}, 1), forwardTrafficWake: make(chan struct{}, 1), authorizationSyncWake: make(chan struct{}, 1), trafficReportWake: make(chan struct{}, 1), usersSyncWake: make(chan struct{}, 1), connectionAudit: newConnectionAuditAccumulator(cfg.ConnectionAuditEnabled, clock.Now), clock: clock}
 	runner.client = &http.Client{Timeout: 20 * time.Second, Transport: runner.lowOverheadTransport()}
 	runner.storeConfig(cfg)
 	runner.refreshLogLevel()
@@ -987,6 +994,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 	r.startLogMaintenance(ctx)
 	r.startTrafficLoop(ctx)
+	r.startForwardTrafficLoop(ctx)
 	r.startAuthorizationSyncLoop(ctx)
 	r.startUsersSyncLoop(ctx)
 	r.startVPNGateLoop(ctx)
@@ -3743,7 +3751,8 @@ func (r *Runner) agentCapabilities(kernelCapabilities []string) []string {
 		model.AgentCapabilityRuntimeUsers,
 		"runtime_users_snell_psk_control_v1",
 		model.AgentCapabilityStealth, model.RuntimeSecurityCapability, model.ProxyDSCPCapability,
-		model.AgentCapabilityLocalPolicyRemote)
+		model.AgentCapabilityLocalPolicyRemote,
+		model.AgentCapabilityPortForwardTraffic)
 	capabilities = append(capabilities, networkDiagnosticCapabilities()...)
 	for _, capability := range kernelCapabilities {
 		if capability == "account_activity_local_v1" {
