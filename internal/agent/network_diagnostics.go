@@ -16,7 +16,7 @@ import (
 
 func isNetworkDiagnosticTask(taskType string) bool {
 	switch taskType {
-	case model.AgentTaskTypeNetworkPing, model.AgentTaskTypeNetworkTrace, model.AgentTaskTypeNetworkTCP, model.AgentTaskTypeNetworkDNS, model.AgentTaskTypeNetworkHTTP, model.AgentTaskTypeGoogleRegion, model.AgentTaskTypeLANRequest:
+	case model.AgentTaskTypeNetworkPing, model.AgentTaskTypeNetworkPingBatch, model.AgentTaskTypeNetworkTrace, model.AgentTaskTypeNetworkTCP, model.AgentTaskTypeNetworkDNS, model.AgentTaskTypeNetworkHTTP, model.AgentTaskTypeGoogleRegion, model.AgentTaskTypeLANRequest:
 		return true
 	default:
 		return false
@@ -86,11 +86,14 @@ func (r *Runner) diagnosticNow() time.Time {
 func (r *Runner) executeNetworkDiagnosticTask(task model.AgentTask) (string, string) {
 	var envelope model.NetworkDiagnosticEnvelope
 	decoded := json.Unmarshal([]byte(task.PayloadJSON), &envelope) == nil
-	if decoded && envelope.Origin == model.NetworkDiagnosticOriginMonitor && task.Type != model.AgentTaskTypeNetworkTrace && task.Type != model.AgentTaskTypeGoogleRegion && task.Type != model.AgentTaskTypeNetworkTCP {
-		return diagnosticFailure(model.NetworkDiagnosticCodeInvalidInput, "monitor origin is restricted to route traces, TCP probes and Google region probes")
+	if decoded && envelope.Origin == model.NetworkDiagnosticOriginMonitor && task.Type != model.AgentTaskTypeNetworkTrace && task.Type != model.AgentTaskTypeGoogleRegion && task.Type != model.AgentTaskTypeNetworkTCP && task.Type != model.AgentTaskTypeNetworkPingBatch {
+		return diagnosticFailure(model.NetworkDiagnosticCodeInvalidInput, "monitor origin is restricted to route traces, TCP probes, batch pings and Google region probes")
 	}
 	if task.Type == model.AgentTaskTypeLANRequest && (!decoded || envelope.Origin != model.NetworkDiagnosticOriginPlugin) {
 		return diagnosticFailure(model.NetworkDiagnosticCodeInvalidInput, "LAN requests require the plugin origin")
+	}
+	if task.Type == model.AgentTaskTypeNetworkPingBatch && (!decoded || envelope.Origin != model.NetworkDiagnosticOriginMonitor) {
+		return diagnosticFailure(model.NetworkDiagnosticCodeInvalidInput, "batch pings require the monitor origin")
 	}
 	if task.Type == model.AgentTaskTypeGoogleRegion && (!decoded || envelope.Origin != model.NetworkDiagnosticOriginMonitor) {
 		return diagnosticFailure(model.NetworkDiagnosticCodeInvalidInput, "Google region probes require the monitor origin")
@@ -117,6 +120,15 @@ func (r *Runner) executeNetworkDiagnosticTask(task model.AgentTask) (string, str
 			return status, failure
 		}
 		result, err = netdiag.Ping(ctx, resolver, netdiag.OpenRawTransport, payload)
+	case model.AgentTaskTypeNetworkPingBatch:
+		var payload model.NetworkPingBatchTaskPayload
+		if decodeErr := decodeDiagnosticPayload(task.PayloadJSON, &payload); decodeErr != nil {
+			return diagnosticFailure(model.NetworkDiagnosticCodeInvalidInput, "malformed batch ping payload")
+		}
+		if status, failure, ok := r.validateDiagnosticEnvelope(payload.NetworkDiagnosticEnvelope); !ok {
+			return status, failure
+		}
+		result, err = netdiag.PingBatch(ctx, resolver, netdiag.OpenRawTransport, dialer, payload)
 	case model.AgentTaskTypeNetworkTrace:
 		var payload model.NetworkTraceTaskPayload
 		if decodeErr := decodeDiagnosticPayload(task.PayloadJSON, &payload); decodeErr != nil {
