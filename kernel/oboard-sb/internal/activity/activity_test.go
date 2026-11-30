@@ -3,7 +3,9 @@ package activity
 import (
 	"math"
 	"net/netip"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func identity(source string) Identity { return Bind(1, 2, 3, netip.MustParseAddr(source)) }
@@ -112,6 +114,24 @@ func TestGroupNormalization(t *testing.T) {
 		if identity(ip).Source.IsValid() {
 			t.Fatal("relay/private source accepted", ip)
 		}
+	}
+}
+
+func TestActiveConnectionPeakTracking(t *testing.T) {
+	var c Collector
+	c.SetEnabled(true)
+	id := identity("198.51.100.7")
+	var cache atomic.Pointer[BucketCache]
+	c.RecordFastWithConns(&cache, id, 120, 128, 0, 3)
+	c.RecordFastWithConns(&cache, id, 125, 0, 256, 11)
+	c.RecordFastWithConns(&cache, id, 130, 64, 0, 5)
+	snap := c.Snapshot(179)
+	if len(snap.Buckets) != 1 || snap.Buckets[0].ActiveConnections != 11 {
+		t.Fatalf("expected active connection peak 11, got %+v", snap.Buckets)
+	}
+	report := c.Read(time.Unix(240, 0), "kernel")
+	if report == nil || len(report.Items) != 1 || report.Items[0].ActiveConnections != 11 {
+		t.Fatalf("wire active_connections mismatch: %+v", report)
 	}
 }
 

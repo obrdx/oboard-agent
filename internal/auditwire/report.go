@@ -5,13 +5,14 @@ const MaxPendingBytes = 16 << 20
 const MaxPending = 256
 
 type Item struct {
-	UserID        int64  `json:"user_id"`
-	InboundID     int64  `json:"inbound_id"`
-	PathID        int64  `json:"path_id"`
-	SourcePrefix  string `json:"source_prefix"`
-	ActivityBits  uint16 `json:"activity_bits"`
-	UploadBytes   uint64 `json:"upload_bytes"`
-	DownloadBytes uint64 `json:"download_bytes"`
+	UserID            int64  `json:"user_id"`
+	InboundID         int64  `json:"inbound_id"`
+	PathID            int64  `json:"path_id"`
+	SourcePrefix      string `json:"source_prefix"`
+	ActivityBits      uint16 `json:"activity_bits"`
+	UploadBytes       uint64 `json:"upload_bytes"`
+	DownloadBytes     uint64 `json:"download_bytes"`
+	ActiveConnections uint32 `json:"active_connections,omitempty"`
 }
 type Report struct {
 	CollectorBootID      string `json:"collector_boot_id"`

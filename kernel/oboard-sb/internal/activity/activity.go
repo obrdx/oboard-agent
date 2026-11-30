@@ -40,10 +40,12 @@ type Bucket struct {
 	MinuteUnix                 int64
 	ActivityBits               uint16
 	UploadBytes, DownloadBytes uint64
+	ActiveConnections          uint32
 }
 
 type counters struct {
 	bits     atomic.Uint32
+	maxConns atomic.Uint32
 	upload   atomic.Uint64
 	download atomic.Uint64
 }
@@ -153,17 +155,35 @@ func atomicOrBit(dst *atomic.Uint32, bit uint32) {
 	}
 }
 
+func atomicMaxUint32(dst *atomic.Uint32, v uint32) {
+	if v == 0 || v <= dst.Load() {
+		return
+	}
+	for {
+		old := dst.Load()
+		if v <= old || dst.CompareAndSwap(old, v) {
+			return
+		}
+	}
+}
+
 // Record marks only the actual payload's five-second event-time slice. Byte
 // counters saturate; capacity loss is explicit. Old/backward time is not moved
 // into a current bucket. No connection lifetime interpolation is performed.
 func (c *Collector) Record(id Identity, unix int64, upload, download uint64) {
-	c.RecordFast(nil, id, unix, upload, download)
+	c.RecordFastWithConns(nil, id, unix, upload, download, 0)
 }
 
 // RecordFast updates the cached minute bucket with atomic operations when the
 // connection stays inside the same active minute and collector epoch, avoiding
 // the global mutex and map lookups on the packet hot path.
 func (c *Collector) RecordFast(cache *atomic.Pointer[BucketCache], id Identity, unix int64, upload, download uint64) {
+	c.RecordFastWithConns(cache, id, unix, upload, download, 0)
+}
+
+// RecordFastWithConns is like RecordFast and also records the monotonic peak of
+// concurrent connections observed on payload-bearing traffic in the minute.
+func (c *Collector) RecordFastWithConns(cache *atomic.Pointer[BucketCache], id Identity, unix int64, upload, download uint64, activeConns uint32) {
 	if id.UserID <= 0 || (upload == 0 && download == 0) || !c.enabledFlag.Load() {
 		return
 	}
@@ -173,6 +193,7 @@ func (c *Collector) RecordFast(cache *atomic.Pointer[BucketCache], id Identity, 
 			atomicOrBit(&cached.b.bits, 1<<uint((unix-at)/5))
 			atomicAddSat(&cached.b.upload, upload)
 			atomicAddSat(&cached.b.download, download)
+			atomicMaxUint32(&cached.b.maxConns, activeConns)
 			return
 		}
 	}
@@ -239,6 +260,7 @@ func (c *Collector) RecordFast(cache *atomic.Pointer[BucketCache], id Identity, 
 	atomicOrBit(&b.bits, 1<<uint((unix-at)/5))
 	atomicAddSat(&b.upload, upload)
 	atomicAddSat(&b.download, download)
+	atomicMaxUint32(&b.maxConns, activeConns)
 }
 
 // Snapshot is non-destructive. Its caller must not sum repeated snapshots.
@@ -260,11 +282,12 @@ func (c *Collector) Snapshot(unix int64) Snapshot {
 		out.UnknownSourceUpdates = add(out.UnknownSourceUpdates, s.unknown)
 		for id, b := range s.buckets {
 			out.Buckets = append(out.Buckets, Bucket{
-				Identity:      id,
-				MinuteUnix:    s.at,
-				ActivityBits:  uint16(b.bits.Load()),
-				UploadBytes:   b.upload.Load(),
-				DownloadBytes: b.download.Load(),
+				Identity:          id,
+				MinuteUnix:        s.at,
+				ActivityBits:      uint16(b.bits.Load()),
+				UploadBytes:       b.upload.Load(),
+				DownloadBytes:     b.download.Load(),
+				ActiveConnections: b.maxConns.Load(),
 			})
 		}
 	}

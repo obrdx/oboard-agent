@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"strings"
 	"sync"
@@ -86,6 +87,7 @@ type runtimeState struct {
 	user          string
 	inbound       string
 	config        atomic.Pointer[runtimeConfig]
+	activeConns   atomic.Int64
 	periodMu      sync.Mutex
 	usage         *runtimeUserUsage
 	now           func() time.Time
@@ -864,7 +866,13 @@ func (c *trackedConn) addTraffic(upload, download int64) {
 		return
 	}
 	if c.tracker != nil && c.tracker.auditEnabled.Load() && c.admitted && c.state.currentConfig().policy.Billable && upload >= 0 && download >= 0 {
-		c.tracker.activity.RecordFast(&c.activityCache, c.activityIdentity, c.tracker.timeNow().Unix(), uint64(upload), uint64(download))
+		conns := c.state.activeConns.Load()
+		if conns < 0 {
+			conns = 0
+		} else if conns > math.MaxUint32 {
+			conns = math.MaxUint32
+		}
+		c.tracker.activity.RecordFastWithConns(&c.activityCache, c.activityIdentity, c.tracker.timeNow().Unix(), uint64(upload), uint64(download), uint32(conns))
 	}
 	c.state.addTraffic(upload, download)
 	if c.tracker != nil && c.auditHandle != nil {
@@ -992,7 +1000,13 @@ func (c *trackedPacketConn) addTraffic(upload, download int64) {
 		return
 	}
 	if c.tracker != nil && c.tracker.auditEnabled.Load() && c.admitted && c.state.currentConfig().policy.Billable && upload >= 0 && download >= 0 {
-		c.tracker.activity.RecordFast(&c.activityCache, c.activityIdentity, c.tracker.timeNow().Unix(), uint64(upload), uint64(download))
+		conns := c.state.activeConns.Load()
+		if conns < 0 {
+			conns = 0
+		} else if conns > math.MaxUint32 {
+			conns = math.MaxUint32
+		}
+		c.tracker.activity.RecordFastWithConns(&c.activityCache, c.activityIdentity, c.tracker.timeNow().Unix(), uint64(upload), uint64(download), uint32(conns))
 	}
 	c.state.addTraffic(upload, download)
 	if c.tracker != nil && c.auditHandle != nil {
@@ -1260,6 +1274,9 @@ func (t *RateLimitTracker) registerConn(key string, c *trackedConn) {
 		t.byCredential[credential][c] = struct{}{}
 	}
 	t.mu.Unlock()
+	if c.state != nil {
+		c.state.activeConns.Add(1)
+	}
 	active := t.activeTCP.Add(1)
 	if t.socketGovernor != nil {
 		t.socketGovernor.ObserveConnections(active)
@@ -1282,6 +1299,11 @@ func (t *RateLimitTracker) unregisterConn(key string, c *trackedConn) {
 		}
 	}
 	t.mu.Unlock()
+	if c.state != nil {
+		if n := c.state.activeConns.Add(-1); n < 0 {
+			c.state.activeConns.Store(0)
+		}
+	}
 	active := t.activeTCP.Add(-1)
 	if active < 0 {
 		t.activeTCP.Store(0)
@@ -1311,6 +1333,9 @@ func (t *RateLimitTracker) registerPacketConn(key string, c *trackedPacketConn) 
 		t.byCredentialPacket[credential][c] = struct{}{}
 	}
 	t.mu.Unlock()
+	if c.state != nil {
+		c.state.activeConns.Add(1)
+	}
 	if c.deny() {
 		_ = c.Close()
 	}
@@ -1329,6 +1354,11 @@ func (t *RateLimitTracker) unregisterPacketConn(key string, c *trackedPacketConn
 		}
 	}
 	t.mu.Unlock()
+	if c.state != nil {
+		if n := c.state.activeConns.Add(-1); n < 0 {
+			c.state.activeConns.Store(0)
+		}
+	}
 }
 
 // closeActive closes every connection routed for one inbound user key.

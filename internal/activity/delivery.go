@@ -24,6 +24,7 @@ type rawBucketSnapshot struct {
 	bits     uint16
 	upload   uint64
 	download uint64
+	maxConns uint32
 }
 
 // Read freezes one completed minute after a one-minute lateness allowance.
@@ -113,6 +114,7 @@ func (c *Collector) Read(now time.Time, stream string) *auditwire.Report {
 					bits:     uint16(b.bits.Load()),
 					upload:   b.upload.Load(),
 					download: b.download.Load(),
+					maxConns: b.maxConns.Load(),
 				})
 			}
 		}
@@ -133,13 +135,14 @@ func (c *Collector) Read(now time.Time, stream string) *auditwire.Report {
 				r.DroppedUpdates = add(r.DroppedUpdates, 1)
 			}
 			r.Items = append(r.Items, auditwire.Item{
-				UserID:        entry.id.UserID,
-				InboundID:     entry.id.InboundID,
-				PathID:        entry.id.PathID,
-				SourcePrefix:  entry.id.Source.String(),
-				ActivityBits:  entry.bits,
-				UploadBytes:   up,
-				DownloadBytes: down,
+				UserID:            entry.id.UserID,
+				InboundID:         entry.id.InboundID,
+				PathID:            entry.id.PathID,
+				SourcePrefix:      entry.id.Source.String(),
+				ActivityBits:      entry.bits,
+				UploadBytes:       up,
+				DownloadBytes:     down,
+				ActiveConnections: entry.maxConns,
 			})
 		}
 		sort.Slice(r.Items, func(i, j int) bool {

@@ -120,6 +120,7 @@ type connectionAuditAccumulator struct {
 	collection       atomic.Pointer[auditwire.CollectionPolicy]
 	activityNow      func() time.Time
 	mu               sync.Mutex
+	activeSSHByUser  map[int64]*atomic.Int64
 	buckets          map[string]*agentAuditBucket
 	activeByIdentity map[string]int64
 	generation       uint64
@@ -136,6 +137,7 @@ type connectionAuditSession struct {
 	activityOwner    *connectionAuditAccumulator
 	activityIdentity activity.Identity
 	activityCache    atomic.Pointer[activity.BucketCache]
+	sshActiveConns   *atomic.Int64
 	audit            *connectionAuditAccumulator
 	key              string
 	presenceKey      string
@@ -202,6 +204,18 @@ func (a *connectionAuditAccumulator) startSession(item connectionAuditSnapshotIt
 	source, _ := netip.ParseAddr(item.SourceIP)
 	session.activityOwner = a
 	session.activityIdentity = activity.Bind(item.UserID, item.InboundID, item.PathID, source)
+	a.mu.Lock()
+	if a.activeSSHByUser == nil {
+		a.activeSSHByUser = make(map[int64]*atomic.Int64)
+	}
+	counter := a.activeSSHByUser[item.UserID]
+	if counter == nil {
+		counter = &atomic.Int64{}
+		a.activeSSHByUser[item.UserID] = counter
+	}
+	counter.Add(1)
+	a.mu.Unlock()
+	session.sshActiveConns = counter
 	if !a.collection.Load().Allows(item.UserID, a.activityNow()) || strings.TrimSpace(item.SourceIP) == "" {
 		return session
 	}
@@ -283,7 +297,17 @@ func (s *connectionAuditSession) addTraffic(upload bool, bytes int64) {
 		} else {
 			down = uint64(bytes)
 		}
-		s.activityOwner.activity.RecordFast(&s.activityCache, s.activityIdentity, s.activityOwner.activityNow().Unix(), up, down)
+		var conns uint32
+		if s.sshActiveConns != nil {
+			if n := s.sshActiveConns.Load(); n > 0 {
+				if n > 0xffffffff {
+					conns = 0xffffffff
+				} else {
+					conns = uint32(n)
+				}
+			}
+		}
+		s.activityOwner.activity.RecordFastWithConns(&s.activityCache, s.activityIdentity, s.activityOwner.activityNow().Unix(), up, down, conns)
 	}
 	if s == nil || s.audit == nil || s.key == "" || bytes <= 0 || !s.audit.collection.Load().Allows(s.activityIdentity.UserID, s.audit.activityNow()) {
 		return
@@ -321,11 +345,18 @@ func (s *connectionAuditSession) addTraffic(upload bool, bytes int64) {
 }
 
 func (s *connectionAuditSession) finish() {
-	if s == nil || s.audit == nil || s.key == "" {
+	if s == nil {
 		return
 	}
 	s.once.Do(func() {
-		s.audit.endSession(s.key, s.presenceKey, s.started)
+		if s.sshActiveConns != nil {
+			if n := s.sshActiveConns.Add(-1); n < 0 {
+				s.sshActiveConns.Store(0)
+			}
+		}
+		if s.audit != nil && s.key != "" {
+			s.audit.endSession(s.key, s.presenceKey, s.started)
+		}
 	})
 }
 
