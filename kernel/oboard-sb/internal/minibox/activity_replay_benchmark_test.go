@@ -32,11 +32,11 @@ func BenchmarkActivityTrackedTransfer(b *testing.B) {
 			}
 			state := tracker.states["user:account"]
 			metadata := adapter.InboundContext{User: "account", Source: M.SocksaddrFromNetIP(netip.MustParseAddrPort("8.8.8.8:12345")), Destination: M.SocksaddrFromNetIP(netip.MustParseAddrPort("1.1.1.1:443"))}
-			auditKey := tracker.recordConnectionStart(state, metadata, nil, "tcp", true)
+			auditHandle := tracker.recordConnectionStart(state, metadata, nil, "tcp", true)
 			left, right := net.Pipe()
 			done := make(chan struct{})
 			go func() { defer close(done); _, _ = io.Copy(io.Discard, right) }()
-			conn := &trackedConn{ExtendedConn: bufio.NewExtendedConn(left), tracker: tracker, state: state, ctx: context.Background(), admitted: true, auditKey: auditKey, activityIdentity: activity.Bind(7, 11, 0, netip.MustParseAddr("8.8.8.8"))}
+			conn := &trackedConn{ExtendedConn: bufio.NewExtendedConn(left), tracker: tracker, state: state, ctx: context.Background(), admitted: true, auditHandle: auditHandle, activityIdentity: activity.Bind(7, 11, 0, netip.MustParseAddr("8.8.8.8"))}
 			defer func() { left.Close(); right.Close(); <-done }()
 			payload := make([]byte, 4096)
 			latencies := make([]int64, 0, b.N)

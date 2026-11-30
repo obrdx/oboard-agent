@@ -2,11 +2,12 @@ package agent
 
 import (
 	"context"
-	"github.com/OboardProject/oboard-agent/internal/auditwire"
 	"net/http"
 	"os"
 	"reflect"
 	"time"
+
+	"github.com/OboardProject/oboard-agent/internal/auditwire"
 )
 
 type auditCollectionPolicy = auditwire.CollectionPolicy
@@ -35,15 +36,15 @@ func (r *Runner) collectDiagnosticActivity(ctx context.Context) {
 	}
 }
 
-func (a *connectionAuditAccumulator) setCollectionPolicy(p auditCollectionPolicy) {
+func (a *connectionAuditAccumulator) setCollectionPolicy(p auditCollectionPolicy) bool {
 	if !p.Valid() {
-		return
+		return false
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	old := a.collection.Load()
 	if old != nil && (p.Revision < old.Revision || reflect.DeepEqual(*old, p)) {
-		return
+		return false
 	}
 	p.DiagnosticUserIDs = append([]int64(nil), p.DiagnosticUserIDs...)
 	a.collection.Store(&p)
@@ -54,7 +55,9 @@ func (a *connectionAuditAccumulator) setCollectionPolicy(p auditCollectionPolicy
 	a.presenceStates = nil
 	a.presenceEvents = nil
 	a.generation++
+	return true
 }
+
 func (r *Runner) setAuditCollectionPolicy(p *auditCollectionPolicy) {
 	if p == nil {
 		p = &auditCollectionPolicy{Mode: "light"}
@@ -76,14 +79,20 @@ func (r *Runner) setAuditCollectionPolicy(p *auditCollectionPolicy) {
 		resolved.DiagnosticUserIDs = nil
 		p = &resolved
 	}
+	r.auditPolicyMu.Lock()
+	defer r.auditPolicyMu.Unlock()
+	changed := true
 	if r.connectionAudit != nil {
 		old := r.connectionAudit.collection.Load()
 		if old != nil && p.Revision < old.Revision {
 			return
 		}
-		r.connectionAudit.setCollectionPolicy(*p)
+		changed = r.connectionAudit.setCollectionPolicy(*p)
 	}
-	if p.Mode == "light" {
+	if !changed && r.auditPolicySynced.Load() {
+		return
+	}
+	if changed && p.Mode == "light" {
 		r.connectionAuditMu.Lock()
 		r.connectionAuditState = connectionAuditLocalState{}
 		r.connectionAuditStateLoaded = false
@@ -92,5 +101,9 @@ func (r *Runner) setAuditCollectionPolicy(p *auditCollectionPolicy) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	_ = r.activityLocal(ctx, http.MethodPost, "/activity/config", p, nil)
+	if err := r.activityLocal(ctx, http.MethodPost, "/activity/config", p, nil); err == nil {
+		r.auditPolicySynced.Store(true)
+	} else {
+		r.auditPolicySynced.Store(false)
+	}
 }

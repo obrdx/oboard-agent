@@ -105,7 +105,7 @@ func TestLongLivedConnectionKeepsPayloadInsideAuditWindow(t *testing.T) {
 	tracker, state, metadata := newAuditWindowTracker(t, clock)
 
 	handle := tracker.recordConnectionStart(state, metadata, nil, "tcp")
-	if handle == "" {
+	if handle == nil {
 		t.Fatal("audit did not record the connection")
 	}
 	for window := 0; window < 3; window++ {

@@ -1187,6 +1187,16 @@ func sshInboundPolicyForUser(policies map[string]model.TrafficRuntimePolicy, use
 	return model.TrafficRuntimePolicy{}, false
 }
 
+func (m *sshInboundManager) hasActiveListeners() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	n := len(m.listeners)
+	m.mu.RUnlock()
+	return n > 0
+}
+
 func (m *sshInboundManager) start() error {
 	for _, inbound := range m.listeners {
 		listenIP := strings.TrimSpace(inbound.plan.ListenIP)

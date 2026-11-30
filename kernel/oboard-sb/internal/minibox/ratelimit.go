@@ -93,6 +93,8 @@ type runtimeState struct {
 
 type runtimeConfig struct {
 	policy       RuntimeUserLimit
+	periodEnd    time.Time
+	hasPeriodEnd bool
 	readLimiter  *rate.Limiter
 	writeLimiter *rate.Limiter
 	counters     *runtimeCounters
@@ -256,18 +258,22 @@ func (s *runtimeState) storePolicyLocked(policy RuntimeUserLimit, resetTraffic b
 		counters = current.counters
 	}
 	readLimiter, writeLimiter := newRuntimeLimiters(policy)
-	next := &runtimeConfig{policy: policy, readLimiter: readLimiter, writeLimiter: writeLimiter, counters: counters}
+	var periodEnd time.Time
+	hasPeriodEnd := false
+	if policy.PeriodEnd != "" {
+		if parsed, err := time.Parse(time.RFC3339Nano, policy.PeriodEnd); err == nil {
+			periodEnd = parsed
+			hasPeriodEnd = true
+		}
+	}
+	next := &runtimeConfig{policy: policy, periodEnd: periodEnd, hasPeriodEnd: hasPeriodEnd, readLimiter: readLimiter, writeLimiter: writeLimiter, counters: counters}
 	s.config.Store(next)
 	return next
 }
 
 func (s *runtimeState) currentConfig() *runtimeConfig {
 	config := s.loadedConfig()
-	if config.policy.PeriodEnd == "" {
-		return config
-	}
-	end, err := time.Parse(time.RFC3339Nano, config.policy.PeriodEnd)
-	if err != nil || s.now().Before(end) {
+	if !config.hasPeriodEnd || s.now().Before(config.periodEnd) {
 		return config
 	}
 
@@ -276,7 +282,7 @@ func (s *runtimeState) currentConfig() *runtimeConfig {
 	config = s.loadedConfig()
 	policy := config.policy
 	previousPeriod := policy.PeriodKey
-	end, err = time.Parse(time.RFC3339Nano, policy.PeriodEnd)
+	end, err := time.Parse(time.RFC3339Nano, policy.PeriodEnd)
 	if err != nil || s.now().Before(end) {
 		return config
 	}
@@ -625,7 +631,7 @@ func (t *RateLimitTracker) RoutedConnection(ctx context.Context, conn net.Conn, 
 		return conn
 	}
 	admitted := !state.denied()
-	tracked := &trackedConn{ExtendedConn: bufio.NewExtendedConn(conn), ctx: ctx, tracker: t, state: state, identity: state.identity(), admitted: admitted, activityIdentity: activity.Bind(config.policy.UserID, config.policy.InboundID, config.policy.PathID, metadata.Source.Addr), auditKey: t.recordConnectionStart(state, metadata, outbound, "tcp", admitted)}
+	tracked := &trackedConn{ExtendedConn: bufio.NewExtendedConn(conn), ctx: ctx, tracker: t, state: state, identity: state.identity(), admitted: admitted, activityIdentity: activity.Bind(config.policy.UserID, config.policy.InboundID, config.policy.PathID, metadata.Source.Addr), auditHandle: t.recordConnectionStart(state, metadata, outbound, "tcp", admitted)}
 	t.registerConn(state.key, tracked)
 	if tracked.deny() {
 		_ = tracked.Close()
@@ -646,7 +652,7 @@ func (t *RateLimitTracker) RoutedPacketConnection(ctx context.Context, conn N.Pa
 		return conn
 	}
 	admitted := !state.denied()
-	tracked := &trackedPacketConn{PacketConn: conn, ctx: ctx, tracker: t, state: state, identity: state.identity(), admitted: admitted, activityIdentity: activity.Bind(config.policy.UserID, config.policy.InboundID, config.policy.PathID, metadata.Source.Addr), auditKey: t.recordConnectionStart(state, metadata, outbound, "udp", admitted)}
+	tracked := &trackedPacketConn{PacketConn: conn, ctx: ctx, tracker: t, state: state, identity: state.identity(), admitted: admitted, activityIdentity: activity.Bind(config.policy.UserID, config.policy.InboundID, config.policy.PathID, metadata.Source.Addr), auditHandle: t.recordConnectionStart(state, metadata, outbound, "udp", admitted)}
 	t.registerPacketConn(state.key, tracked)
 	if tracked.deny() {
 		_ = tracked.Close()
@@ -697,14 +703,15 @@ func AttachRuntimeTrackers(ctx context.Context, metadata RuntimeMetadata) *RateL
 
 type trackedConn struct {
 	activityIdentity activity.Identity
+	activityCache    atomic.Pointer[activity.BucketCache]
 	N.ExtendedConn
-	ctx      context.Context
-	tracker  *RateLimitTracker
-	state    *runtimeState
-	identity connectionIdentity
-	admitted bool
-	auditKey string
-	closed   atomic.Bool
+	ctx         context.Context
+	tracker     *RateLimitTracker
+	state       *runtimeState
+	identity    connectionIdentity
+	admitted    bool
+	auditHandle *connectionAuditHandle
+	closed      atomic.Bool
 }
 
 func (c *trackedConn) Read(p []byte) (int, error) {
@@ -857,17 +864,19 @@ func (c *trackedConn) addTraffic(upload, download int64) {
 		return
 	}
 	if c.tracker != nil && c.tracker.auditEnabled.Load() && c.admitted && c.state.currentConfig().policy.Billable && upload >= 0 && download >= 0 {
-		c.tracker.activity.Record(c.activityIdentity, c.tracker.timeNow().Unix(), uint64(upload), uint64(download))
+		c.tracker.activity.RecordFast(&c.activityCache, c.activityIdentity, c.tracker.timeNow().Unix(), uint64(upload), uint64(download))
 	}
 	c.state.addTraffic(upload, download)
-	if c.tracker != nil {
-		c.tracker.recordConnectionPayload(c.auditKey, upload, download)
+	if c.tracker != nil && c.auditHandle != nil {
+		c.tracker.recordConnectionPayload(c.auditHandle, upload, download)
 	}
 }
 
 func (c *trackedConn) Close() error {
 	if c.closed.CompareAndSwap(false, true) && c.tracker != nil && c.state != nil {
-		c.tracker.recordConnectionEnd(c.auditKey)
+		if c.auditHandle != nil {
+			c.tracker.recordConnectionEnd(c.auditHandle)
+		}
 		c.tracker.unregisterConn(c.state.key, c)
 	}
 	return c.ExtendedConn.Close()
@@ -914,14 +923,15 @@ func (c *trackedCounterConn) countDownload(n int64) {
 
 type trackedPacketConn struct {
 	activityIdentity activity.Identity
+	activityCache    atomic.Pointer[activity.BucketCache]
 	N.PacketConn
-	ctx      context.Context
-	tracker  *RateLimitTracker
-	state    *runtimeState
-	identity connectionIdentity
-	admitted bool
-	auditKey string
-	closed   atomic.Bool
+	ctx         context.Context
+	tracker     *RateLimitTracker
+	state       *runtimeState
+	identity    connectionIdentity
+	admitted    bool
+	auditHandle *connectionAuditHandle
+	closed      atomic.Bool
 }
 
 func (c *trackedPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
@@ -969,7 +979,9 @@ func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksa
 
 func (c *trackedPacketConn) Close() error {
 	if c.closed.CompareAndSwap(false, true) && c.tracker != nil && c.state != nil {
-		c.tracker.recordConnectionEnd(c.auditKey)
+		if c.auditHandle != nil {
+			c.tracker.recordConnectionEnd(c.auditHandle)
+		}
 		c.tracker.unregisterPacketConn(c.state.key, c)
 	}
 	return c.PacketConn.Close()
@@ -980,11 +992,11 @@ func (c *trackedPacketConn) addTraffic(upload, download int64) {
 		return
 	}
 	if c.tracker != nil && c.tracker.auditEnabled.Load() && c.admitted && c.state.currentConfig().policy.Billable && upload >= 0 && download >= 0 {
-		c.tracker.activity.Record(c.activityIdentity, c.tracker.timeNow().Unix(), uint64(upload), uint64(download))
+		c.tracker.activity.RecordFast(&c.activityCache, c.activityIdentity, c.tracker.timeNow().Unix(), uint64(upload), uint64(download))
 	}
 	c.state.addTraffic(upload, download)
-	if c.tracker != nil {
-		c.tracker.recordConnectionPayload(c.auditKey, upload, download)
+	if c.tracker != nil && c.auditHandle != nil {
+		c.tracker.recordConnectionPayload(c.auditHandle, upload, download)
 	}
 }
 

@@ -6,11 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/OboardProject/oboard-agent/internal/auditwire"
 	"io"
 	"net/http"
 	"os"
 	"time"
+
+	"github.com/OboardProject/oboard-agent/internal/auditwire"
 )
 
 func (r *Runner) activityLocal(ctx context.Context, method, path string, input, output any) error {
@@ -55,20 +56,29 @@ func (r *Runner) collectAndReportAccountActivity(ctx context.Context) (outErr er
 	if !r.Config().ConnectionAuditEnabled {
 		return r.clearAccountActivityPending()
 	}
-	var pending []auditwire.Report
-	defer func() { r.noteSyncOutcome("account_activity", "durable_delivery", 0, len(pending), outErr) }()
-	raw, err := r.stateReadPath(path)
-	if err == nil {
-		if len(raw) > auditwire.MaxPendingBytes {
-			return errors.New("activity pending over budget")
-		}
-		if err = json.Unmarshal(raw, &pending); err != nil {
+	if !r.activityPendingLoaded {
+		var loaded []auditwire.Report
+		raw, err := r.stateReadPath(path)
+		if err == nil {
+			if len(raw) > auditwire.MaxPendingBytes {
+				return errors.New("activity pending over budget")
+			}
+			if err = json.Unmarshal(raw, &loaded); err != nil {
+				return err
+			}
+		} else if !os.IsNotExist(err) {
 			return err
 		}
-	} else if !os.IsNotExist(err) {
-		return err
+		r.activityPending = loaded
+		r.activityPendingLoaded = true
 	}
+	pending := r.activityPending
+	defer func() { r.noteSyncOutcome("account_activity", "durable_delivery", 0, len(pending), outErr) }()
+
 	save := func(items []auditwire.Report) error {
+		if items == nil {
+			items = []auditwire.Report{}
+		}
 		b, e := json.Marshal(items)
 		if e != nil {
 			return e
@@ -79,7 +89,12 @@ func (r *Runner) collectAndReportAccountActivity(ctx context.Context) (outErr er
 		if e = os.MkdirAll(r.stateDir(), 0700); e != nil {
 			return e
 		}
-		return r.stateWritePathSynced(path, b, 0600)
+		if e = r.stateWritePathSynced(path, b, 0600); e != nil {
+			return e
+		}
+		r.activityPending = items
+		r.activityPendingLoaded = true
+		return nil
 	}
 	accept := func(report *auditwire.Report, ack func() error) error {
 		if report == nil {
@@ -101,7 +116,9 @@ func (r *Runner) collectAndReportAccountActivity(ctx context.Context) (outErr er
 				return ack()
 			}
 		}
-		next := append(append([]auditwire.Report{}, pending...), *report)
+		next := make([]auditwire.Report, len(pending)+1)
+		copy(next, pending)
+		next[len(pending)] = *report
 		if e = save(next); e != nil {
 			return e
 		}
@@ -115,7 +132,7 @@ func (r *Runner) collectAndReportAccountActivity(ctx context.Context) (outErr er
 	_ = r.activityLocal(ctx, http.MethodPost, "/activity/clock", map[string]int64{"controller_unix": controllerUnix}, nil)
 	if r.connectionAudit != nil {
 		now := r.connectionAudit.activityNow().Unix()
-		r.connectionAudit.activity.AlignClock(now, controllerUnix > 0 && now >= controllerUnix-2 && now <= controllerUnix+2)
+		r.connectionAudit.activity.AlignClock(now, controllerUnix > 0 && now >= controllerUnix-5 && now <= controllerUnix+5)
 	}
 	var kernel *auditwire.Report
 	localErr := r.activityLocal(ctx, http.MethodGet, "/activity/read", nil, &kernel)
@@ -124,33 +141,50 @@ func (r *Runner) collectAndReportAccountActivity(ctx context.Context) (outErr er
 			return r.activityLocal(ctx, http.MethodPost, "/activity/ack", auditwire.Ack{CollectorBootID: kernel.CollectorBootID, Sequence: kernel.Sequence}, nil)
 		})
 	}
-	if r.connectionAudit != nil {
+	if r.connectionAudit != nil && (r.sshInboundManager.hasActiveListeners() || r.connectionAudit.activity.HasData()) {
 		ssh := r.connectionAudit.activity.Read(r.connectionAudit.activityNow(), "ssh")
 		if e := accept(ssh, func() error { r.connectionAudit.activity.Ack(ssh.CollectorBootID, ssh.Sequence); return nil }); e != nil {
 			localErr = e
 		}
 	}
 	r.noteSyncOutcome("account_activity_local", "persist_then_ack", 0, len(pending), localErr)
-	// Bounded catch-up; failures leave immutable bytes on disk.
+	// Bounded catch-up: coalesce spool persistence to one synced write per batch
+	// instead of rewriting up to 16 MiB on every acknowledged report. Controller
+	// receipt deduplication keeps a crash before the final save idempotent.
+	removed := 0
+	var sendErr error
 	for sent := 0; sent < 8 && len(pending) > 0; sent++ {
 		var ack auditwire.Ack
-		if err = r.postControllerJSON(ctx, "/api/v1/agent/account-activity", pending[0], &ack, true); err != nil {
-			return err
+		if sendErr = r.postControllerJSON(ctx, "/api/v1/agent/account-activity", pending[0], &ack, true); sendErr != nil {
+			break
 		}
 		if ack.Sequence != pending[0].Sequence || (!ack.Accepted && !ack.Terminal) {
-			return errors.New("activity response did not acknowledge report")
+			sendErr = errors.New("activity response did not acknowledge report")
+			break
 		}
 		if ack.Terminal && ack.Reason != "expired" && ack.Reason != "disabled" && ack.Reason != "subject_removed" {
-			return errors.New("activity unknown terminal reason")
-		}
-		if err = save(pending[1:]); err != nil {
-			return err
+			sendErr = errors.New("activity unknown terminal reason")
+			break
 		}
 		pending = pending[1:]
+		removed++
+	}
+	if removed > 0 {
+		remaining := append([]auditwire.Report{}, pending...)
+		if err := save(remaining); err != nil {
+			return err
+		}
+		pending = remaining
+	}
+	if sendErr != nil {
+		return sendErr
 	}
 	return localErr
 }
+
 func (r *Runner) clearAccountActivityPending() error {
+	r.activityPending = nil
+	r.activityPendingLoaded = false
 	err := os.Remove(r.statePath("account-activity-pending.json"))
 	if os.IsNotExist(err) {
 		return nil

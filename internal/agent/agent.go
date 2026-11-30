@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/OboardProject/oboard-agent/internal/agentlink"
+	"github.com/OboardProject/oboard-agent/internal/auditwire"
 	"github.com/OboardProject/oboard-agent/internal/authorization"
 	"github.com/OboardProject/oboard-agent/internal/core"
 	"github.com/OboardProject/oboard-agent/internal/logging"
@@ -128,6 +129,10 @@ type Runner struct {
 	trafficStateLoaded          bool
 	connectionAuditState        connectionAuditLocalState
 	connectionAuditStateLoaded  bool
+	activityPending             []auditwire.Report
+	activityPendingLoaded       bool
+	auditPolicyMu               sync.Mutex
+	auditPolicySynced           atomic.Bool
 	latencyProbeState           latencyProbeLocalState
 	latencyProbeStateLoaded     bool
 	metricReportState           metricReportLocalState

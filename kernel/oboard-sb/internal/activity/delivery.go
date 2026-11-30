@@ -3,10 +3,11 @@ package activity
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/auditwire"
 	"math"
 	"sort"
 	"time"
+
+	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/auditwire"
 )
 
 type deliveryState struct {
@@ -18,19 +19,33 @@ type deliveryState struct {
 	started    int64
 }
 
+type rawBucketSnapshot struct {
+	id       Identity
+	bits     uint16
+	upload   uint64
+	download uint64
+}
+
 // Read freezes one completed minute after a one-minute lateness allowance.
 // A single immutable pending report bounds memory and is never removed by reads.
 func (c *Collector) Read(now time.Time, stream string) *auditwire.Report {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
 	unix := now.Unix()
-	if !c.enabled || unix < 120 {
+	if !c.enabledFlag.Load() || unix < 120 {
+		return nil
+	}
+
+	c.mu.Lock()
+	if !c.enabled {
+		c.mu.Unlock()
 		return nil
 	}
 	d := &c.delivery
 	if d.boot == "" {
 		var id [16]byte
 		if _, err := rand.Read(id[:]); err != nil {
+			c.mu.Unlock()
 			return nil
 		}
 		d.boot = hex.EncodeToString(id[:])
@@ -39,7 +54,9 @@ func (c *Collector) Read(now time.Time, stream string) *auditwire.Report {
 		d.started = (unix + 59) / 60 * 60
 	}
 	if d.pending != nil {
-		return cloneReport(d.pending)
+		pending := d.pending
+		c.mu.Unlock()
+		return cloneReport(pending)
 	}
 	end := unix/60*60 - 120
 	at := d.next
@@ -52,11 +69,24 @@ func (c *Collector) Read(now time.Time, stream string) *auditwire.Report {
 		}
 	}
 	if at > end {
+		c.mu.Unlock()
 		return nil
 	}
+	// Invalidate fast-path caches so any subsequent late update to the frozen
+	// minute enters the slow path and marks the slot dirty for re-emission.
+	c.epoch.Add(1)
 	// An unavailable historical minute is reported explicitly, not fabricated as zero.
 	d.sequence++
-	r := &auditwire.Report{CollectorBootID: d.boot, CollectorStartedAt: d.generation, StreamType: stream, Sequence: d.sequence, MinuteUnix: at, ClockState: "unknown", Complete: at >= d.started, Items: []auditwire.Item{}}
+	r := &auditwire.Report{
+		CollectorBootID:    d.boot,
+		CollectorStartedAt: d.generation,
+		StreamType:         stream,
+		Sequence:           d.sequence,
+		MinuteUnix:         at,
+		ClockState:         "unknown",
+		Complete:           at >= d.started,
+		Items:              []auditwire.Item{},
+	}
 	if c.clockSince > 0 && at >= c.clockSince && at+60 <= c.clockUntil {
 		r.ClockState = "aligned"
 	}
@@ -71,40 +101,73 @@ func (c *Collector) Read(now time.Time, stream string) *auditwire.Report {
 	} else if !correction {
 		d.next += 60
 	}
+	var raw []rawBucketSnapshot
 	s := &c.slots[(at/60)%RetainedMinutes]
 	if s.at == at {
 		s.dirty = false
 		r.DroppedUpdates = add(r.DroppedUpdates, s.dropped)
 		r.UnknownSourceUpdates = s.unknown
-		for id, b := range s.buckets {
-			if b.UploadBytes > math.MaxInt64 {
-				b.UploadBytes = math.MaxInt64
-				r.DroppedUpdates = add(r.DroppedUpdates, 1)
+		if len(s.buckets) > 0 {
+			raw = make([]rawBucketSnapshot, 0, len(s.buckets))
+			for id, b := range s.buckets {
+				raw = append(raw, rawBucketSnapshot{
+					id:       id,
+					bits:     uint16(b.bits.Load()),
+					upload:   b.upload.Load(),
+					download: b.download.Load(),
+				})
 			}
-			if b.DownloadBytes > math.MaxInt64 {
-				b.DownloadBytes = math.MaxInt64
-				r.DroppedUpdates = add(r.DroppedUpdates, 1)
-			}
-			r.Items = append(r.Items, auditwire.Item{UserID: id.UserID, InboundID: id.InboundID, PathID: id.PathID, SourcePrefix: id.Source.String(), ActivityBits: b.ActivityBits, UploadBytes: b.UploadBytes, DownloadBytes: b.DownloadBytes})
 		}
+	}
+	c.mu.Unlock()
+
+	// Format prefixes and sort completely outside the data-plane mutex.
+	if len(raw) > 0 {
+		r.Items = make([]auditwire.Item, 0, len(raw))
+		for _, entry := range raw {
+			up := entry.upload
+			if up > math.MaxInt64 {
+				up = math.MaxInt64
+				r.DroppedUpdates = add(r.DroppedUpdates, 1)
+			}
+			down := entry.download
+			if down > math.MaxInt64 {
+				down = math.MaxInt64
+				r.DroppedUpdates = add(r.DroppedUpdates, 1)
+			}
+			r.Items = append(r.Items, auditwire.Item{
+				UserID:        entry.id.UserID,
+				InboundID:     entry.id.InboundID,
+				PathID:        entry.id.PathID,
+				SourcePrefix:  entry.id.Source.String(),
+				ActivityBits:  entry.bits,
+				UploadBytes:   up,
+				DownloadBytes: down,
+			})
+		}
+		sort.Slice(r.Items, func(i, j int) bool {
+			a, b := r.Items[i], r.Items[j]
+			if a.UserID != b.UserID {
+				return a.UserID < b.UserID
+			}
+			if a.InboundID != b.InboundID {
+				return a.InboundID < b.InboundID
+			}
+			if a.PathID != b.PathID {
+				return a.PathID < b.PathID
+			}
+			return a.SourcePrefix < b.SourcePrefix
+		})
 	}
 	if r.DroppedUpdates > 0 || r.UnknownSourceUpdates > 0 {
 		r.Complete = false
 	}
-	sort.Slice(r.Items, func(i, j int) bool {
-		a, b := r.Items[i], r.Items[j]
-		if a.UserID != b.UserID {
-			return a.UserID < b.UserID
-		}
-		if a.InboundID != b.InboundID {
-			return a.InboundID < b.InboundID
-		}
-		if a.PathID != b.PathID {
-			return a.PathID < b.PathID
-		}
-		return a.SourcePrefix < b.SourcePrefix
-	})
-	d.pending = r
+
+	c.mu.Lock()
+	if c.enabled && c.delivery.boot == r.CollectorBootID {
+		c.delivery.pending = r
+	}
+	c.mu.Unlock()
 	return cloneReport(r)
 }
 
@@ -129,7 +192,10 @@ func cloneReport(r *auditwire.Report) *auditwire.Report {
 	v.Items = append([]auditwire.Item{}, r.Items...)
 	return &v
 }
+
 func (c *Collector) Ack(boot string, sequence uint64) bool {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.delivery.pending == nil {

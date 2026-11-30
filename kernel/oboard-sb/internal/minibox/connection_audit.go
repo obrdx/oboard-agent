@@ -16,7 +16,18 @@ const (
 	connectionPresenceRefresh   = 30 * time.Second
 )
 
-const connectionAuditHandleSeparator = "\xff"
+// connectionAuditHandle binds an active connection directly to its bucket and
+// presence entry so per-packet payload updates avoid string splitting, map
+// lookups, and timestamp formatting/parsing on the data path.
+type connectionAuditHandle struct {
+	bucket      *ConnectionAuditBucket
+	presence    *connectionPresenceState
+	generation  uint64
+	startedNano int64
+	userID      int64
+	admitted    bool
+	presenceKey string
+}
 
 // ConnectionAuditBucket is a bounded, payload-free summary of routed
 // connections. The Agent drains these buckets and moves the history to the
@@ -50,9 +61,13 @@ type ConnectionAuditBucket struct {
 	StartedAt          string `json:"started_at"`
 	EndedAt            string `json:"ended_at"`
 
-	active         int64
-	key            string
-	activeIdentity string
+	startedNano      int64
+	endedNano        int64
+	payloadFirstNano int64
+	payloadLastNano  int64
+	active           int64
+	key              string
+	activeIdentity   string
 }
 
 type ConnectionPresenceEvent struct {
@@ -79,7 +94,8 @@ type ConnectionPresenceDrain struct {
 
 type connectionPresenceState struct {
 	ConnectionPresenceEvent
-	lastEmittedAt time.Time
+	payloadLastNano int64
+	lastEmittedAt   time.Time
 }
 
 func (t *RateLimitTracker) FamilySelectorSelected(ctx context.Context, _, childTag, _ string) {
@@ -88,17 +104,17 @@ func (t *RateLimitTracker) FamilySelectorSelected(ctx context.Context, _, childT
 	}
 }
 
-func (t *RateLimitTracker) recordConnectionStart(state *runtimeState, metadata adapter.InboundContext, _ adapter.Outbound, network string, admittedValue ...bool) string {
+func (t *RateLimitTracker) recordConnectionStart(state *runtimeState, metadata adapter.InboundContext, _ adapter.Outbound, network string, admittedValue ...bool) *connectionAuditHandle {
 	if t == nil || state == nil || !t.auditEnabled.Load() || !t.auditDiagnostics.Load() {
-		return ""
+		return nil
 	}
 	policy := state.currentConfig().policy
 	if policy.UserID <= 0 || !t.auditCollection.Load().Allows(policy.UserID, t.timeNow()) {
-		return ""
+		return nil
 	}
 	sourceAddr := metadata.Source.Addr.Unmap()
 	if !sourceAddr.IsValid() {
-		return ""
+		return nil
 	}
 	sourceIP := sourceAddr.String()
 	if network == "" {
@@ -111,12 +127,9 @@ func (t *RateLimitTracker) recordConnectionStart(state *runtimeState, metadata a
 	if len(sourceGeoCode) != 2 {
 		sourceGeoCode = ""
 	}
-	baseKey := strings.Join([]string{
-		state.key,
-		sourceIP,
-		network,
-	}, "\x00")
+	baseKey := state.key + "\x00" + sourceIP + "\x00" + network
 	now := t.timeNow().UTC()
+	nowNano := now.UnixNano()
 	admitted := true
 	if len(admittedValue) > 0 {
 		admitted = admittedValue[0]
@@ -124,18 +137,19 @@ func (t *RateLimitTracker) recordConnectionStart(state *runtimeState, metadata a
 
 	t.auditMu.Lock()
 	defer t.auditMu.Unlock()
-	if !t.auditEnabled.Load() || !t.auditCollection.Load().Allows(policy.UserID, t.timeNow()) {
-		return ""
+	if !t.auditEnabled.Load() || !t.auditDiagnostics.Load() || !t.auditCollection.Load().Allows(policy.UserID, now) {
+		return nil
 	}
-	key := strconv.FormatUint(t.auditGeneration, 10) + "\x00" + baseKey
+	generation := t.auditGeneration
+	key := strconv.FormatUint(generation, 10) + "\x00" + baseKey
 	if t.auditBuckets == nil {
-		t.auditBuckets = make(map[string]*ConnectionAuditBucket)
+		t.auditBuckets = make(map[string]*ConnectionAuditBucket, 64)
 	}
 	bucket := t.auditBuckets[key]
 	if bucket == nil {
 		if len(t.auditBuckets) >= maxConnectionAuditBuckets {
 			t.auditDropped++
-			return ""
+			return nil
 		}
 		bucket = &ConnectionAuditBucket{
 			UserID:           policy.UserID,
@@ -147,14 +161,15 @@ func (t *RateLimitTracker) recordConnectionStart(state *runtimeState, metadata a
 			SourceGeoCode:    sourceGeoCode,
 			Network:          network,
 			PresenceSequence: t.auditPresenceSequence.Add(1),
-			StartedAt:        now.Format(time.RFC3339Nano),
+			startedNano:      nowNano,
+			endedNano:        nowNano,
 			key:              key,
 			activeIdentity:   connectionAuditActiveIdentity(policy.UserID, policy.DeviceIDHash, sourceIP),
 		}
 		t.auditBuckets[key] = bucket
 	}
 	if t.auditActiveByIdentity == nil {
-		t.auditActiveByIdentity = make(map[string]int64)
+		t.auditActiveByIdentity = make(map[string]int64, 64)
 	}
 	identityKey := bucket.activeIdentity
 	t.auditActiveByIdentity[identityKey]++
@@ -163,92 +178,126 @@ func (t *RateLimitTracker) recordConnectionStart(state *runtimeState, metadata a
 	if t.auditActiveByIdentity[identityKey] > bucket.ActivePeak {
 		bucket.ActivePeak = t.auditActiveByIdentity[identityKey]
 	}
-	advanceAuditEnd(bucket, now)
+	advanceAuditEndNano(bucket, nowNano)
 	presenceKey := connectionPresenceKey(policy.UserID, policy.DeviceIDHash, policy.CredentialEpoch, sourceIP, network)
+	var presence *connectionPresenceState
 	if admitted {
-		presence := t.presenceStates[presenceKey]
-		if presence == nil {
-			if t.presenceStates == nil {
-				t.presenceStates = make(map[string]*connectionPresenceState)
-			}
-			presence = &connectionPresenceState{ConnectionPresenceEvent: ConnectionPresenceEvent{UserID: policy.UserID, InboundID: policy.InboundID, PathID: policy.PathID, DeviceIDHash: policy.DeviceIDHash, CredentialEpoch: policy.CredentialEpoch, SourceIP: sourceIP, Network: network, State: "active"}}
-			t.presenceStates[presenceKey] = presence
+		if t.presenceStates == nil {
+			t.presenceStates = make(map[string]*connectionPresenceState, 64)
 		}
-		presence.ActiveConnections++
-		if presence.ActiveConnections == 1 {
-			t.enqueuePresenceEventLocked(presence, "first_authenticated", now)
+		presence = t.presenceStates[presenceKey]
+		if presence == nil {
+			if len(t.presenceStates) >= maxConnectionAuditBuckets {
+				t.presenceDropped++
+			} else {
+				presence = &connectionPresenceState{
+					ConnectionPresenceEvent: ConnectionPresenceEvent{
+						UserID:          policy.UserID,
+						InboundID:       policy.InboundID,
+						PathID:          policy.PathID,
+						DeviceIDHash:    policy.DeviceIDHash,
+						CredentialEpoch: policy.CredentialEpoch,
+						SourceIP:        sourceIP,
+						Network:         network,
+						State:           "active",
+					},
+				}
+				t.presenceStates[presenceKey] = presence
+			}
+		}
+		if presence != nil {
+			presence.ActiveConnections++
+			if presence.ActiveConnections == 1 {
+				t.enqueuePresenceEventLocked(presence, "first_authenticated", now)
+			}
 		}
 	} else {
-		rejected := &connectionPresenceState{ConnectionPresenceEvent: ConnectionPresenceEvent{UserID: policy.UserID, InboundID: policy.InboundID, PathID: policy.PathID, DeviceIDHash: policy.DeviceIDHash, CredentialEpoch: policy.CredentialEpoch, SourceIP: sourceIP, Network: network, State: "rejected"}}
+		rejected := &connectionPresenceState{
+			ConnectionPresenceEvent: ConnectionPresenceEvent{
+				UserID:          policy.UserID,
+				InboundID:       policy.InboundID,
+				PathID:          policy.PathID,
+				DeviceIDHash:    policy.DeviceIDHash,
+				CredentialEpoch: policy.CredentialEpoch,
+				SourceIP:        sourceIP,
+				Network:         network,
+				State:           "rejected",
+			},
+		}
 		t.enqueuePresenceEventLocked(rejected, "credential_rejected", now)
 	}
-	return strings.Join([]string{key, strconv.FormatInt(now.UnixNano(), 10), presenceKey, strconv.FormatBool(admitted)}, connectionAuditHandleSeparator)
+	return &connectionAuditHandle{
+		bucket:      bucket,
+		presence:    presence,
+		generation:  generation,
+		startedNano: nowNano,
+		userID:      policy.UserID,
+		admitted:    admitted,
+		presenceKey: presenceKey,
+	}
 }
 
-func (t *RateLimitTracker) recordConnectionPayload(handle string, upload, download int64) {
-	if t == nil || handle == "" || upload < 0 || download < 0 || upload+download <= 0 {
-		return
-	}
-	parts := strings.Split(handle, connectionAuditHandleSeparator)
-	key := parts[0]
-	t.auditMu.Lock()
-	defer t.auditMu.Unlock()
-	bucket := t.auditBuckets[key]
-	if bucket == nil {
+func (t *RateLimitTracker) recordConnectionPayload(handle *connectionAuditHandle, upload, download int64) {
+	if t == nil || handle == nil || !t.auditDiagnostics.Load() || upload < 0 || download < 0 || upload+download <= 0 {
 		return
 	}
 	nowTime := t.timeNow().UTC()
-	if !t.auditCollection.Load().Allows(bucket.UserID, nowTime) {
+	if !t.auditCollection.Load().Allows(handle.userID, nowTime) {
 		return
 	}
-	now := nowTime.Format(time.RFC3339Nano)
-	if bucket.PayloadFirstAt == "" {
-		bucket.PayloadFirstAt = now
+	nowNano := nowTime.UnixNano()
+	t.auditMu.Lock()
+	if t.auditGeneration != handle.generation || handle.bucket == nil || handle.bucket.active <= 0 {
+		t.auditMu.Unlock()
+		return
 	}
-	bucket.PayloadLastAt = now
+	bucket := handle.bucket
+	if bucket.payloadFirstNano == 0 {
+		bucket.payloadFirstNano = nowNano
+	}
+	if nowNano > bucket.payloadLastNano {
+		bucket.payloadLastNano = nowNano
+	}
 	bucket.UploadBytes += upload
 	bucket.DownloadBytes += download
 	// A bucket that survived a drain keeps its window end at the drain
 	// boundary. Payload recorded afterwards must move that end forward too, or
 	// the next drain would emit payload_last_at > ended_at.
-	advanceAuditEnd(bucket, nowTime)
-	if len(parts) >= 4 && parts[3] == "true" {
-		if presence := t.presenceStates[parts[2]]; presence != nil {
-			firstPayload := !presence.Meaningful
-			presence.Meaningful = true
-			presence.PayloadLastAt = now
-			if firstPayload {
-				t.enqueuePresenceEventLocked(presence, "first_meaningful_payload", t.timeNow().UTC())
-			}
+	advanceAuditEndNano(bucket, nowNano)
+	if handle.admitted && handle.presence != nil {
+		presence := handle.presence
+		firstPayload := !presence.Meaningful
+		presence.Meaningful = true
+		if nowNano > presence.payloadLastNano {
+			presence.payloadLastNano = nowNano
+		}
+		if firstPayload {
+			t.enqueuePresenceEventLocked(presence, "first_meaningful_payload", nowTime)
 		}
 	}
+	t.auditMu.Unlock()
 }
 
-func (t *RateLimitTracker) recordConnectionEnd(handle string) {
-	if t == nil || handle == "" {
+func (t *RateLimitTracker) recordConnectionEnd(handle *connectionAuditHandle) {
+	if t == nil || handle == nil {
 		return
 	}
-	parts := strings.Split(handle, connectionAuditHandleSeparator)
-	key := parts[0]
-	startedRaw := ""
-	if len(parts) >= 2 {
-		startedRaw = parts[1]
-	}
-	startedNano, _ := strconv.ParseInt(startedRaw, 10, 64)
+	now := t.timeNow().UTC()
+	nowNano := now.UnixNano()
 	t.auditMu.Lock()
 	defer t.auditMu.Unlock()
-	if bucket := t.auditBuckets[key]; bucket != nil {
-		if bucket.active > 0 {
-			bucket.active--
-			if active := t.auditActiveByIdentity[bucket.activeIdentity]; active > 1 {
-				t.auditActiveByIdentity[bucket.activeIdentity] = active - 1
-			} else {
-				delete(t.auditActiveByIdentity, bucket.activeIdentity)
-			}
+	if t.auditGeneration != handle.generation {
+		return
+	}
+	if bucket := handle.bucket; bucket != nil && bucket.active > 0 {
+		bucket.active--
+		if active := t.auditActiveByIdentity[bucket.activeIdentity]; active > 1 {
+			t.auditActiveByIdentity[bucket.activeIdentity] = active - 1
+		} else {
+			delete(t.auditActiveByIdentity, bucket.activeIdentity)
 		}
-		now := t.timeNow().UTC()
-		if startedNano > 0 {
-			duration := now.Sub(time.Unix(0, startedNano)).Milliseconds()
+		if handle.startedNano > 0 {
+			duration := (nowNano - handle.startedNano) / int64(time.Millisecond)
 			if duration < 0 {
 				duration = 0
 			}
@@ -268,106 +317,97 @@ func (t *RateLimitTracker) recordConnectionEnd(handle string) {
 				bucket.DurationGT20SCount++
 			}
 		}
-		advanceAuditEnd(bucket, now)
+		advanceAuditEndNano(bucket, nowNano)
 	}
-	if len(parts) >= 4 && parts[3] == "true" {
-		if presence := t.presenceStates[parts[2]]; presence != nil {
-			if presence.ActiveConnections > 0 {
-				presence.ActiveConnections--
-			}
-			if presence.ActiveConnections == 0 {
-				presence.State = "inactive"
-				t.enqueuePresenceEventLocked(presence, "last_connection_closed", t.timeNow().UTC())
-				delete(t.presenceStates, parts[2])
-			}
+	if handle.admitted && handle.presence != nil {
+		presence := handle.presence
+		if presence.ActiveConnections > 0 {
+			presence.ActiveConnections--
+		}
+		if presence.ActiveConnections == 0 {
+			presence.State = "inactive"
+			t.enqueuePresenceEventLocked(presence, "last_connection_closed", now)
+			delete(t.presenceStates, handle.presenceKey)
 		}
 	}
 }
 
-// advanceAuditEnd moves a bucket's window end forward without ever moving it
+// advanceAuditEndNano moves a bucket's window end forward without ever moving it
 // backwards, and keeps it at or after the bucket's start and last payload time.
-// Controller rejects a report whose payload_last_at is later than ended_at, so
-// every writer must go through this helper.
-func advanceAuditEnd(bucket *ConnectionAuditBucket, now time.Time) {
+func advanceAuditEndNano(bucket *ConnectionAuditBucket, nowNano int64) {
 	if bucket == nil {
 		return
 	}
-	end := now.UTC()
-	if current, err := time.Parse(time.RFC3339Nano, bucket.EndedAt); err == nil && current.After(end) {
-		end = current
+	end := nowNano
+	if bucket.endedNano > end {
+		end = bucket.endedNano
 	}
-	if started, err := time.Parse(time.RFC3339Nano, bucket.StartedAt); err == nil && started.After(end) {
-		end = started
+	if bucket.startedNano > end {
+		end = bucket.startedNano
 	}
-	if payload, err := time.Parse(time.RFC3339Nano, bucket.PayloadLastAt); err == nil && payload.After(end) {
-		end = payload
+	if bucket.payloadLastNano > end {
+		end = bucket.payloadLastNano
 	}
-	bucket.EndedAt = end.Format(time.RFC3339Nano)
+	bucket.endedNano = end
 }
 
-// normalizeAuditItemWindow is the last defence before a bucket leaves the
-// kernel. The logical clock may step slightly backwards, so the emitted item is
-// clamped into
-// collection_started_at <= started_at <= payload_first_at <= payload_last_at <= ended_at <= collection_ended_at.
-func normalizeAuditItemWindow(item *ConnectionAuditBucket, collectionStarted, collectionEnded time.Time) {
+// normalizeAuditItemWindowNano clamps emitted bucket timestamps into
+// collection_started_at <= started_at <= payload_first_at <= payload_last_at <= ended_at <= collection_ended_at
+// and formats RFC3339Nano strings once outside the hot path.
+func normalizeAuditItemWindowNano(item *ConnectionAuditBucket, collectionStartedNano, collectionEndedNano int64) {
 	if item == nil {
 		return
 	}
-	parse := func(value string) (time.Time, bool) {
-		parsed, err := time.Parse(time.RFC3339Nano, value)
-		return parsed.UTC(), err == nil
+	started := item.startedNano
+	if started == 0 || started < collectionStartedNano {
+		started = collectionStartedNano
 	}
-	format := func(value time.Time) string { return value.UTC().Format(time.RFC3339Nano) }
-	started, hasStarted := parse(item.StartedAt)
-	if !hasStarted || started.Before(collectionStarted) {
-		started = collectionStarted
+	if started > collectionEndedNano {
+		started = collectionEndedNano
 	}
-	if started.After(collectionEnded) {
-		started = collectionEnded
-	}
-	ended, hasEnded := parse(item.EndedAt)
-	if !hasEnded || ended.Before(started) {
+	ended := item.endedNano
+	if ended == 0 || ended < started {
 		ended = started
 	}
-	payloadFirst, hasPayloadFirst := parse(item.PayloadFirstAt)
-	payloadLast, hasPayloadLast := parse(item.PayloadLastAt)
-	if hasPayloadFirst || hasPayloadLast {
-		if !hasPayloadFirst {
+	payloadFirst := item.payloadFirstNano
+	payloadLast := item.payloadLastNano
+	if payloadFirst != 0 || payloadLast != 0 {
+		if payloadFirst == 0 {
 			payloadFirst = payloadLast
 		}
-		if !hasPayloadLast {
+		if payloadLast == 0 {
 			payloadLast = payloadFirst
 		}
-		if payloadFirst.Before(started) {
+		if payloadFirst < started {
 			payloadFirst = started
 		}
-		if payloadLast.Before(payloadFirst) {
+		if payloadLast < payloadFirst {
 			payloadLast = payloadFirst
 		}
-		if payloadLast.After(collectionEnded) {
-			payloadLast = collectionEnded
+		if payloadLast > collectionEndedNano {
+			payloadLast = collectionEndedNano
 		}
-		if payloadFirst.After(payloadLast) {
+		if payloadFirst > payloadLast {
 			payloadFirst = payloadLast
 		}
-		if ended.Before(payloadLast) {
+		if ended < payloadLast {
 			ended = payloadLast
 		}
-		item.PayloadFirstAt = format(payloadFirst)
-		item.PayloadLastAt = format(payloadLast)
+		item.PayloadFirstAt = time.Unix(0, payloadFirst).UTC().Format(time.RFC3339Nano)
+		item.PayloadLastAt = time.Unix(0, payloadLast).UTC().Format(time.RFC3339Nano)
 	}
-	if ended.After(collectionEnded) {
-		ended = collectionEnded
+	if ended > collectionEndedNano {
+		ended = collectionEndedNano
 	}
-	if ended.Before(started) {
+	if ended < started {
 		started = ended
 	}
-	item.StartedAt = format(started)
-	item.EndedAt = format(ended)
+	item.StartedAt = time.Unix(0, started).UTC().Format(time.RFC3339Nano)
+	item.EndedAt = time.Unix(0, ended).UTC().Format(time.RFC3339Nano)
 }
 
 func connectionPresenceKey(userID int64, deviceIDHash string, credentialEpoch int64, sourceIP, network string) string {
-	return strings.Join([]string{strconv.FormatInt(userID, 10), strings.TrimSpace(deviceIDHash), strconv.FormatInt(credentialEpoch, 10), strings.TrimSpace(sourceIP), strings.ToLower(strings.TrimSpace(network))}, "\x00")
+	return strconv.FormatInt(userID, 10) + "\x00" + strings.TrimSpace(deviceIDHash) + "\x00" + strconv.FormatInt(credentialEpoch, 10) + "\x00" + strings.TrimSpace(sourceIP) + "\x00" + strings.ToLower(strings.TrimSpace(network))
 }
 
 func (t *RateLimitTracker) enqueuePresenceEventLocked(state *connectionPresenceState, event string, at time.Time) {
@@ -376,6 +416,9 @@ func (t *RateLimitTracker) enqueuePresenceEventLocked(state *connectionPresenceS
 	}
 	state.Event = event
 	state.At = at.UTC().Format(time.RFC3339Nano)
+	if state.payloadLastNano > 0 {
+		state.PayloadLastAt = time.Unix(0, state.payloadLastNano).UTC().Format(time.RFC3339Nano)
+	}
 	state.Sequence = t.auditPresenceSequence.Add(1)
 	state.lastEmittedAt = at.UTC()
 	item := state.ConnectionPresenceEvent
@@ -387,11 +430,14 @@ func (t *RateLimitTracker) enqueuePresenceEventLocked(state *connectionPresenceS
 }
 
 func (t *RateLimitTracker) DrainConnectionPresenceEvents() ConnectionPresenceDrain {
-	if t == nil || !t.auditEnabled.Load() {
+	if t == nil || !t.auditEnabled.Load() || !t.auditDiagnostics.Load() {
 		return ConnectionPresenceDrain{}
 	}
 	t.auditMu.Lock()
 	defer t.auditMu.Unlock()
+	if len(t.presenceStates) == 0 && len(t.presenceEvents) == 0 && t.presenceDropped == 0 {
+		return ConnectionPresenceDrain{}
+	}
 	now := t.timeNow().UTC()
 	for _, state := range t.presenceStates {
 		if state != nil && state.ActiveConnections > 0 && now.Sub(state.lastEmittedAt) >= connectionPresenceRefresh {
@@ -399,7 +445,7 @@ func (t *RateLimitTracker) DrainConnectionPresenceEvents() ConnectionPresenceDra
 		}
 	}
 	drain := ConnectionPresenceDrain{Events: append([]ConnectionPresenceEvent(nil), t.presenceEvents...), DroppedCount: t.presenceDropped}
-	t.presenceEvents = nil
+	t.presenceEvents = t.presenceEvents[:0]
 	t.presenceDropped = 0
 	return drain
 }
@@ -424,17 +470,15 @@ func (t *RateLimitTracker) DrainConnectionAuditSnapshot() ConnectionAuditDrain {
 		return ConnectionAuditDrain{BucketCapacity: maxConnectionAuditBuckets}
 	}
 	t.auditMu.Lock()
-	defer t.auditMu.Unlock()
 	nowTime := t.timeNow().UTC()
-	now := nowTime.Format(time.RFC3339Nano)
+	nowNano := nowTime.UnixNano()
 	started := t.auditWindowStart
 	if started.IsZero() || started.After(nowTime) {
-		// The logical clock may step slightly backwards. Collapse the window
-		// instead of emitting collection_ended_at < collection_started_at,
-		// which Controller rejects for the whole batch.
 		started = nowTime
 	}
-	drain := ConnectionAuditDrain{CollectionGeneration: t.auditGeneration, BucketCapacity: maxConnectionAuditBuckets, DroppedBucketCount: t.auditDropped, CollectionStartedAt: started.Format(time.RFC3339Nano), CollectionEndedAt: now}
+	startedNano := started.UnixNano()
+	generation := t.auditGeneration
+	dropped := t.auditDropped
 	items := make([]ConnectionAuditBucket, 0, len(t.auditBuckets))
 	for key, bucket := range t.auditBuckets {
 		if bucket == nil {
@@ -446,10 +490,9 @@ func (t *RateLimitTracker) DrainConnectionAuditSnapshot() ConnectionAuditDrain {
 			item.ActiveAtEnd = bucket.active
 			item.active = 0
 			item.key = ""
-			if item.EndedAt == "" {
-				item.EndedAt = now
+			if item.endedNano == 0 {
+				item.endedNano = nowNano
 			}
-			normalizeAuditItemWindow(&item, started, nowTime)
 			items = append(items, item)
 		}
 		if bucket.active == 0 {
@@ -464,6 +507,8 @@ func (t *RateLimitTracker) DrainConnectionAuditSnapshot() ConnectionAuditDrain {
 		bucket.DownloadBytes = 0
 		bucket.PayloadFirstAt = ""
 		bucket.PayloadLastAt = ""
+		bucket.payloadFirstNano = 0
+		bucket.payloadLastNano = 0
 		bucket.DurationLE1SCount = 0
 		bucket.DurationLE5SCount = 0
 		bucket.DurationLE20SCount = 0
@@ -473,8 +518,17 @@ func (t *RateLimitTracker) DrainConnectionAuditSnapshot() ConnectionAuditDrain {
 		bucket.PresenceSequence = t.auditPresenceSequence.Add(1)
 		bucket.ActivePeak = t.auditActiveByIdentity[bucket.activeIdentity]
 		bucket.ActiveAtEnd = 0
-		bucket.StartedAt = now
-		bucket.EndedAt = now
+		bucket.startedNano = nowNano
+		bucket.endedNano = nowNano
+	}
+	t.auditDropped = 0
+	t.auditWindowStart = nowTime
+	t.auditMu.Unlock()
+
+	// Format timestamps and sort completely outside t.auditMu so packet
+	// forwarding never stalls during a drain.
+	for i := range items {
+		normalizeAuditItemWindowNano(&items[i], startedNano, nowNano)
 	}
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].UserID != items[j].UserID {
@@ -485,10 +539,14 @@ func (t *RateLimitTracker) DrainConnectionAuditSnapshot() ConnectionAuditDrain {
 		}
 		return items[i].Network < items[j].Network
 	})
-	drain.Items = items
-	t.auditDropped = 0
-	t.auditWindowStart = nowTime
-	return drain
+	return ConnectionAuditDrain{
+		Items:                items,
+		CollectionGeneration: generation,
+		BucketCapacity:       maxConnectionAuditBuckets,
+		DroppedBucketCount:   dropped,
+		CollectionStartedAt:  started.Format(time.RFC3339Nano),
+		CollectionEndedAt:    nowTime.Format(time.RFC3339Nano),
+	}
 }
 
 func connectionAuditActiveIdentity(userID int64, deviceIDHash, sourceIP string) string {

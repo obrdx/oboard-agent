@@ -54,6 +54,12 @@ func (r *Runner) collectConnectionPresenceDelta(ctx context.Context) (connection
 		r.discardPendingPresenceEvents()
 		return connectionPresenceDelta{}, nil
 	}
+	if r.connectionAudit != nil {
+		if p := r.connectionAudit.collection.Load(); p != nil && !p.AllowsAny(r.connectionAudit.activityNow()) {
+			r.discardPendingPresenceEvents()
+			return connectionPresenceDelta{}, nil
+		}
+	}
 	events, dropped := r.connectionAudit.drainPresenceEvents()
 	coreEvents, coreDropped, coreErr := r.coreConnectionPresenceEvents(ctx)
 	events = append(events, coreEvents...)

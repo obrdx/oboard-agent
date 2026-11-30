@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 )
 
 const Capacity = 4096
@@ -42,13 +43,22 @@ type Bucket struct {
 }
 
 type counters struct {
-	ActivityBits               uint16
-	UploadBytes, DownloadBytes uint64
+	bits     atomic.Uint32
+	upload   atomic.Uint64
+	download atomic.Uint64
+}
+
+// BucketCache caches a bound per-minute bucket pointer for lock-free hot-path
+// updates on long-lived connections. Any collector epoch change invalidates it.
+type BucketCache struct {
+	epoch uint64
+	at    int64
+	b     *counters
 }
 
 type minute struct {
 	at               int64
-	buckets          map[Identity]counters
+	buckets          map[Identity]*counters
 	accounts         map[int64]int
 	dropped, unknown uint64
 	dirty            bool
@@ -62,7 +72,10 @@ type Snapshot struct {
 }
 
 type Collector struct {
+	readMu                 sync.Mutex
 	mu                     sync.Mutex
+	enabledFlag            atomic.Bool
+	epoch                  atomic.Uint64
 	enabled                bool
 	latest                 int64
 	slots                  [RetainedMinutes]minute
@@ -72,10 +85,14 @@ type Collector struct {
 }
 
 func (c *Collector) SetEnabled(enabled bool) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.enabled = enabled
+	c.enabledFlag.Store(enabled)
 	if !enabled {
+		c.epoch.Add(1)
 		c.delivery = deliveryState{}
 		c.clockSince = 0
 		c.clockUntil = 0
@@ -85,6 +102,24 @@ func (c *Collector) SetEnabled(enabled bool) {
 	}
 }
 
+func (c *Collector) HasData() bool {
+	if !c.enabledFlag.Load() {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.delivery.pending != nil {
+		return true
+	}
+	for i := range c.slots {
+		s := &c.slots[i]
+		if len(s.buckets) > 0 || s.dropped > 0 || s.unknown > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func add(a, b uint64) uint64 {
 	if math.MaxUint64-a < b {
 		return math.MaxUint64
@@ -92,26 +127,69 @@ func add(a, b uint64) uint64 {
 	return a + b
 }
 
+func atomicAddSat(dst *atomic.Uint64, delta uint64) {
+	if delta == 0 {
+		return
+	}
+	for {
+		old := dst.Load()
+		next := add(old, delta)
+		if next == old || dst.CompareAndSwap(old, next) {
+			return
+		}
+	}
+}
+
+func atomicOrBit(dst *atomic.Uint32, bit uint32) {
+	if dst.Load()&bit != 0 {
+		return
+	}
+	for {
+		old := dst.Load()
+		next := old | bit
+		if next == old || dst.CompareAndSwap(old, next) {
+			return
+		}
+	}
+}
+
 // Record marks only the actual payload's five-second event-time slice. Byte
 // counters saturate; capacity loss is explicit. Old/backward time is not moved
 // into a current bucket. No connection lifetime interpolation is performed.
 func (c *Collector) Record(id Identity, unix int64, upload, download uint64) {
-	if id.UserID <= 0 || upload == 0 && download == 0 {
+	c.RecordFast(nil, id, unix, upload, download)
+}
+
+// RecordFast updates the cached minute bucket with atomic operations when the
+// connection stays inside the same active minute and collector epoch, avoiding
+// the global mutex and map lookups on the packet hot path.
+func (c *Collector) RecordFast(cache *atomic.Pointer[BucketCache], id Identity, unix int64, upload, download uint64) {
+	if id.UserID <= 0 || (upload == 0 && download == 0) || !c.enabledFlag.Load() {
 		return
 	}
+	if cache != nil && unix >= 0 && id.Source.IsValid() {
+		at := unix / 60 * 60
+		if cached := cache.Load(); cached != nil && cached.at == at && cached.epoch == c.epoch.Load() {
+			atomicOrBit(&cached.b.bits, 1<<uint((unix-at)/5))
+			atomicAddSat(&cached.b.upload, upload)
+			atomicAddSat(&cached.b.download, download)
+			return
+		}
+	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if !c.enabled {
+		c.mu.Unlock()
 		return
 	}
 	if unix < 0 {
 		c.unalignedUntil = c.latest + RetainedMinutes*60
+		c.mu.Unlock()
 		return
 	}
 	at := unix / 60 * 60
-
 	if c.latest-at >= RetainedMinutes*60 {
 		c.unalignedUntil = c.latest + RetainedMinutes*60
+		c.mu.Unlock()
 		return
 	}
 	// Concurrent payload writers may commit a previous minute after a newer
@@ -121,27 +199,46 @@ func (c *Collector) Record(id Identity, unix int64, upload, download uint64) {
 	}
 	s := &c.slots[(at/60)%RetainedMinutes]
 	if s.buckets == nil || s.at != at {
-		*s = minute{at: at, buckets: make(map[Identity]counters), accounts: make(map[int64]int)}
+		c.epoch.Add(1)
+		if s.buckets == nil {
+			s.buckets = make(map[Identity]*counters, 64)
+			s.accounts = make(map[int64]int, 32)
+		} else {
+			clear(s.buckets)
+			clear(s.accounts)
+		}
+		s.at = at
+		s.dropped = 0
+		s.unknown = 0
+		s.dirty = false
 	}
-	if c.delivery.boot != "" && at < c.delivery.next {
+	lateCorrection := c.delivery.boot != "" && at < c.delivery.next
+	if lateCorrection {
 		s.dirty = true
 	}
 	if !id.Source.IsValid() {
 		s.unknown = add(s.unknown, 1)
+		c.mu.Unlock()
 		return
 	}
-	b, found := s.buckets[id]
-	if !found {
+	b := s.buckets[id]
+	if b == nil {
 		if len(s.buckets) >= Capacity || s.accounts[id.UserID] >= PerAccountCapacity {
 			s.dropped = add(s.dropped, 1)
+			c.mu.Unlock()
 			return
 		}
+		b = &counters{}
+		s.buckets[id] = b
 		s.accounts[id.UserID]++
 	}
-	b.ActivityBits |= 1 << uint((unix-at)/5)
-	b.UploadBytes = add(b.UploadBytes, upload)
-	b.DownloadBytes = add(b.DownloadBytes, download)
-	s.buckets[id] = b
+	if cache != nil && !lateCorrection {
+		cache.Store(&BucketCache{epoch: c.epoch.Load(), at: at, b: b})
+	}
+	c.mu.Unlock()
+	atomicOrBit(&b.bits, 1<<uint((unix-at)/5))
+	atomicAddSat(&b.upload, upload)
+	atomicAddSat(&b.download, download)
 }
 
 // Snapshot is non-destructive. Its caller must not sum repeated snapshots.
@@ -162,7 +259,13 @@ func (c *Collector) Snapshot(unix int64) Snapshot {
 		out.DroppedUpdates = add(out.DroppedUpdates, s.dropped)
 		out.UnknownSourceUpdates = add(out.UnknownSourceUpdates, s.unknown)
 		for id, b := range s.buckets {
-			out.Buckets = append(out.Buckets, Bucket{Identity: id, MinuteUnix: s.at, ActivityBits: b.ActivityBits, UploadBytes: b.UploadBytes, DownloadBytes: b.DownloadBytes})
+			out.Buckets = append(out.Buckets, Bucket{
+				Identity:      id,
+				MinuteUnix:    s.at,
+				ActivityBits:  uint16(b.bits.Load()),
+				UploadBytes:   b.upload.Load(),
+				DownloadBytes: b.download.Load(),
+			})
 		}
 	}
 	return out

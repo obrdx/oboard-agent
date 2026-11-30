@@ -33,7 +33,7 @@ func (t *RateLimitTracker) SetActivityCollection(p auditwire.CollectionPolicy) b
 
 func (t *RateLimitTracker) AlignActivityClock(controllerUnix int64) {
 	now := t.timeNow().Unix()
-	aligned := controllerUnix > 0 && now >= controllerUnix-2 && now <= controllerUnix+2
+	aligned := controllerUnix > 0 && now >= controllerUnix-5 && now <= controllerUnix+5
 	t.activity.AlignClock(now, aligned)
 }
 func (t *RateLimitTracker) ReadActivity() *auditwire.Report {

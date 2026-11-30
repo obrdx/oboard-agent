@@ -25,14 +25,14 @@ func TestConnectionAuditDoesNotAllocateUntilEnabled(t *testing.T) {
 		Network:     "tcp",
 		Outbound:    "direct",
 	}
-	if key := tracker.recordConnectionStart(state, metadata, nil, "tcp"); key != "" || tracker.auditBuckets != nil {
-		t.Fatalf("disabled audit allocated state: key=%q buckets=%#v", key, tracker.auditBuckets)
+	if key := tracker.recordConnectionStart(state, metadata, nil, "tcp"); key != nil || tracker.auditBuckets != nil {
+		t.Fatalf("disabled audit allocated state: key=%v buckets=%#v", key, tracker.auditBuckets)
 	}
 	tracker.SetConnectionAuditEnabled(true)
 	enableTestActivityDetails(tracker)
 	started := time.Now()
 	key := tracker.recordConnectionStart(state, metadata, nil, "tcp")
-	if key == "" {
+	if key == nil {
 		t.Fatal("enabled audit did not record a connection")
 	}
 	tracker.recordConnectionEnd(key)
@@ -70,7 +70,7 @@ func TestFamilySelectorKeepsRoutingMetadataWithoutAuditOutbound(t *testing.T) {
 		t.Fatalf("selected child was not propagated to routing metadata: %q", metadata.Outbound)
 	}
 	key := tracker.recordConnectionStart(state, metadata, selector, "tcp")
-	if key == "" {
+	if key == nil {
 		t.Fatal("family selector audit did not start")
 	}
 	tracker.recordConnectionEnd(key)
@@ -98,8 +98,8 @@ func TestConnectionAuditAggregatesDestinationsBySource(t *testing.T) {
 	metadata.Destination.Port = 8443
 	metadata.Outbound = "another-exit"
 	second := tracker.recordConnectionStart(state, metadata, nil, "tcp")
-	if first == "" || second == "" || first == second {
-		t.Fatalf("expected two connection handles, got %q and %q", first, second)
+	if first == nil || second == nil || first == second {
+		t.Fatalf("expected two connection handles, got %v and %v", first, second)
 	}
 	items := tracker.DrainConnectionAudits()
 	if len(items) != 1 {
@@ -172,7 +172,7 @@ func TestConnectionAuditOldCloseDoesNotAffectReenabledGeneration(t *testing.T) {
 	enableTestActivityDetails(tracker)
 	newKey := tracker.recordConnectionStart(state, metadata, nil, "tcp")
 	if oldKey == newKey {
-		t.Fatalf("audit key generation was reused: %q", oldKey)
+		t.Fatalf("audit key generation was reused: %v", oldKey)
 	}
 	tracker.recordConnectionEnd(oldKey)
 

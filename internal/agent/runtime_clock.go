@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/OboardProject/oboard-agent/internal/logging"
@@ -30,8 +31,15 @@ type runtimeClockState struct {
 // readBootClock is a seam so tests can simulate restarts and reboots.
 var readBootClock = platformBootClock
 
+type runtimeClockSnap struct {
+	enabled   bool
+	reference time.Time
+	anchor    time.Time
+}
+
 type runtimeClock struct {
 	mu        sync.RWMutex
+	snap      atomic.Pointer[runtimeClockSnap]
 	enabled   bool
 	reference time.Time
 	anchor    time.Time
@@ -62,13 +70,11 @@ func (c *runtimeClock) Now() time.Time {
 	if c == nil {
 		return time.Now()
 	}
-	c.mu.RLock()
-	enabled, reference, anchor := c.enabled, c.reference, c.anchor
-	c.mu.RUnlock()
-	if !enabled || reference.IsZero() || anchor.IsZero() {
+	snap := c.snap.Load()
+	if snap == nil || !snap.enabled || snap.reference.IsZero() || snap.anchor.IsZero() {
 		return time.Now()
 	}
-	return reference.Add(time.Since(anchor))
+	return snap.reference.Add(time.Since(snap.anchor))
 }
 
 func (c *runtimeClock) Apply(enabled bool, reference time.Time, source string, checkedAt time.Time) error {
@@ -80,13 +86,15 @@ func (c *runtimeClock) Apply(enabled bool, reference time.Time, source string, c
 	if checkedAt.IsZero() {
 		checkedAt = reference
 	}
+	refUTC := reference.UTC()
 	c.mu.Lock()
 	c.enabled = enabled
-	c.reference = reference.UTC()
+	c.reference = refUTC
 	c.anchor = anchor
 	c.source = source
 	c.checkedAt = checkedAt.UTC()
 	c.unverified = false
+	c.snap.Store(&runtimeClockSnap{enabled: enabled, reference: refUTC, anchor: anchor})
 	c.mu.Unlock()
 	return c.persist()
 }
@@ -162,6 +170,7 @@ func (c *runtimeClock) restore() {
 	c.source = state.Source
 	c.checkedAt = state.CheckedAt.UTC()
 	c.unverified = unverified
+	c.snap.Store(&runtimeClockSnap{enabled: true, reference: c.reference, anchor: anchor})
 }
 
 // Active reports whether a logical reference currently replaces host time.
