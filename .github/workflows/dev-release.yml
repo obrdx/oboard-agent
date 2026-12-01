@@ -125,6 +125,7 @@ jobs:
           - { os: linux, arch: amd64 }
           - { os: linux, arch: arm64 }
           - { os: windows, arch: amd64 }
+          - { os: windows, arch: arm64 }
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
@@ -133,11 +134,16 @@ jobs:
           cache-dependency-path: |
             go.sum
             kernel/oboard-sb/go.sum
+      - name: Install Rust Windows ARM64 gnullvm target
+        if: matrix.os == 'windows' && matrix.arch == 'arm64'
+        shell: bash
+        run: rustup target add aarch64-pc-windows-gnullvm
       - name: Build unsigned release binaries
         env:
           OBOARD_RELEASE_STAGE: build
           OBOARD_PLATFORMS: ${{ matrix.os }}/${{ matrix.arch }}
           OBOARD_RELEASE_PUBLIC_KEY: ${{ needs.meta.outputs.public_key }}
+          OBOARD_LLVM_MINGW_CACHE: ${{ runner.temp }}/llvm-mingw
           VERSION: ${{ needs.meta.outputs.version }}
           BUILD: ${{ needs.meta.outputs.build }}
           COMMIT: ${{ github.sha }}

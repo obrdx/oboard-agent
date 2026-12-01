@@ -1,6 +1,7 @@
 package scripts_test
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -106,6 +107,86 @@ func TestDevelopmentReleasePreservesExactBuildBeforeMutableChannel(t *testing.T)
 		calls := strings.Split(strings.TrimSpace(string(log)), "\n")
 		if len(calls) != 3 || !strings.HasPrefix(calls[0], "release create dev-012345abcdef-"+build+" ") || strings.Contains(calls[0], "--clobber") || !strings.Contains(calls[0], "release-manifest.json.sig") || !strings.HasPrefix(calls[2], "release create dev ") {
 			t.Fatalf("incorrect release publication order: %s", log)
+		}
+	}
+}
+
+func TestWindowsARM64ReleaseConfiguration(t *testing.T) {
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("unable to locate test file")
+	}
+	dir := filepath.Dir(file)
+
+	for _, script := range []string{"fetch-realm.sh", "build-release.sh"} {
+		path := filepath.Join(dir, script)
+		cmd := exec.Command("bash", "-n", path)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s syntax error: %v\n%s", script, err, output)
+		}
+	}
+
+	buildScript, err := os.ReadFile(filepath.Join(dir, "build-release.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(buildScript), "windows/arm64") {
+		t.Fatal("build-release.sh default platforms missing windows/arm64")
+	}
+
+	rawManifest, err := os.ReadFile(filepath.Join(dir, "realm-manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct {
+		Source struct {
+			URL    string `json:"url"`
+			SHA256 string `json:"sha256"`
+		} `json:"source"`
+		LLVMMingw struct {
+			Hosts map[string]struct {
+				Asset  string `json:"asset"`
+				SHA256 string `json:"sha256"`
+			} `json:"hosts"`
+		} `json:"llvm_mingw"`
+		WindowsTargets map[string]struct {
+			Mode       string `json:"mode"`
+			RustTarget string `json:"rust_target"`
+			Features   string `json:"features"`
+			Asset      string `json:"asset"`
+			SHA256     string `json:"sha256"`
+		} `json:"windows_targets"`
+	}
+	if err := json.Unmarshal(rawManifest, &manifest); err != nil {
+		t.Fatalf("decode realm-manifest.json: %v", err)
+	}
+	if manifest.Source.URL == "" || len(manifest.Source.SHA256) != 64 {
+		t.Fatalf("realm-manifest.json missing pinned source archive: %+v", manifest.Source)
+	}
+	arm64, ok := manifest.WindowsTargets["arm64"]
+	if !ok || arm64.Mode != "gnullvm-slim" || arm64.RustTarget != "aarch64-pc-windows-gnullvm" || arm64.Features != "default-slim" {
+		t.Fatalf("realm-manifest.json windows_targets.arm64 invalid: %+v", arm64)
+	}
+	for _, host := range []string{"linux-amd64", "linux-arm64", "darwin-universal"} {
+		entry, ok := manifest.LLVMMingw.Hosts[host]
+		if !ok || entry.Asset == "" || len(entry.SHA256) != 64 {
+			t.Fatalf("realm-manifest.json missing pinned llvm_mingw host %s: %+v", host, entry)
+		}
+	}
+
+	for _, workflow := range []string{"release.yml", "dev-release.yml"} {
+		body, err := os.ReadFile(filepath.Join(dir, "..", ".github", "workflows", workflow))
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(body)
+		for _, want := range []string{
+			"{ os: windows, arch: arm64 }",
+			"aarch64-pc-windows-gnullvm",
+		} {
+			if !strings.Contains(text, want) {
+				t.Fatalf("%s missing %q", workflow, want)
+			}
 		}
 	}
 }

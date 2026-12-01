@@ -3,6 +3,28 @@
   "version": "v2.9.6",
   "license": "MIT",
   "license_sha256": "7d232b4125b518eb4527d1933cbe20e6d87b865213b9c561faade007326fd9d3",
+  "source": {
+    "url": "https://github.com/zhboner/realm/archive/refs/tags/v2.9.6.tar.gz",
+    "sha256": "3d7c2c26165637d531d3d0bcbdf9f693e4e975c007df3d19c80dc41e6775f4f6"
+  },
+  "llvm_mingw": {
+    "provider": "mstorsjo/llvm-mingw",
+    "version": "20261117",
+    "hosts": {
+      "linux-amd64": {
+        "asset": "llvm-mingw-20261117-ucrt-ubuntu-22.04-x86_64.tar.xz",
+        "sha256": "e7a15a49a2ea95e9f3d8a9d0cfabe5052a4b10fb4777cc54de5a8c27b64bb701"
+      },
+      "linux-arm64": {
+        "asset": "llvm-mingw-20261117-ucrt-ubuntu-22.04-aarch64.tar.xz",
+        "sha256": "6d9442ead9ace3b3e4c3389bfef69f93f873305e0705e6cc60978ac895320872"
+      },
+      "darwin-universal": {
+        "asset": "llvm-mingw-20261117-ucrt-macos-universal.tar.xz",
+        "sha256": "98d340bbb8d46b09ad6886ffba88bd9d5415e131c316de48e6bd7647377446aa"
+      }
+    }
+  },
   "targets": {
     "amd64": {
       "asset": "realm-x86_64-unknown-linux-musl.tar.gz",
@@ -17,6 +39,11 @@
     "amd64": {
       "asset": "realm-x86_64-pc-windows-gnu.tar.gz",
       "sha256": "bc958ae0b66690f5d06a9e8a09dfe4373b1b00201b9e16536bcf2422ff91f09c"
+    },
+    "arm64": {
+      "mode": "gnullvm-slim",
+      "rust_target": "aarch64-pc-windows-gnullvm",
+      "features": "default-slim"
     }
   }
 }
