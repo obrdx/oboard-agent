@@ -137,7 +137,7 @@ func (c *TCPClient) getLink(ctx context.Context, request *Request) (*TCPLink, *T
 			expected, udpErr = netip.ParseAddrPort(udp.RemoteAddr().String())
 			if udpErr == nil {
 				expected = netip.AddrPortFrom(expected.Addr().Unmap(), expected.Port())
-				hub = NewNativeUDPHub(connectedUDPSocket{udp})
+				hub = NewNativeUDPHub(connectedUDPSocket{udp, expected})
 			} else {
 				_ = udp.Close()
 			}
@@ -290,16 +290,31 @@ func ServeManagedTCP(ctx context.Context, listener net.Listener, peers map[[8]by
 	}
 }
 
-type connectedUDPSocket struct{ net.Conn }
+type connectedUDPSocket struct {
+	net.Conn
+	peer netip.AddrPort
+}
 
 func (s connectedUDPSocket) ReadFrom(b []byte) (int, net.Addr, error) {
 	n, err := s.Read(b)
 	return n, s.RemoteAddr(), err
 }
+
+func (s connectedUDPSocket) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error) {
+	n, err := s.Read(b)
+	return n, s.peer, err
+}
+
 func (s connectedUDPSocket) WriteTo(b []byte, addr net.Addr) (int, error) {
 	candidate, err := netip.ParseAddrPort(addr.String())
-	peer, peerErr := netip.ParseAddrPort(s.RemoteAddr().String())
-	if err != nil || peerErr != nil || candidate.Addr().Unmap() != peer.Addr().Unmap() || candidate.Port() != peer.Port() {
+	if err != nil {
+		return 0, errNativeUDPUnavailable
+	}
+	return s.WriteToUDPAddrPort(b, netip.AddrPortFrom(candidate.Addr().Unmap(), candidate.Port()))
+}
+
+func (s connectedUDPSocket) WriteToUDPAddrPort(b []byte, candidate netip.AddrPort) (int, error) {
+	if candidate != s.peer {
 		return 0, errNativeUDPUnavailable
 	}
 	return s.Write(b)

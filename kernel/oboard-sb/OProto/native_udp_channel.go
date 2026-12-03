@@ -40,18 +40,33 @@ func NewNativeUDPHub(socket net.PacketConn) *NativeUDPHub {
 
 func (h *NativeUDPHub) Close() error { return h.socket.Close() }
 
+type udpAddrPortSocket interface {
+	ReadFromUDPAddrPort([]byte) (int, netip.AddrPort, error)
+	WriteToUDPAddrPort([]byte, netip.AddrPort) (int, error)
+}
+
 func (h *NativeUDPHub) read() {
+	read := func(p []byte) (int, netip.AddrPort, error) {
+		n, addr, err := h.socket.ReadFrom(p)
+		if err != nil {
+			return n, netip.AddrPort{}, err
+		}
+		if udp, ok := addr.(*net.UDPAddr); ok {
+			return n, udp.AddrPort(), nil
+		}
+		source, _ := netip.ParseAddrPort(addr.String())
+		return n, source, nil
+	}
+	if socket, ok := h.socket.(udpAddrPortSocket); ok {
+		read = socket.ReadFromUDPAddrPort
+	}
 	buffer := make([]byte, udpMaximum+1)
 	for {
-		n, addr, err := h.socket.ReadFrom(buffer)
+		n, source, err := read(buffer)
 		if err != nil {
 			return
 		}
-		if n < nativeUDPOverhead || n > udpMaximum {
-			continue
-		}
-		source, err := netip.ParseAddrPort(addr.String())
-		if err != nil {
+		if n < nativeUDPOverhead || n > udpMaximum || !source.IsValid() {
 			continue
 		}
 		source = netip.AddrPortFrom(source.Addr().Unmap(), source.Port())
@@ -62,6 +77,13 @@ func (h *NativeUDPHub) read() {
 			g.receive(buffer[:n], source)
 		}
 	}
+}
+
+func (h *NativeUDPHub) write(p []byte, addr netip.AddrPort) (int, error) {
+	if socket, ok := h.socket.(udpAddrPortSocket); ok {
+		return socket.WriteToUDPAddrPort(p, addr)
+	}
+	return h.socket.WriteTo(p, net.UDPAddrFromAddrPort(addr))
 }
 
 func (h *NativeUDPHub) install(g *udpGeneration) error {
@@ -129,6 +151,7 @@ type nativeUDPLink struct {
 	pending, active, old *udpGeneration
 	ref                  uint32
 	wait                 chan struct{}
+	wake                 chan struct{}
 	closed               bool
 }
 
@@ -153,10 +176,17 @@ type udpGeneration struct {
 }
 
 func newNativeUDPLink(l *TCPLink, hub *NativeUDPHub, root [32]byte, expected netip.AddrPort, client bool) *nativeUDPLink {
-	return &nativeUDPLink{link: l, hub: hub, root: root, client: client, expected: expected, wait: make(chan struct{})}
+	return &nativeUDPLink{link: l, hub: hub, root: root, client: client, expected: expected, wait: make(chan struct{}), wake: make(chan struct{}, 1)}
 }
 
 func (u *nativeUDPLink) signalLocked() { close(u.wait); u.wait = make(chan struct{}) }
+
+func (u *nativeUDPLink) schedule() {
+	select {
+	case u.wake <- struct{}{}:
+	default:
+	}
+}
 
 func (u *nativeUDPLink) close() {
 	u.mu.Lock()
@@ -171,6 +201,7 @@ func (u *nativeUDPLink) close() {
 		}
 	}
 	u.signalLocked()
+	u.schedule()
 }
 
 func (g *udpGeneration) installLocked(remote udpChannelOffer) error {
@@ -274,9 +305,10 @@ func (u *nativeUDPLink) control(f frame) bool {
 	if op == udpReady && limit > 0 {
 		u.link.reduceNativeUDPLimit(limit)
 	}
-	if reply != nil {
-		return u.link.send(frame{udpChannelFrame, 0, reply}) == nil
+	if reply != nil && u.link.send(frame{udpChannelFrame, 0, reply}) != nil {
+		return false
 	}
+	u.schedule()
 	return true
 }
 
@@ -331,7 +363,7 @@ func (g *udpGeneration) receive(packet []byte, source netip.AddrPort) {
 		u.mu.Unlock()
 		return
 	}
-	var deliver bool
+	var deliver, progress bool
 	switch f.kind {
 	case nativeUDPChallenge:
 		// A candidate cannot replace the return address until it answers our challenge.
@@ -348,6 +380,7 @@ func (g *udpGeneration) receive(packet []byte, source netip.AddrPort) {
 			}
 			g.budget = min(3*udpMaximum, g.budget+len(packet))
 		}
+		progress = !g.pathVerified || source != g.addr
 		if source == g.addr && g.pathVerified || g.budget >= 56 {
 			if source != g.addr || !g.pathVerified {
 				g.budget -= 56
@@ -356,6 +389,7 @@ func (g *udpGeneration) receive(packet []byte, source netip.AddrPort) {
 		}
 	case nativeUDPResponse:
 		if source == g.probeFrom && g.probeSize != 0 && [16]byte(f.body) == g.probeToken && time.Since(g.probeAt) <= 3*time.Second {
+			progress = true
 			g.probePassed = g.probeSize
 			g.probeSize, g.probeCount = 0, 0
 			if !g.pathVerified || source != g.addr {
@@ -367,6 +401,9 @@ func (g *udpGeneration) receive(packet []byte, source netip.AddrPort) {
 		deliver = (g == u.active || g == u.old && time.Now().Before(g.retire)) && g.pathVerified && source == g.addr && len(packet) <= g.remoteSize
 	}
 	u.mu.Unlock()
+	if progress {
+		u.schedule()
+	}
 	if deliver {
 		u.link.receiveNativeUDP(f)
 	}
@@ -377,7 +414,7 @@ func (g *udpGeneration) sendLocked(f frame, addr netip.AddrPort) error {
 	if err != nil {
 		return err
 	}
-	n, err := g.owner.hub.socket.WriteTo(wire, net.UDPAddrFromAddrPort(addr))
+	n, err := g.owner.hub.write(wire, addr)
 	if err == nil && n != len(wire) {
 		return errUDPDrop
 	}
@@ -425,54 +462,57 @@ func (u *nativeUDPLink) await(ctx context.Context) error {
 func (u *nativeUDPLink) run(ctx context.Context) {
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
+	u.schedule()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case now := <-tick.C:
-			var controls [][]byte
-			u.mu.Lock()
-			if u.closed {
-				u.mu.Unlock()
-				return
-			}
-			if u.old != nil && !now.Before(u.old.retire) {
-				u.removeLocked(u.old)
-			}
-			if u.pending != nil && now.Sub(u.pending.created) > 25*time.Second {
-				ref := u.pending.local.ref
-				u.removeLocked(u.pending)
-				controls = append(controls, binary.BigEndian.AppendUint16(binary.BigEndian.AppendUint32([]byte{udpClose}, ref), 9))
-			}
-			if u.client && u.pending == nil && (u.active == nil || u.active.rotateSoon(now)) && u.ref < ^uint32(0) {
-				local, err := makeUDPOffer(u.ref + 1)
-				if err == nil {
-					g := &udpGeneration{owner: u, local: local, created: now, candidate: u.expected}
-					if u.active != nil && u.active.pathVerified {
-						g.addr, g.pathVerified = u.active.addr, true
-					}
-					u.pending, u.ref = g, local.ref
-					controls = append(controls, local.body(udpOffer))
-				}
-			}
-			for _, g := range []*udpGeneration{u.pending, u.active} {
-				if g == nil || g.tx == nil {
-					continue
-				}
-				if size, changed := g.tickLocked(now); changed {
-					controls = append(controls, binary.BigEndian.AppendUint16(binary.BigEndian.AppendUint32([]byte{udpReady}, g.local.ref), uint16(size)))
-					u.promoteLocked(g)
-				}
-			}
-			limit := u.limitLocked()
+		case <-tick.C:
+		case <-u.wake:
+		}
+		now := time.Now()
+		var controls [][]byte
+		u.mu.Lock()
+		if u.closed {
 			u.mu.Unlock()
-			if limit > 0 {
-				u.link.reduceNativeUDPLimit(limit)
-			}
-			for _, body := range controls {
-				if u.link.send(frame{udpChannelFrame, 0, body}) != nil {
-					return
+			return
+		}
+		if u.old != nil && !now.Before(u.old.retire) {
+			u.removeLocked(u.old)
+		}
+		if u.pending != nil && now.Sub(u.pending.created) > 25*time.Second {
+			ref := u.pending.local.ref
+			u.removeLocked(u.pending)
+			controls = append(controls, binary.BigEndian.AppendUint16(binary.BigEndian.AppendUint32([]byte{udpClose}, ref), 9))
+		}
+		if u.client && u.pending == nil && (u.active == nil || u.active.rotateSoon(now)) && u.ref < ^uint32(0) {
+			local, err := makeUDPOffer(u.ref + 1)
+			if err == nil {
+				g := &udpGeneration{owner: u, local: local, created: now, candidate: u.expected}
+				if u.active != nil && u.active.pathVerified {
+					g.addr, g.pathVerified = u.active.addr, true
 				}
+				u.pending, u.ref = g, local.ref
+				controls = append(controls, local.body(udpOffer))
+			}
+		}
+		for _, g := range []*udpGeneration{u.pending, u.active} {
+			if g == nil || g.tx == nil {
+				continue
+			}
+			if size, changed := g.tickLocked(now); changed {
+				controls = append(controls, binary.BigEndian.AppendUint16(binary.BigEndian.AppendUint32([]byte{udpReady}, g.local.ref), uint16(size)))
+				u.promoteLocked(g)
+			}
+		}
+		limit := u.limitLocked()
+		u.mu.Unlock()
+		if limit > 0 {
+			u.link.reduceNativeUDPLimit(limit)
+		}
+		for _, body := range controls {
+			if u.link.send(frame{udpChannelFrame, 0, body}) != nil {
+				return
 			}
 		}
 	}

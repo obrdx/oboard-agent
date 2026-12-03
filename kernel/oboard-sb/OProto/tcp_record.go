@@ -31,6 +31,7 @@ type recordDirection struct {
 	byteCount       uint64
 	started         time.Time
 	length, payload cipher.AEAD
+	sealed          []byte
 }
 
 func derive(context string, material []byte) (secret [32]byte) {
@@ -84,14 +85,19 @@ func (d *recordDirection) seal(w io.Writer, p []byte) error {
 	binary.BigEndian.PutUint32(aad[:], d.epoch)
 	var length [2]byte
 	binary.BigEndian.PutUint16(length[:], uint16(len(p)))
-	b := d.length.Seal(make([]byte, 0, 34+len(p)), nonce[:], length[:], aad[:4])
+	b := d.length.Seal(d.sealed[:0], nonce[:], length[:], aad[:4])
 	copy(aad[4:], b)
 	b = d.payload.Seal(b, nonce[:], p, aad[:])
+	d.sealed = b
 	d.advance(len(p))
 	return writeAll(w, b)
 }
 
 func (d *recordDirection) unseal(r io.Reader) ([]byte, error) {
+	return d.unsealInto(r, nil)
+}
+
+func (d *recordDirection) unsealInto(r io.Reader, scratch []byte) ([]byte, error) {
 	var aad [22]byte
 	binary.BigEndian.PutUint32(aad[:], d.epoch)
 	if _, err := io.ReadFull(r, aad[4:]); err != nil {
@@ -106,7 +112,11 @@ func (d *recordDirection) unseal(r io.Reader) ([]byte, error) {
 	if !d.canRecord(n) {
 		return nil, errProtocol
 	}
-	buf := make([]byte, n+d.payload.Overhead())
+	size := n + d.payload.Overhead()
+	if cap(scratch) < size {
+		scratch = make([]byte, size)
+	}
+	buf := scratch[:size]
 	if _, err := io.ReadFull(r, buf); err != nil {
 		return nil, err
 	}

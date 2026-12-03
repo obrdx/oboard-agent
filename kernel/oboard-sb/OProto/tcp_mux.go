@@ -18,11 +18,14 @@ import (
 )
 
 const (
-	dataFrame         = 6
-	finFrame          = 8
-	maxDataFrame      = 10
-	initialFlowCredit = 256 << 10
-	initialLinkCredit = 8 << 20
+	dataFrame            = 6
+	finFrame             = 8
+	maxDataFrame         = 10
+	initialFlowCredit    = 256 << 10
+	initialLinkCredit    = 8 << 20
+	nativeQueuePackets   = 128
+	nativeQueueFlowBytes = 128 << 10
+	nativeQueueLinkBytes = 1 << 20
 )
 
 var errTCPLinkCapacity = errors.New("OProto TCP link capacity exhausted")
@@ -33,6 +36,7 @@ type TCPLink struct {
 	net.Conn
 	sender, receiver                   *recordDirection
 	readRecord                         []byte
+	receiveScratch, sendScratch        []byte
 	writeMu                            sync.Mutex
 	mu                                 sync.Mutex
 	flows                              map[uint32]*TCPFlow
@@ -44,6 +48,7 @@ type TCPLink struct {
 	sendLimit, sendBytes               uint64
 	recvLimit, recvBytes, recvConsumed uint64
 	flowCredit                         uint64
+	nativeQueued                       int
 	handler                            TCPHandler
 	allow                              func(Request) bool
 }
@@ -58,6 +63,7 @@ type TCPFlow struct {
 	packet                             bool
 	packets                            [][]byte
 	packetBytes                        int
+	packetWake                         chan struct{}
 	target                             packetAddress
 	packetLimit                        uint16
 	packetReady                        bool
@@ -276,17 +282,44 @@ func (l *TCPLink) Close() error {
 
 type recordReader struct{ l *TCPLink }
 
+func (l *TCPLink) loadRecord() error {
+	if len(l.readRecord) != 0 {
+		return nil
+	}
+	p, err := l.receiver.unsealInto(l.Conn, l.receiveScratch)
+	if err == nil {
+		l.receiveScratch, l.readRecord = p, p
+	}
+	return err
+}
+
 func (r recordReader) Read(b []byte) (int, error) {
-	if len(r.l.readRecord) == 0 {
-		p, err := r.l.receiver.unseal(r.l.Conn)
-		if err != nil {
-			return 0, err
-		}
-		r.l.readRecord = p
+	if err := r.l.loadRecord(); err != nil {
+		return 0, err
 	}
 	n := copy(b, r.l.readRecord)
 	r.l.readRecord = r.l.readRecord[n:]
 	return n, nil
+}
+
+// nextFrame borrows a complete frame until the next record is read. The
+// dispatcher consumes it synchronously and copies any retained payload.
+func (l *TCPLink) nextFrame() (frame, error) {
+	if err := l.loadRecord(); err != nil {
+		return frame{}, err
+	}
+	b := l.readRecord
+	if len(b) >= 8 {
+		end := 8 + int(binary.BigEndian.Uint16(b[6:8]))
+		if end <= len(b) {
+			if b[1] != 0 {
+				return frame{}, errProtocol
+			}
+			l.readRecord = b[end:]
+			return frame{b[0], binary.BigEndian.Uint32(b[2:6]), b[8:end]}, nil
+		}
+	}
+	return readFrame(recordReader{l})
 }
 
 func (l *TCPLink) newFlow(id uint32) *TCPFlow {
@@ -304,23 +337,23 @@ func (l *TCPLink) send(f frame) error {
 
 func (l *TCPLink) sendLocked(f frame) error {
 	_ = l.Conn.SetWriteDeadline(time.Now().Add(timeout))
-	var wire bytes.Buffer
-	if err := writeFrame(&wire, f); err != nil {
-		return err
-	}
-	blocks := (wire.Len() + recordMax - 1) / recordMax
-	if l.sender.recordCount+uint64(blocks)+1 > recordCountLimit || l.sender.byteCount+uint64(wire.Len())+28 > recordByteLimit ||
+	wire := appendFrame(l.sendScratch[:0], f)
+	l.sendScratch = wire
+	blocks := (len(wire) + recordMax - 1) / recordMax
+	if l.sender.recordCount+uint64(blocks)+1 > recordCountLimit || l.sender.byteCount+uint64(len(wire))+28 > recordByteLimit ||
 		time.Since(l.sender.started) >= recordTimeLimit {
 		if err := l.sender.sendRekey(l.Conn); err != nil {
 			_ = l.Close()
 			return err
 		}
 	}
-	for wire.Len() > 0 {
-		if err := l.sender.seal(l.Conn, wire.Next(recordMax)); err != nil {
+	for len(wire) > 0 {
+		size := min(len(wire), recordMax)
+		if err := l.sender.seal(l.Conn, wire[:size]); err != nil {
 			_ = l.Close()
 			return err
 		}
+		wire = wire[size:]
 	}
 	return nil
 }
@@ -407,6 +440,9 @@ func (l *TCPLink) openFlow(ctx context.Context, r Request, packet, native bool) 
 	l.next += 2
 	flow := l.newFlow(id)
 	flow.packet, flow.native = packet, native
+	if native {
+		flow.packetWake = make(chan struct{}, 1)
+	}
 	if packet {
 		target, _ := CanonicalTarget(r.Target)
 		flow.target = packetAddress(target)
@@ -420,7 +456,7 @@ func (l *TCPLink) openFlow(ctx context.Context, r Request, packet, native bool) 
 
 func (l *TCPLink) readLoop(ctx context.Context) {
 	for {
-		f, err := readFrame(recordReader{l})
+		f, err := l.nextFrame()
 		if err != nil {
 			return
 		}
@@ -498,6 +534,7 @@ func (l *TCPLink) handleOpen(ctx context.Context, f frame) bool {
 		flow.packetLimit = uint16(min(65507, l.flowCredit, l.sendLimit))
 	}
 	if flow.native {
+		flow.packetWake = make(chan struct{}, 1)
 		size := 0
 		if l.nativeUDP != nil {
 			size = l.nativeUDP.limit()
@@ -715,9 +752,40 @@ func (f *TCPFlow) Read(p []byte) (int, error) {
 	}
 }
 
+// A chained receiver can start forwarding the upload while its downstream
+// OPEN is pending. Its response direction begins with OPEN_OK.
+func (f *TCPFlow) waitOpenReply() error {
+	l := f.link
+	if l.handler == nil {
+		return nil
+	}
+	for {
+		l.mu.Lock()
+		ready, closed, changed := f.responded, f.aborted || f.localFinal || l.closed, l.changed
+		l.mu.Unlock()
+		if closed {
+			return net.ErrClosed
+		}
+		if ready {
+			return nil
+		}
+		select {
+		case <-changed:
+		case <-f.writeDeadline.Wait():
+			return os.ErrDeadlineExceeded
+		}
+	}
+}
+
 func (f *TCPFlow) Write(p []byte) (int, error) {
 	if f.packet {
 		return f.writePacket(p)
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if err := f.waitOpenReply(); err != nil {
+		return 0, err
 	}
 	f.sendMu.Lock()
 	defer f.sendMu.Unlock()
@@ -765,7 +833,9 @@ func (f *TCPFlow) removeIfDoneLocked() {
 
 func (f *TCPFlow) discardLocked() {
 	f.aborted = true
-	if !f.native {
+	if f.native {
+		f.link.nativeQueued -= f.packetBytes
+	} else {
 		f.link.recvConsumed += uint64(f.buffer.Len() + f.packetBytes)
 	}
 	f.packets = nil
@@ -797,6 +867,9 @@ func (f *TCPFlow) finish(kind byte, code uint16) error {
 func (f *TCPFlow) CloseWrite() error {
 	if f.packet {
 		return f.Close()
+	}
+	if err := f.waitOpenReply(); err != nil {
+		return err
 	}
 	return f.finish(finFrame, 0)
 }
@@ -848,7 +921,25 @@ func (f *TCPFlow) ConnHandshakeSuccess(remote net.Conn) error {
 		}()
 		return nil
 	}
-	f.reportOnce.Do(func() { f.reportErr = f.link.send(frame{openOK, f.id, []byte{0, 0}}) })
+	f.reportOnce.Do(func() {
+		f.sendMu.Lock()
+		defer f.sendMu.Unlock()
+		l := f.link
+		l.mu.Lock()
+		closed := f.localFinal || f.aborted || l.closed
+		l.mu.Unlock()
+		if closed {
+			f.reportErr = net.ErrClosed
+			return
+		}
+		f.reportErr = l.send(frame{openOK, f.id, []byte{0, 0}})
+		if f.reportErr == nil {
+			l.mu.Lock()
+			f.responded = true
+			l.signalLocked()
+			l.mu.Unlock()
+		}
+	})
 	return f.reportErr
 }
 
@@ -874,6 +965,10 @@ func (f *TCPFlow) readPacket(p []byte) (int, error) {
 			f.packets = f.packets[1:]
 			f.packetBytes -= len(b)
 			if f.native {
+				l.nativeQueued -= len(b)
+				if len(f.packets) != 0 {
+					f.signalPacketLocked()
+				}
 				f.removeIfDoneLocked()
 				l.mu.Unlock()
 				if len(b) > len(p) {
@@ -906,6 +1001,7 @@ func (f *TCPFlow) readPacket(p []byte) (int, error) {
 		l.mu.Unlock()
 		select {
 		case <-changed:
+		case <-f.packetWake:
 		case <-f.readDeadline.Wait():
 			return 0, os.ErrDeadlineExceeded
 		}
@@ -971,8 +1067,15 @@ func (f *TCPFlow) PacketConnHandshakeSuccess(downstream net.PacketConn) error {
 			f.reportErr = errProtocol
 			return
 		}
+		f.sendMu.Lock()
+		defer f.sendMu.Unlock()
 		l := f.link
 		l.mu.Lock()
+		if f.localFinal || f.aborted || l.closed {
+			l.mu.Unlock()
+			f.reportErr = net.ErrClosed
+			return
+		}
 		f.packetLimit = min(f.packetLimit, downstreamLimit)
 		size := f.packetLimit
 		f.packetReady = true
@@ -982,17 +1085,26 @@ func (f *TCPFlow) PacketConnHandshakeSuccess(downstream net.PacketConn) error {
 	return f.reportErr
 }
 
+func (f *TCPFlow) signalPacketLocked() {
+	select {
+	case f.packetWake <- struct{}{}:
+	default:
+	}
+}
+
 func (l *TCPLink) receiveNativeUDP(f frame) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	flow := l.flows[f.id]
 	if l.closed || flow == nil || !flow.native || !flow.packetReady || flow.remoteFinal || flow.aborted ||
-		len(f.body) > int(flow.packetLimit) || len(flow.packets) >= 32 || flow.packetBytes+len(f.body) > 64<<10 {
+		len(f.body) > int(flow.packetLimit) || len(flow.packets) >= nativeQueuePackets || flow.packetBytes+len(f.body) > nativeQueueFlowBytes ||
+		l.nativeQueued+len(f.body) > nativeQueueLinkBytes {
 		return
 	}
 	flow.packets = append(flow.packets, f.body)
 	flow.packetBytes += len(f.body)
-	l.signalLocked()
+	l.nativeQueued += len(f.body)
+	flow.signalPacketLocked()
 }
 
 func (l *TCPLink) reduceNativeUDPLimit(limit int) {

@@ -3,7 +3,6 @@
 package oproto
 
 import (
-	"bytes"
 	"crypto/cipher"
 	"encoding/binary"
 	"errors"
@@ -55,25 +54,26 @@ func newNativeUDPPacketKey(root [32]byte, p nativeUDPParameters) *nativeUDPPacke
 }
 
 func (k *nativeUDPPacketKey) seal(f frame) ([]byte, error) {
-	var plain bytes.Buffer
-	if len(f.body) > 65535 || writeFrame(&plain, f) != nil || plain.Len()+32 > k.wireLimit {
+	size := 8 + len(f.body)
+	if size+32 > k.wireLimit {
 		return nil, errUDPDrop
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.next == math.MaxUint64 || k.records >= recordCountLimit || uint64(plain.Len()) > recordByteLimit-k.bytes ||
+	if k.next == math.MaxUint64 || k.records >= recordCountLimit || uint64(size) > recordByteLimit-k.bytes ||
 		time.Since(k.started) >= recordTimeLimit {
 		return nil, errors.New("OProto native UDP send key exhausted")
 	}
-	b := make([]byte, nativeUDPHeaderSize, nativeUDPHeaderSize+plain.Len()+k.aead.Overhead())
+	b := make([]byte, nativeUDPHeaderSize, nativeUDPHeaderSize+size+k.aead.Overhead())
 	binary.BigEndian.PutUint64(b, k.id)
 	binary.BigEndian.PutUint64(b[8:], k.next)
 	var nonce [12]byte
 	copy(nonce[4:], b[8:])
-	b = k.aead.Seal(b, nonce[:], plain.Bytes(), b)
+	packet := appendFrame(b, f)
+	b = k.aead.Seal(b, nonce[:], packet[nativeUDPHeaderSize:], b)
 	k.next++
 	k.records++
-	k.bytes += uint64(plain.Len())
+	k.bytes += uint64(size)
 	return b, nil
 }
 
@@ -97,11 +97,10 @@ func (k *nativeUDPPacketKey) open(packet []byte) (frame, error) {
 	k.mark(n)
 	k.records++
 	k.bytes += uint64(len(plain))
-	reader := bytes.NewReader(plain)
-	f, err := readFrame(reader)
-	if err != nil || reader.Len() != 0 {
+	if len(plain) < 8 || plain[1] != 0 || int(binary.BigEndian.Uint16(plain[6:])) != len(plain)-8 {
 		return frame{}, errUDPDrop
 	}
+	f := frame{plain[0], binary.BigEndian.Uint32(plain[2:]), plain[8:]}
 	switch f.kind {
 	case datagramFrame:
 		if f.id == 0 {

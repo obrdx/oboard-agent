@@ -44,13 +44,15 @@ func readFrame(r io.Reader) (frame, error) {
 	return f, err
 }
 
+func appendFrame(dst []byte, f frame) []byte {
+	dst = append(dst, f.kind, 0)
+	dst = binary.BigEndian.AppendUint32(dst, f.id)
+	dst = binary.BigEndian.AppendUint16(dst, uint16(len(f.body)))
+	return append(dst, f.body...)
+}
+
 func writeFrame(w io.Writer, f frame) error {
-	b := make([]byte, 8+len(f.body))
-	b[0] = f.kind
-	binary.BigEndian.PutUint32(b[2:], f.id)
-	binary.BigEndian.PutUint16(b[6:], uint16(len(f.body)))
-	copy(b[8:], f.body)
-	return writeAll(w, b)
+	return writeAll(w, appendFrame(make([]byte, 0, 8+len(f.body)), f))
 }
 
 func settingsFrame(capacity uint64, datagrams bool) frame {

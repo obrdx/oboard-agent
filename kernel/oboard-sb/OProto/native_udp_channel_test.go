@@ -105,3 +105,45 @@ func TestNativeUDPLinkProbeAndRotate(t *testing.T) {
 	}
 	echo("same flow after rotation")
 }
+
+func TestNativeUDPQueueBoundsAndWakesOnlyItsFlow(t *testing.T) {
+	link := &TCPLink{flows: make(map[uint32]*TCPFlow), changed: make(chan struct{})}
+	first, second := link.newFlow(1), link.newFlow(3)
+	for _, flow := range []*TCPFlow{first, second} {
+		flow.packet, flow.native, flow.packetReady = true, true, true
+		flow.packetLimit = 1192
+		flow.packetWake = make(chan struct{}, 1)
+	}
+	body := make([]byte, 1024)
+	for range nativeQueuePackets + 1 {
+		link.receiveNativeUDP(frame{datagramFrame, first.id, body})
+	}
+	if len(first.packets) != nativeQueuePackets || link.nativeQueued != nativeQueueFlowBytes {
+		t.Fatalf("unexpected native queue: packets=%d bytes=%d", len(first.packets), link.nativeQueued)
+	}
+	select {
+	case <-first.packetWake:
+	default:
+		t.Fatal("receiving flow was not woken")
+	}
+	select {
+	case <-second.packetWake:
+		t.Fatal("receiving a packet woke an unrelated flow")
+	case <-link.changed:
+		t.Fatal("receiving a packet woke every flow on the link")
+	default:
+	}
+	if n, err := first.Read(body); err != nil || n != len(body) {
+		t.Fatalf("read queued packet: %d %v", n, err)
+	}
+	select {
+	case <-first.packetWake:
+	default:
+		t.Fatal("a remaining packet did not wake the next reader")
+	}
+	first.discardLocked()
+	first.discardLocked()
+	if first.packetBytes != 0 || link.nativeQueued != 0 {
+		t.Fatalf("aborted flow retained native packet credit: %d", link.nativeQueued)
+	}
+}
