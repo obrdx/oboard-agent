@@ -36,7 +36,7 @@ func readFrame(r io.Reader) (frame, error) {
 		return frame{}, err
 	}
 	size := binary.BigEndian.Uint16(header[6:])
-	if header[1] != 0 || size > 8192 {
+	if header[1] != 0 {
 		return frame{}, errProtocol
 	}
 	f := frame{header[0], binary.BigEndian.Uint32(header[2:]), make([]byte, size)}
@@ -50,43 +50,57 @@ func writeFrame(w io.Writer, f frame) error {
 	binary.BigEndian.PutUint32(b[2:], f.id)
 	binary.BigEndian.PutUint16(b[6:], uint16(len(f.body)))
 	copy(b[8:], f.body)
-	_, err := w.Write(b)
-	return err
+	return writeAll(w, b)
 }
 
-func settingsFrame(capacity uint64) frame {
+func settingsFrame(capacity uint64, datagrams bool) frame {
+	var datagramCapacity, enabled uint64
+	if datagrams {
+		datagramCapacity, enabled = maxDatagramFlows, 1
+	}
 	b := binary.BigEndian.AppendUint16(nil, 9)
-	for i, value := range []uint64{capacity, 0, 262144, 8388608, 65507, 0, 0, 0, 0} {
+	for i, value := range []uint64{capacity, datagramCapacity, 262144, 8388608, 65507, 0, 0, enabled, enabled} {
 		b = binary.BigEndian.AppendUint16(b, uint16(i+1))
 		b = binary.BigEndian.AppendUint64(b, value)
 	}
 	return frame{kind: settings, body: b}
 }
 
-func readSettings(r io.Reader) (uint64, error) {
+func readSettings(r io.Reader) (uint64, int, error) {
 	f, err := readFrame(r)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	if f.kind != settings || f.id != 0 || len(f.body) < 2 ||
 		len(f.body) != 2+10*int(binary.BigEndian.Uint16(f.body)) {
-		return 0, errProtocol
+		return 0, 0, errProtocol
 	}
 	seen := make(map[uint16]bool)
 	capacity := uint64(maxFlows)
+	datagrams := 0
+	enabled := false
 	for b := f.body[2:]; len(b) != 0; b = b[10:] {
 		id := binary.BigEndian.Uint16(b)
 		value := binary.BigEndian.Uint64(b[2:])
 		if seen[id] || (id < 1 || id > 9) && id&0x8000 == 0 ||
 			(id == 6 || id == 8 || id == 9) && value > 1 {
-			return 0, errProtocol
+			return 0, 0, errProtocol
 		}
 		seen[id] = true
 		if id == 1 {
 			capacity = min(value, maxFlows)
 		}
+		if id == 2 {
+			datagrams = int(min(value, maxDatagramFlows))
+		}
+		if id == 8 {
+			enabled = value == 1
+		}
 	}
-	return capacity, nil
+	if !enabled {
+		datagrams = 0
+	}
+	return capacity, datagrams, nil
 }
 
 type Request struct {
@@ -182,16 +196,32 @@ func openBody(r Request, streamID uint64) ([]byte, error) {
 	b := binary.BigEndian.AppendUint64(nil, r.Route)
 	b = binary.BigEndian.AppendUint64(b, r.Grant)
 	b = append(b, 1, 0, r.HopLimit, 0)
+	if streamID == 0 {
+		b[16], b[17] = 2, 3
+		return append(b, target...), nil
+	}
 	return append(binary.BigEndian.AppendUint64(b, streamID), target...), nil
 }
 
 func parseOpen(b []byte) (Request, uint64, []byte, error) {
-	if len(b) < 28 || b[16] != 1 || b[17] != 0 || b[18] == 0 || b[19] != 0 {
+	if len(b) < 20 || b[18] == 0 || b[19] != 0 || binary.BigEndian.Uint64(b) == 0 || binary.BigEndian.Uint64(b[8:]) == 0 {
 		return Request{}, 0, nil, errProtocol
 	}
-	id := binary.BigEndian.Uint64(b[20:])
-	target, initial, err := parseTarget(b[28:])
-	if err != nil || len(initial) > 4096 || id == 0 || id >= 1<<62 || id%4 != 0 {
+	var id uint64
+	offset := 20
+	switch {
+	case b[16] == 1 && b[17] == 0 && len(b) >= 28:
+		id = binary.BigEndian.Uint64(b[20:])
+		if id == 0 || id >= 1<<62 || id%4 != 0 {
+			return Request{}, 0, nil, errProtocol
+		}
+		offset = 28
+	case b[16] == 2 && b[17] == 3:
+	default:
+		return Request{}, 0, nil, errProtocol
+	}
+	target, initial, err := parseTarget(b[offset:])
+	if err != nil || len(initial) > 4096 || id == 0 && len(initial) > 0 {
 		return Request{}, 0, nil, errProtocol
 	}
 	target, err = CanonicalTarget(target)

@@ -19,18 +19,42 @@ import (
 )
 
 type configuration struct {
-	Mode       string          `json:"mode"`
-	Listen     string          `json:"listen"`
-	Server     string          `json:"server"`
-	ServerName string          `json:"server_name"`
-	Target     string          `json:"target"`
-	Route      uint64          `json:"route_id"`
-	Grant      uint64          `json:"grant_ref"`
-	TLS        oproto.TLSFiles `json:"tls"`
-	Peers      []oproto.Policy `json:"peers"`
+	Transport  string                 `json:"transport"`
+	ShareURI   string                 `json:"share_uri"`
+	Credential string                 `json:"credential"`
+	TCPPeers   []oproto.TCPPeerConfig `json:"tcp_peers"`
+	Mux        string                 `json:"mux"`
+	Mode       string                 `json:"mode"`
+	Listen     string                 `json:"listen"`
+	Server     string                 `json:"server"`
+	ServerName string                 `json:"server_name"`
+	Target     string                 `json:"target"`
+	Route      uint64                 `json:"route_id"`
+	Grant      uint64                 `json:"grant_ref"`
+	TLS        oproto.TLSFiles        `json:"tls"`
+	Peers      []oproto.Policy        `json:"peers"`
 }
 
 func run(ctx context.Context, c configuration) error {
+	if c.ShareURI != "" {
+		profile, err := oproto.ParseShareURI(c.ShareURI)
+		if err != nil {
+			return err
+		}
+		if c.Mode != "client" || profile.Method != oproto.PSKMethod || c.Credential != "" || c.Server != "" || c.Transport != "" || c.Mux != "" || c.Route != 0 || c.Grant != 0 {
+			return errors.New("share_uri requires an unambiguous native TCP client configuration")
+		}
+		if profile.UDP == "native" || profile.UDPPort != 0 {
+			return errors.New("native UDP channel options are unavailable in this build")
+		}
+		c.Transport, c.Server, c.Mux, c.Credential = "tcp", profile.Server, profile.Mux, oproto.EncodePSKCredential(profile.Credential)
+	}
+	if c.Transport == "tcp" {
+		return runNativeTCP(ctx, c)
+	}
+	if c.Transport != "" && c.Transport != "quic" {
+		return errors.New("unsupported OProto transport")
+	}
 	tlsConfig, err := c.TLS.Load(c.ServerName)
 	if err != nil {
 		return err
@@ -45,7 +69,18 @@ func run(ctx context.Context, c configuration) error {
 				return errors.New("demo peer target must be a literal IP address")
 			}
 		}
-		server, err := oproto.NewServer(tlsConfig, c.Peers)
+		server, err := oproto.NewServer(tlsConfig, c.Peers, func(ctx context.Context, flow *oproto.DatagramFlow, r oproto.Request) {
+			defer flow.Close()
+			target, err := dialer.DialContext(ctx, "udp", r.Target)
+			if err != nil {
+				_ = flow.HandshakeFailure(err)
+				return
+			}
+			defer target.Close()
+			if flow.PacketConnHandshakeSuccess(nil) == nil {
+				relayPackets(ctx, flow, target)
+			}
+		})
 		if err != nil {
 			return err
 		}
@@ -86,46 +121,146 @@ func run(ctx context.Context, c configuration) error {
 			return err
 		}
 		defer client.Close()
-		if c.Listen == "" {
-			c.Listen = "127.0.0.1:10880"
+		return serveLocalTCP(ctx, c.Listen, func(ctx context.Context) (net.Conn, error) {
+			return client.Open(ctx, oproto.Request{Route: c.Route, Grant: c.Grant, HopLimit: 8, Target: target})
+		})
+	default:
+		return errors.New("OProto demo mode must be client or server")
+	}
+}
+
+func serveLocalTCP(ctx context.Context, address string, open func(context.Context) (net.Conn, error)) error {
+	if address == "" {
+		address = "127.0.0.1:10880"
+	}
+	host, _, err := net.SplitHostPort(address)
+	ip, ipErr := netip.ParseAddr(host)
+	if err != nil || ipErr != nil || !ip.IsLoopback() {
+		return errors.New("demo client listener must be loopback")
+	}
+	listener, err := net.Listen("tcp", address)
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
+	stop := context.AfterFunc(ctx, func() { listener.Close() })
+	defer stop()
+	fmt.Fprintln(os.Stderr, "OProto client listening on", listener.Addr())
+	slots := make(chan struct{}, 64)
+	for {
+		local, err := listener.Accept()
+		if err != nil {
+			return err
 		}
-		host, _, err := net.SplitHostPort(c.Listen)
-		ip, ipErr := netip.ParseAddr(host)
-		if err != nil || ipErr != nil || !ip.IsLoopback() {
-			return errors.New("demo client listener must be loopback")
+		select {
+		case slots <- struct{}{}:
+			go func() {
+				defer func() { <-slots }()
+				defer local.Close()
+				flow, err := open(ctx)
+				if err != nil {
+					return
+				}
+				defer flow.Close()
+				oproto.Relay(local, flow)
+			}()
+		default:
+			_ = local.Close()
+		}
+	}
+}
+
+func runNativeTCP(ctx context.Context, c configuration) error {
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	switch c.Mode {
+	case "client":
+		p, err := oproto.ParsePSKCredential(c.Credential)
+		if err != nil {
+			return err
+		}
+		if c.Route != 0 && c.Route != p.Route || c.Grant != 0 && c.Grant != p.Grant {
+			return errors.New("OProto PSK route or grant mismatch")
+		}
+		target, err := oproto.CanonicalTarget(c.Target)
+		if err != nil {
+			return err
+		}
+		if c.Mux != "" && c.Mux != "off" && c.Mux != "on" && c.Mux != "auto" {
+			return errors.New("invalid OProto mux mode")
+		}
+		client := oproto.NewTCPClient(ctx, p, c.Mux == "off", func(ctx context.Context) (net.Conn, error) { return dialer.DialContext(ctx, "tcp", c.Server) })
+		defer client.Close()
+		return serveLocalTCP(ctx, c.Listen, func(ctx context.Context) (net.Conn, error) {
+			return client.Open(ctx, oproto.Request{Route: p.Route, Grant: p.Grant, HopLimit: 8, Target: target})
+		})
+	case "server":
+		peers, err := oproto.ParseTCPPeers(c.TCPPeers)
+		if err != nil {
+			return err
+		}
+		for _, peer := range peers {
+			host, _, _ := net.SplitHostPort(peer.Target)
+			ip, err := netip.ParseAddr(host)
+			if err != nil || ip.Zone() != "" {
+				return errors.New("demo peer target must be a literal IP address")
+			}
 		}
 		listener, err := net.Listen("tcp", c.Listen)
 		if err != nil {
 			return err
 		}
 		defer listener.Close()
-		context.AfterFunc(ctx, func() { listener.Close() })
-		fmt.Fprintln(os.Stderr, "OProto client listening on", listener.Addr())
-		slots := make(chan struct{}, 64)
-		for {
-			local, err := listener.Accept()
+		return oproto.ServeTCP(ctx, listener, peers, func(ctx context.Context, flow *oproto.TCPFlow, r oproto.Request) {
+			defer flow.Close()
+			if flow.IsDatagram() {
+				target, err := dialer.DialContext(ctx, "udp", r.Target)
+				if err != nil {
+					_ = flow.HandshakeFailure(err)
+					return
+				}
+				defer target.Close()
+				if flow.PacketConnHandshakeSuccess(nil) == nil {
+					relayPackets(ctx, flow, target)
+				}
+				return
+			}
+			target, err := dialer.DialContext(ctx, "tcp", r.Target)
 			if err != nil {
-				return err
+				_ = flow.HandshakeFailure(err)
+				return
 			}
-			select {
-			case slots <- struct{}{}:
-				go func() {
-					defer func() { <-slots }()
-					defer local.Close()
-					flow, err := client.Open(ctx, oproto.Request{Route: c.Route, Grant: c.Grant, HopLimit: 8, Target: target})
-					if err != nil {
-						return
-					}
-					defer flow.Close()
-					oproto.Relay(local, flow)
-				}()
-			default:
-				local.Close()
+			defer target.Close()
+			if flow.ConnHandshakeSuccess(target) == nil {
+				oproto.Relay(flow, target)
 			}
-		}
+		})
 	default:
 		return errors.New("OProto demo mode must be client or server")
 	}
+}
+
+func relayPackets(ctx context.Context, left, right net.Conn) {
+	stop := context.AfterFunc(ctx, func() { _ = left.Close(); _ = right.Close() })
+	defer stop()
+	done := make(chan struct{})
+	forward := func(dst, src net.Conn) {
+		b := make([]byte, 65507)
+		for {
+			_ = src.SetReadDeadline(time.Now().Add(120 * time.Second))
+			n, err := src.Read(b)
+			if err != nil {
+				break
+			}
+			if _, err := dst.Write(b[:n]); err != nil {
+				break
+			}
+		}
+		_ = left.Close()
+		_ = right.Close()
+	}
+	go func() { defer close(done); forward(left, right) }()
+	forward(right, left)
+	<-done
 }
 
 func main() {

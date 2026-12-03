@@ -1,8 +1,8 @@
-# OProto QUIC prototype
+# OProto transport development builds
 
-This data-plane prototype implements the QUIC STREAM profile of the OProto v1 draft. It uses TLS 1.3 with mutually verified certificates and ALPN `oproto/1`. One authenticated link serves up to 64 client-initiated TCP flows. Stream payload is sent as native QUIC bytes after the control stream carries OPEN. The listener authorizes a client certificate fingerprint, route, grant and exact destination before routing.
+The data plane implements native PSK TCP with multiplexed STREAM and UoT, plus QUIC STREAM and QUIC DATAGRAM using mutually verified TLS 1.3. Both transports validate a provisioned peer, grant, route and exact destination before routing. Native TCP opens after the authenticated challenge. QUIC STREAM retains the client-first restriction. Use native TCP for applications where the target sends first.
 
-The prototype is for client-first traffic such as HTTP or TLS. The current QUIC implementation exposes a new client-initiated stream to the receiver when the client writes or half-closes it. A target that must speak before the client sends bytes is outside this prototype. The currently implemented profile also excludes native TCP PSK, UDP proxying, UoT, QUIC DATAGRAM, the cold-link early-data switch, and share URI import. Use explicit local configuration; Controller-managed provisioning is outside the prototype.
+Native UDP Channel, production cold-link early execution and its global control-plane switch, managed provisioning, and independent interoperability/security review remain outside this development build. The URI codec validates both draft methods and the demo can import a self-contained PSK share as a native TCP client configuration. The mTLS reference requires a separately provisioned certificate profile before it can be used by an importer.
 
 ## Demo configuration
 
@@ -54,3 +54,12 @@ Run the binary once for each configuration. With an HTTP service running on the 
 ## oboard-sb configuration
 
 Use `type: "oproto"` in manual kernel JSON. On the inbound use `listen`, `listen_port`, `tls` and `peers` as above. On the outbound use `server`, `server_port`, `server_name`, `tls`, `route_id` and `grant_ref`. TLS paths are local to the respective host. Use existing kernel routing to select the outbound. A relay can receive on an OProto inbound and route to another OProto outbound with separate credentials and a separate grant for that hop.
+
+
+## Native TCP and UoT
+
+Use `"transport": "tcp"` on both ends. For the server add `"tcp_peers": [{"credential":"<98-character PSK credential token>","target":"127.0.0.1:8080"}]`. The credential token is the userinfo value after `op1-aes128gcm:` in a provisioned OProto share URI. It contains the PSK and is secret. The same token goes in the client's `credential` field. The route and grant come from the token. Set `mux: "off"` to restrict the outbound to a single concurrent flow per link. The native client reuses established links and opens at most four when existing links reach capacity.
+
+A demo client can instead set `share_uri` to the PSK share URI and supply a local `target` and loopback `listen`. The application still uses a normal local TCP socket. The server demo can also accept OProto UDP flows, and the kernel adapter exposes UDP outbound support.
+
+Native UDP carriage through a TCP link uses UoT. QUIC links negotiate QUIC DATAGRAM with a conservative maximum of 1150 bytes of business payload before any further path limit. Keep large UDP traffic on paths with an appropriate application MTU. The kernel selects the configured OProto transport using the existing routing rules.

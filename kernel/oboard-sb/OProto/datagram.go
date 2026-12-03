@@ -1,0 +1,348 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package oproto
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	quic "github.com/sagernet/quic-go"
+	"github.com/sagernet/sing/common/pipe"
+)
+
+const (
+	datagramFrame       = 7
+	resetFrame          = 9
+	closeFrame          = 11
+	datagramLimitFrame  = 0x15
+	maxDatagramFlows    = 64
+	quicDatagramPayload = 1150
+)
+
+type DatagramHandler func(context.Context, *DatagramFlow, Request)
+
+type packetAddress string
+
+func (a packetAddress) Network() string { return "udp" }
+func (a packetAddress) String() string  { return string(a) }
+
+type queuedDatagram struct {
+	body   []byte
+	queued time.Time
+}
+
+type DatagramFlow struct {
+	conn                        *quic.Conn
+	id                          uint32
+	target                      packetAddress
+	receive                     chan queuedDatagram
+	done                        chan struct{}
+	openResult                  chan error
+	readDeadline, writeDeadline pipe.Deadline
+	lastActive                  atomic.Int64
+	limit                       atomic.Uint32
+	ready                       atomic.Bool
+	closeOnce, reportOnce       sync.Once
+	reportErr                   error
+	send                        func(frame) error
+	remove                      func()
+	server                      bool
+}
+
+func newDatagramFlow(conn *quic.Conn, id uint32, target string, send func(frame) error, remove func(), server bool) *DatagramFlow {
+	f := &DatagramFlow{
+		conn: conn, id: id, target: packetAddress(target), receive: make(chan queuedDatagram, 32), done: make(chan struct{}),
+		openResult: make(chan error, 1), readDeadline: pipe.MakeDeadline(), writeDeadline: pipe.MakeDeadline(), send: send, remove: remove, server: server,
+	}
+	f.lastActive.Store(time.Now().UnixNano())
+	f.limit.Store(quicDatagramPayload)
+	return f
+}
+
+func (f *DatagramFlow) updateLimit(limit uint32) {
+	for old := f.limit.Load(); limit < old; old = f.limit.Load() {
+		if f.limit.CompareAndSwap(old, limit) {
+			return
+		}
+	}
+}
+
+func (f *DatagramFlow) ReadFrom(p []byte) (int, net.Addr, error) {
+	for {
+		select {
+		case <-f.done:
+			return 0, nil, net.ErrClosed
+		case <-f.conn.Context().Done():
+			return 0, nil, net.ErrClosed
+		case <-f.readDeadline.Wait():
+			return 0, nil, os.ErrDeadlineExceeded
+		case packet := <-f.receive:
+			if time.Since(packet.queued) > 100*time.Millisecond || len(packet.body) > int(f.limit.Load()) {
+				continue
+			}
+			if len(p) < len(packet.body) {
+				return 0, nil, io.ErrShortBuffer
+			}
+			return copy(p, packet.body), f.target, nil
+		}
+	}
+}
+
+func (f *DatagramFlow) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if addr != nil {
+		target, err := CanonicalTarget(addr.String())
+		if err != nil || target != string(f.target) {
+			return 0, errors.New("OProto datagram destination differs from authorized flow")
+		}
+	}
+	select {
+	case <-f.done:
+		return 0, net.ErrClosed
+	case <-f.conn.Context().Done():
+		return 0, net.ErrClosed
+	case <-f.writeDeadline.Wait():
+		return 0, os.ErrDeadlineExceeded
+	default:
+	}
+	if !f.ready.Load() {
+		return 0, errors.New("OProto datagram flow is not ready")
+	}
+	if len(p) > int(f.limit.Load()) {
+		return 0, &quic.DatagramTooLargeError{MaxDatagramPayloadSize: int64(f.limit.Load())}
+	}
+	b := make([]byte, 8+len(p))
+	b[0] = datagramFrame
+	binary.BigEndian.PutUint32(b[2:], f.id)
+	binary.BigEndian.PutUint16(b[6:], uint16(len(p)))
+	copy(b[8:], p)
+	if err := f.conn.SendDatagram(b); err != nil {
+		var tooLarge *quic.DatagramTooLargeError
+		if errors.As(err, &tooLarge) && tooLarge.MaxDatagramPayloadSize > 8 {
+			f.updateLimit(uint32(tooLarge.MaxDatagramPayloadSize - 8))
+			_ = f.send(frame{datagramLimitFrame, f.id, binary.BigEndian.AppendUint16(nil, uint16(f.limit.Load()))})
+		}
+		return 0, err
+	}
+	f.lastActive.Store(time.Now().UnixNano())
+	return len(p), nil
+}
+
+func (f *DatagramFlow) finish(reply bool) error {
+	var err error
+	f.closeOnce.Do(func() {
+		close(f.done)
+		f.remove()
+		f.readDeadline.Set(time.Time{})
+		f.writeDeadline.Set(time.Time{})
+		if reply && f.conn.Context().Err() == nil {
+			err = f.send(frame{closeFrame, f.id, make([]byte, 10)})
+		}
+	})
+	return err
+}
+
+func (f *DatagramFlow) Close() error                       { return f.finish(true) }
+func (f *DatagramFlow) LocalAddr() net.Addr                { return f.conn.LocalAddr() }
+func (f *DatagramFlow) RemoteAddr() net.Addr               { return f.target }
+func (f *DatagramFlow) Read(p []byte) (int, error)         { n, _, err := f.ReadFrom(p); return n, err }
+func (f *DatagramFlow) Write(p []byte) (int, error)        { return f.WriteTo(p, nil) }
+func (f *DatagramFlow) SetReadDeadline(t time.Time) error  { f.readDeadline.Set(t); return nil }
+func (f *DatagramFlow) SetWriteDeadline(t time.Time) error { f.writeDeadline.Set(t); return nil }
+func (f *DatagramFlow) SetDeadline(t time.Time) error {
+	f.readDeadline.Set(t)
+	f.writeDeadline.Set(t)
+	return nil
+}
+
+func (f *DatagramFlow) PacketConnHandshakeSuccess(downstream net.PacketConn) error {
+	if !f.server {
+		return nil
+	}
+	if next, ok := downstream.(*DatagramFlow); ok {
+		f.updateLimit(next.limit.Load())
+	}
+	f.reportOnce.Do(func() {
+		f.ready.Store(true)
+		f.reportErr = f.send(frame{openOK, f.id, binary.BigEndian.AppendUint16(nil, uint16(f.limit.Load()))})
+		if f.reportErr != nil {
+			f.ready.Store(false)
+		}
+	})
+	return f.reportErr
+}
+
+func (f *DatagramFlow) HandshakeFailure(error) error {
+	if !f.server {
+		return nil
+	}
+	f.reportOnce.Do(func() {
+		f.reportErr = f.send(frame{openErr, f.id, binary.BigEndian.AppendUint64([]byte{0, 7}, 0)})
+		_ = f.finish(false)
+	})
+	return f.reportErr
+}
+
+type datagramSet struct {
+	mu    sync.Mutex
+	flows map[uint32]*DatagramFlow
+}
+
+func (d *datagramSet) add(conn *quic.Conn, id uint32, target string, send func(frame) error, server bool, capacity int) *DatagramFlow {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.flows) >= capacity || d.flows[id] != nil {
+		return nil
+	}
+	if d.flows == nil {
+		d.flows = make(map[uint32]*DatagramFlow)
+	}
+	f := newDatagramFlow(conn, id, target, send, func() { d.mu.Lock(); delete(d.flows, id); d.mu.Unlock() }, server)
+	d.flows[id] = f
+	return f
+}
+
+func (d *datagramSet) get(id uint32) *DatagramFlow {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.flows[id]
+}
+
+func (d *datagramSet) receive(ctx context.Context, conn *quic.Conn) {
+	for {
+		b, err := conn.ReceiveDatagram(ctx)
+		if err != nil {
+			return
+		}
+		if len(b) < 8 || b[0] != datagramFrame || b[1] != 0 || int(binary.BigEndian.Uint16(b[6:])) != len(b)-8 {
+			continue
+		}
+		f := d.get(binary.BigEndian.Uint32(b[2:]))
+		if f == nil || !f.ready.Load() || len(b)-8 > int(f.limit.Load()) {
+			continue
+		}
+		select {
+		case <-f.done:
+		case f.receive <- queuedDatagram{b[8:], time.Now()}:
+			f.lastActive.Store(time.Now().UnixNano())
+		default:
+		}
+	}
+}
+
+func (d *datagramSet) reap(ctx context.Context) {
+	tick := time.NewTicker(10 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-tick.C:
+			var expired []*DatagramFlow
+			d.mu.Lock()
+			for _, f := range d.flows {
+				if now.Sub(time.Unix(0, f.lastActive.Load())) >= 120*time.Second {
+					expired = append(expired, f)
+				}
+			}
+			d.mu.Unlock()
+			for _, f := range expired {
+				_ = f.Close()
+			}
+		}
+	}
+}
+
+func (d *datagramSet) control(f frame) (bool, error) {
+	switch f.kind {
+	case resetFrame, closeFrame:
+		if f.id == 0 || len(f.body) != 10 || binary.BigEndian.Uint64(f.body[2:]) != 0 {
+			return true, errProtocol
+		}
+		if flow := d.get(f.id); flow != nil {
+			_ = flow.finish(true)
+		}
+		return true, nil
+	case datagramLimitFrame:
+		if f.id == 0 || len(f.body) != 2 || binary.BigEndian.Uint16(f.body) == 0 {
+			return true, errProtocol
+		}
+		if flow := d.get(f.id); flow != nil {
+			flow.updateLimit(uint32(binary.BigEndian.Uint16(f.body)))
+		}
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
+func (l *clientLink) sendFrame(f frame) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.sendFrameLocked(f)
+}
+
+func (l *clientLink) sendFrameLocked(f frame) error {
+	_ = l.control.SetWriteDeadline(time.Now().Add(timeout))
+	err := writeFrame(l.control, f)
+	if err != nil {
+		_ = l.conn.CloseWithError(1, "OProto control send failed")
+	}
+	return err
+}
+
+func (c *Client) OpenDatagram(ctx context.Context, r Request) (*DatagramFlow, error) {
+	target, err := CanonicalTarget(r.Target)
+	if err != nil {
+		return nil, err
+	}
+	r.Target = target
+	body, err := openBody(r, 0)
+	if err != nil {
+		return nil, err
+	}
+	link, err := c.getLink(ctx)
+	if err != nil {
+		return nil, err
+	}
+	link.mu.Lock()
+	if link.draining || link.packetCapacity == 0 || link.next >= ^uint32(0)-2 {
+		link.mu.Unlock()
+		return nil, errors.New("OProto datagrams are unavailable on this link")
+	}
+	id := link.next
+	flow := link.packets.add(link.conn, id, target, link.sendFrame, false, link.packetCapacity)
+	if flow == nil {
+		link.mu.Unlock()
+		return nil, errors.New("OProto datagram capacity exhausted")
+	}
+	link.next += 2
+	err = link.sendFrameLocked(frame{open, id, body})
+	link.mu.Unlock()
+	if err != nil {
+		_ = flow.finish(false)
+		return nil, err
+	}
+	wait, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	select {
+	case err = <-flow.openResult:
+		if err == nil {
+			return flow, nil
+		}
+	case <-wait.Done():
+		err = wait.Err()
+	case <-flow.done:
+		err = net.ErrClosed
+	case <-link.conn.Context().Done():
+		err = net.ErrClosed
+	}
+	_ = flow.Close()
+	return nil, err
+}

@@ -22,9 +22,9 @@ import (
 const ALPN = "oproto/1"
 const timeout = 10 * time.Second
 
-func config(incoming int64) *quic.Config {
+func config(incoming int64, datagrams bool) *quic.Config {
 	return &quic.Config{
-		HandshakeIdleTimeout: timeout, MaxIdleTimeout: time.Minute, KeepAlivePeriod: 20 * time.Second,
+		EnableDatagrams: datagrams, HandshakeIdleTimeout: timeout, MaxIdleTimeout: time.Minute, KeepAlivePeriod: 20 * time.Second,
 		MaxIncomingStreams: incoming, MaxIncomingUniStreams: -1,
 		InitialStreamReceiveWindow: 16384, MaxStreamReceiveWindow: 1 << 20,
 		InitialConnectionReceiveWindow: 2 << 20, MaxConnectionReceiveWindow: 8 << 20,
@@ -108,13 +108,16 @@ type Client struct {
 }
 
 type clientLink struct {
-	conn     *quic.Conn
-	control  *quic.Stream
-	mu       sync.Mutex
-	next     uint32
-	capacity int
-	active   int
-	pending  map[uint32]*Stream
+	conn           *quic.Conn
+	control        *quic.Stream
+	mu             sync.Mutex
+	next           uint32
+	capacity       int
+	active         int
+	pending        map[uint32]*Stream
+	packets        datagramSet
+	packetCapacity int
+	draining       bool
 }
 
 func NewClient(tlsConfig *tls.Config, dial func(context.Context) (net.Conn, error)) (*Client, error) {
@@ -135,7 +138,7 @@ func (c *Client) connectLink(ctx context.Context) (*clientLink, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn, err := quic.DialConn(ctx, socket, c.tls, config(-1))
+	conn, err := quic.DialConn(ctx, socket, c.tls, config(-1, true))
 	if err != nil {
 		socket.Close()
 		return nil, err
@@ -144,13 +147,14 @@ func (c *Client) connectLink(ctx context.Context) (*clientLink, error) {
 	control, err := conn.OpenStreamSync(ctx)
 	if err == nil {
 		control.SetDeadline(time.Now().Add(timeout))
-		err = writeFrame(control, settingsFrame(0))
+		err = writeFrame(control, settingsFrame(0, conn.ConnectionState().SupportsDatagrams.Remote))
 	}
 	var capacity uint64
+	var packetCapacity int
 	if err == nil {
-		capacity, err = readSettings(control)
+		capacity, packetCapacity, err = readSettings(control)
 	}
-	if err != nil || capacity == 0 {
+	if err != nil || capacity == 0 && packetCapacity == 0 {
 		conn.CloseWithError(1, "OProto negotiation failed")
 		if err == nil {
 			err = errProtocol
@@ -159,6 +163,11 @@ func (c *Client) connectLink(ctx context.Context) (*clientLink, error) {
 	}
 	control.SetDeadline(time.Time{})
 	link := &clientLink{conn: conn, control: control, next: 1, capacity: int(capacity), pending: make(map[uint32]*Stream)}
+	if conn.ConnectionState().SupportsDatagrams.Remote {
+		link.packetCapacity = packetCapacity
+		go link.packets.receive(conn.Context(), conn)
+		go link.packets.reap(conn.Context())
+	}
 	go link.responses()
 	return link, nil
 }
@@ -224,7 +233,7 @@ func (c *Client) Open(ctx context.Context, r Request) (*Stream, error) {
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
-	if l.active >= l.capacity || len(l.pending) >= l.capacity || l.next >= ^uint32(0)-2 {
+	if l.draining || l.active >= l.capacity || len(l.pending) >= l.capacity || l.next >= ^uint32(0)-2 {
 		return nil, errors.New("OProto link capacity exhausted")
 	}
 	stream, err := l.conn.OpenStream()
@@ -259,8 +268,36 @@ func (l *clientLink) responses() {
 		}
 		if f.kind == goAway && f.id == 0 && len(f.body) == 6 {
 			l.mu.Lock()
-			l.capacity = 0
+			l.draining = true
 			l.mu.Unlock()
+			continue
+		}
+		if handled, err := l.packets.control(f); handled {
+			if err != nil {
+				return
+			}
+			continue
+		}
+		if packet := l.packets.get(f.id); packet != nil {
+			switch f.kind {
+			case openOK:
+				if len(f.body) != 2 || binary.BigEndian.Uint16(f.body) == 0 || !packet.ready.CompareAndSwap(false, true) {
+					return
+				}
+				packet.updateLimit(uint32(binary.BigEndian.Uint16(f.body)))
+				packet.openResult <- nil
+			case openErr:
+				if len(f.body) != 10 || binary.BigEndian.Uint64(f.body[2:]) != 0 {
+					return
+				}
+				packet.openResult <- errors.New("OProto datagram open rejected")
+				_ = packet.finish(false)
+			default:
+				return
+			}
+			continue
+		}
+		if f.kind == openOK && len(f.body) == 2 && binary.BigEndian.Uint16(f.body) != 0 {
 			continue
 		}
 		switch f.kind {
@@ -280,6 +317,12 @@ func (l *clientLink) responses() {
 		delete(l.pending, f.id)
 		l.mu.Unlock()
 		if s == nil {
+			l.mu.Lock()
+			issued := f.id%2 == 1 && f.id < l.next
+			l.mu.Unlock()
+			if issued {
+				continue
+			}
 			return
 		}
 		s.openResult <- f.kind == openOK
@@ -305,11 +348,12 @@ type policyKey struct {
 type Handler func(context.Context, *Stream, Request)
 
 type Server struct {
-	tls     *tls.Config
-	allowed map[policyKey]struct{}
+	tls       *tls.Config
+	allowed   map[policyKey]struct{}
+	datagrams DatagramHandler
 }
 
-func NewServer(tlsConfig *tls.Config, policies []Policy) (*Server, error) {
+func NewServer(tlsConfig *tls.Config, policies []Policy, datagrams ...DatagramHandler) (*Server, error) {
 	if tlsConfig == nil || tlsConfig.ClientCAs == nil || len(tlsConfig.Certificates) == 0 {
 		return nil, errors.New("OProto requires a server certificate and client CA")
 	}
@@ -330,11 +374,15 @@ func NewServer(tlsConfig *tls.Config, policies []Policy) (*Server, error) {
 	tlsConfig.NextProtos = []string{ALPN}
 	tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert
 	tlsConfig.SessionTicketsDisabled = true
-	return &Server{tls: tlsConfig, allowed: allowed}, nil
+	server := &Server{tls: tlsConfig, allowed: allowed}
+	if len(datagrams) > 0 {
+		server.datagrams = datagrams[0]
+	}
+	return server, nil
 }
 
 func (s *Server) Listen(socket net.PacketConn) (*quic.Listener, error) {
-	return quic.Listen(socket, s.tls, config(maxFlows+1))
+	return quic.Listen(socket, s.tls, config(maxFlows+1, s.datagrams != nil))
 }
 
 func (s *Server) Serve(ctx context.Context, listener *quic.Listener, handler Handler) error {
@@ -350,7 +398,7 @@ func (s *Server) Serve(ctx context.Context, listener *quic.Listener, handler Han
 		}
 		select {
 		case slots <- struct{}{}:
-			handlers.Go(func() { defer func() { <-slots }(); serveLink(ctx, conn, s.allowed, handler) })
+			handlers.Go(func() { defer func() { <-slots }(); serveLink(ctx, conn, s.allowed, handler, s.datagrams) })
 		default:
 			conn.CloseWithError(0xa, "OProto link limit")
 		}
@@ -364,7 +412,7 @@ type pendingFlow struct {
 	expires time.Time
 }
 
-func serveLink(parent context.Context, conn *quic.Conn, allowed map[policyKey]struct{}, handler Handler) {
+func serveLink(parent context.Context, conn *quic.Conn, allowed map[policyKey]struct{}, handler Handler, handleDatagram DatagramHandler) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	stop := context.AfterFunc(conn.Context(), cancel)
@@ -392,10 +440,12 @@ func serveLink(parent context.Context, conn *quic.Conn, allowed map[policyKey]st
 		return
 	}
 	control.SetDeadline(time.Now().Add(timeout))
-	if _, err = readSettings(control); err != nil {
+	_, packetCapacity, err := readSettings(control)
+	if err != nil {
 		return
 	}
-	if err = writeFrame(control, settingsFrame(maxFlows)); err != nil {
+	enableDatagrams := handleDatagram != nil && packetCapacity > 0 && conn.ConnectionState().SupportsDatagrams.Remote
+	if err = writeFrame(control, settingsFrame(maxFlows, enableDatagrams)); err != nil {
 		return
 	}
 	control.SetDeadline(time.Time{})
@@ -412,6 +462,11 @@ func serveLink(parent context.Context, conn *quic.Conn, allowed map[policyKey]st
 	}
 	reject := func(id uint32, code uint16) error {
 		return reply(frame{openErr, id, binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint16(nil, code), 0)})
+	}
+	var packets datagramSet
+	if enableDatagrams {
+		go packets.receive(ctx, conn)
+		go packets.reap(ctx)
 	}
 	frames := make(chan frame)
 	streams := make(chan *quic.Stream)
@@ -481,12 +536,38 @@ func serveLink(parent context.Context, conn *quic.Conn, allowed map[policyKey]st
 			if f.kind >= 0x80 {
 				continue
 			}
+			if handled, err := packets.control(f); handled {
+				if err != nil {
+					return
+				}
+				continue
+			}
 			if f.kind != open || f.id <= lastID || f.id%2 != 1 {
 				return
 			}
 			lastID = f.id
 			r, id, initial, err := parseOpen(f.body)
-			if err != nil || id <= lastStream {
+			if err != nil {
+				return
+			}
+			if id == 0 {
+				if !enableDatagrams {
+					_ = reject(f.id, 0xd)
+					continue
+				}
+				if _, ok := allowed[policyKey{peer, r.Route, r.Grant, r.Target}]; !ok {
+					_ = reject(f.id, 2)
+					continue
+				}
+				packet := packets.add(conn, f.id, r.Target, reply, true, maxDatagramFlows)
+				if packet == nil {
+					_ = reject(f.id, 0xa)
+					continue
+				}
+				go handleDatagram(ctx, packet, r)
+				continue
+			}
+			if id <= lastStream {
 				return
 			}
 			lastStream = id
