@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,8 +10,12 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/OboardProject/oboard-agent/internal/model"
 )
@@ -300,6 +305,52 @@ type cfMeshRoundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f cfMeshRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
+func startTestCFMeshInstaller(t *testing.T, installerRunner *Runner) string {
+	t.Helper()
+	// Keep Unix socket path short on macOS (<104 bytes).
+	sockDir, err := os.MkdirTemp("/tmp", "ob-cfmesh-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "i.sock")
+	installerRunner.cfMeshInstallerLockPath = filepath.Join(sockDir, "i.lock")
+	if installerRunner.config.Load() == nil {
+		installerRunner.config.Store(&Config{StateDir: t.TempDir()})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- ServeCFMeshInstaller(ctx, installerRunner, sockPath, 30*time.Second)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+		}
+	})
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := CheckCFMeshInstallerSocket(context.Background(), sockPath); err == nil {
+			return sockPath
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("test cf-mesh installer socket did not become ready at %s", sockPath)
+	return sockPath
+}
+
+func mockGPGDearmorWrite0600(args []string) error {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "-o" {
+			// Simulate real GPG writing 0600 output (root:root under UMask=0077).
+			return os.WriteFile(args[i+1], []byte("binary-gpg-keyring-bytes"), 0o600)
+		}
+	}
+	return errors.New("missing -o arg")
+}
+
 func TestCFMeshAptInstallAutoFixesMissingDeps(t *testing.T) {
 	root := true
 	hasGPG := false
@@ -308,7 +359,7 @@ func TestCFMeshAptInstallAutoFixesMissingDeps(t *testing.T) {
 	var commands []string
 	rootDir := t.TempDir()
 
-	r := &Runner{
+	installerRunner := &Runner{
 		hostInfo:               hostStaticInfo{Distro: distroInfo{ID: "debian", Version: "13", ServiceManager: "systemd"}},
 		cfMeshOSOverride:       "linux",
 		cfMeshArchOverride:     "amd64",
@@ -344,7 +395,6 @@ func TestCFMeshAptInstallAutoFixesMissingDeps(t *testing.T) {
 			commands = append(commands, cmd)
 			switch {
 			case cmd == "apt-get install -y -qq gnupg ca-certificates":
-				// Must happen BEFORE Cloudflare APT repo is written.
 				if _, err := os.Stat(filepath.Join(rootDir, strings.TrimPrefix(cfMeshAPTSourcesPath, "/"))); err == nil {
 					t.Fatalf("cloudflare APT source must not be written before missing deps are installed")
 				}
@@ -355,6 +405,9 @@ func TestCFMeshAptInstallAutoFixesMissingDeps(t *testing.T) {
 				if !hasGPG {
 					return "gpg not found", errors.New("exit 127")
 				}
+				if err := mockGPGDearmorWrite0600(args); err != nil {
+					return err.Error(), err
+				}
 				return "", nil
 			case cmd == "apt-get install -y -qq cloudflare-warp":
 				hasWarpCLI = true
@@ -363,22 +416,54 @@ func TestCFMeshAptInstallAutoFixesMissingDeps(t *testing.T) {
 				return "warp-cli 2026.5.10", nil
 			case cmd == "systemctl cat warp-svc":
 				return "[Unit]\nDescription=Cloudflare Zero Trust Client Daemon\n", nil
-			case cmd == "ip -4 route show":
+			default:
+				return "", nil
+			}
+		},
+	}
+	sockPath := startTestCFMeshInstaller(t, installerRunner)
+
+	// Resident Agent (KT scenario: never runs apt-get or gpg in-process!)
+	resident := &Runner{
+		hostInfo:                  hostStaticInfo{Distro: distroInfo{ID: "debian", Version: "13", ServiceManager: "systemd"}},
+		cfMeshOSOverride:          "linux",
+		cfMeshArchOverride:        "amd64",
+		cfMeshRootOverride:        &root,
+		cfMeshInstallerSocketPath: sockPath,
+		cfMeshLookPath: func(name string) bool {
+			return name == "warp-cli" && hasWarpCLI
+		},
+		cfMeshExec: func(_ context.Context, name string, args ...string) (string, error) {
+			if name == "apt-get" || name == "gpg" {
+				t.Fatalf("resident Agent must NEVER invoke %s directly: %v", name, args)
+			}
+			cmd := name + " " + strings.Join(args, " ")
+			switch cmd {
+			case "warp-cli --version":
+				return "warp-cli 2026.5.10", nil
+			case "systemctl cat warp-svc":
+				return "[Unit]\nDescription=Cloudflare Zero Trust Client Daemon\n", nil
+			case "ip -4 route show":
 				return "default via 203.0.113.1 dev eth0\n", nil
 			default:
 				return "", nil
 			}
 		},
 	}
-	r.config.Store(&Config{StateDir: t.TempDir()})
+	resident.config.Store(&Config{StateDir: t.TempDir()})
 
-	res, err := r.runCFMeshManageTask(context.Background(), model.CFMeshManageTaskPayload{
+	res, err := resident.runCFMeshManageTask(context.Background(), model.CFMeshManageTaskPayload{
 		Action:       model.CFMeshActionInstall,
 		Organization: "obrdx-mesh",
 		MeshCIDR:     "100.96.0.0/12",
 	})
-	if err != nil || !res.OK || !res.Installed || res.PackageName != "cloudflare-warp" {
-		t.Fatalf("expected apt install with dep auto-fix to succeed, got res=%+v err=%v", res, err)
+	if err != nil || !res.OK || !res.Installed || res.PackageName != "cloudflare-warp" || !res.InstallerReady {
+		t.Fatalf("expected apt install via socket service to succeed, got res=%+v err=%v", res, err)
+	}
+	keyringPath := filepath.Join(rootDir, strings.TrimPrefix(cfMeshAPTKeyringPath, "/"))
+	info, err := os.Stat(keyringPath)
+	if err != nil || info.Mode().Perm() != 0o644 {
+		t.Fatalf("expected keyring published with 0644, got stat=%v err=%v", info, err)
 	}
 	sourcesRaw, err := os.ReadFile(filepath.Join(rootDir, strings.TrimPrefix(cfMeshAPTSourcesPath, "/")))
 	if err != nil {
@@ -398,7 +483,7 @@ func TestCFMeshAptInstallMissingDepFailureStopsCleanly(t *testing.T) {
 	root := true
 	rootDir := t.TempDir()
 
-	r := &Runner{
+	installerRunner := &Runner{
 		hostInfo:               hostStaticInfo{Distro: distroInfo{ID: "debian", Version: "13", ServiceManager: "systemd"}},
 		cfMeshOSOverride:       "linux",
 		cfMeshArchOverride:     "amd64",
@@ -416,15 +501,28 @@ func TestCFMeshAptInstallMissingDepFailureStopsCleanly(t *testing.T) {
 			if cmd == "apt-get install -y -qq gnupg" {
 				return "E: Unable to locate package gnupg", errors.New("exit 100")
 			}
-			if cmd == "ip -4 route show" {
+			return "", nil
+		},
+	}
+	sockPath := startTestCFMeshInstaller(t, installerRunner)
+
+	resident := &Runner{
+		hostInfo:                  hostStaticInfo{Distro: distroInfo{ID: "debian", Version: "13", ServiceManager: "systemd"}},
+		cfMeshOSOverride:          "linux",
+		cfMeshArchOverride:        "amd64",
+		cfMeshRootOverride:        &root,
+		cfMeshInstallerSocketPath: sockPath,
+		cfMeshLookPath:            func(string) bool { return false },
+		cfMeshExec: func(_ context.Context, name string, args ...string) (string, error) {
+			if name == "ip" {
 				return "default via 203.0.113.1 dev eth0\n", nil
 			}
 			return "", nil
 		},
 	}
-	r.config.Store(&Config{StateDir: t.TempDir()})
+	resident.config.Store(&Config{StateDir: t.TempDir()})
 
-	res, err := r.runCFMeshManageTask(context.Background(), model.CFMeshManageTaskPayload{
+	res, err := resident.runCFMeshManageTask(context.Background(), model.CFMeshManageTaskPayload{
 		Action:       model.CFMeshActionInstall,
 		Organization: "obrdx-mesh",
 		MeshCIDR:     "100.96.0.0/12",
@@ -608,7 +706,7 @@ func TestCFMeshPreferHeadlessPackageOnFreshInstall(t *testing.T) {
 		root := true
 		hasWarpCLI := false
 		installedPkg := ""
-		r := &Runner{
+		installerRunner := &Runner{
 			hostInfo:               hostStaticInfo{Distro: distroInfo{ID: "debian", Version: "13", ServiceManager: "systemd"}},
 			cfMeshOSOverride:       "linux",
 			cfMeshArchOverride:     "amd64",
@@ -623,6 +721,11 @@ func TestCFMeshPreferHeadlessPackageOnFreshInstall(t *testing.T) {
 			cfMeshExec: func(_ context.Context, name string, args ...string) (string, error) {
 				cmd := name + " " + strings.Join(args, " ")
 				switch {
+				case strings.HasPrefix(cmd, "gpg --yes --dearmor -o "):
+					if err := mockGPGDearmorWrite0600(args); err != nil {
+						return err.Error(), err
+					}
+					return "", nil
 				case cmd == "apt-cache show cloudflare-mesh":
 					return "Package: cloudflare-mesh\nVersion: 2026.5.10\n", nil
 				case strings.HasPrefix(cmd, "apt-get install -y -qq "):
@@ -633,15 +736,35 @@ func TestCFMeshPreferHeadlessPackageOnFreshInstall(t *testing.T) {
 					return "warp-cli 2026.5.10", nil
 				case cmd == "systemctl cat warp-svc":
 					return "[Unit]\n", nil
-				case cmd == "ip -4 route show":
+				default:
+					return "", nil
+				}
+			},
+		}
+		sockPath := startTestCFMeshInstaller(t, installerRunner)
+		resident := &Runner{
+			hostInfo:                  hostStaticInfo{Distro: distroInfo{ID: "debian", Version: "13", ServiceManager: "systemd"}},
+			cfMeshOSOverride:          "linux",
+			cfMeshArchOverride:        "amd64",
+			cfMeshRootOverride:        &root,
+			cfMeshInstallerSocketPath: sockPath,
+			cfMeshLookPath:            func(name string) bool { return name == "warp-cli" && hasWarpCLI },
+			cfMeshExec: func(_ context.Context, name string, args ...string) (string, error) {
+				cmd := name + " " + strings.Join(args, " ")
+				switch cmd {
+				case "warp-cli --version":
+					return "warp-cli 2026.5.10", nil
+				case "systemctl cat warp-svc":
+					return "[Unit]\n", nil
+				case "ip -4 route show":
 					return "default via 203.0.113.1 dev eth0\n", nil
 				default:
 					return "", nil
 				}
 			},
 		}
-		r.config.Store(&Config{StateDir: t.TempDir()})
-		res, err := r.runCFMeshManageTask(context.Background(), model.CFMeshManageTaskPayload{
+		resident.config.Store(&Config{StateDir: t.TempDir()})
+		res, err := resident.runCFMeshManageTask(context.Background(), model.CFMeshManageTaskPayload{
 			Action:   model.CFMeshActionInstall,
 			MeshCIDR: "100.96.0.0/12",
 		})
@@ -654,7 +777,7 @@ func TestCFMeshPreferHeadlessPackageOnFreshInstall(t *testing.T) {
 		root := true
 		hasWarpCLI := false
 		installedPkg := ""
-		r := &Runner{
+		installerRunner := &Runner{
 			hostInfo:           hostStaticInfo{Distro: distroInfo{ID: "rocky", Version: "9.4", ServiceManager: "systemd"}},
 			cfMeshOSOverride:   "linux",
 			cfMeshArchOverride: "amd64",
@@ -678,15 +801,35 @@ func TestCFMeshPreferHeadlessPackageOnFreshInstall(t *testing.T) {
 					return "warp-cli 2026.5.10", nil
 				case cmd == "systemctl cat warp-svc":
 					return "[Unit]\n", nil
-				case cmd == "ip -4 route show":
+				default:
+					return "", nil
+				}
+			},
+		}
+		sockPath := startTestCFMeshInstaller(t, installerRunner)
+		resident := &Runner{
+			hostInfo:                  hostStaticInfo{Distro: distroInfo{ID: "rocky", Version: "9.4", ServiceManager: "systemd"}},
+			cfMeshOSOverride:          "linux",
+			cfMeshArchOverride:        "amd64",
+			cfMeshRootOverride:        &root,
+			cfMeshInstallerSocketPath: sockPath,
+			cfMeshLookPath:            func(name string) bool { return name == "warp-cli" && hasWarpCLI },
+			cfMeshExec: func(_ context.Context, name string, args ...string) (string, error) {
+				cmd := name + " " + strings.Join(args, " ")
+				switch cmd {
+				case "warp-cli --version":
+					return "warp-cli 2026.5.10", nil
+				case "systemctl cat warp-svc":
+					return "[Unit]\n", nil
+				case "ip -4 route show":
 					return "default via 203.0.113.1 dev eth0\n", nil
 				default:
 					return "", nil
 				}
 			},
 		}
-		r.config.Store(&Config{StateDir: t.TempDir()})
-		res, err := r.runCFMeshManageTask(context.Background(), model.CFMeshManageTaskPayload{
+		resident.config.Store(&Config{StateDir: t.TempDir()})
+		res, err := resident.runCFMeshManageTask(context.Background(), model.CFMeshManageTaskPayload{
 			Action:   model.CFMeshActionInstall,
 			MeshCIDR: "100.96.0.0/12",
 		})
@@ -698,11 +841,12 @@ func TestCFMeshPreferHeadlessPackageOnFreshInstall(t *testing.T) {
 	t.Run("existing installed warp-cli is preserved without uninstall or replacement", func(t *testing.T) {
 		root := true
 		r := &Runner{
-			hostInfo:           hostStaticInfo{Distro: distroInfo{ID: "debian", Version: "13", ServiceManager: "systemd"}},
-			cfMeshOSOverride:   "linux",
-			cfMeshArchOverride: "amd64",
-			cfMeshRootOverride: &root,
-			cfMeshLookPath:     func(name string) bool { return name == "warp-cli" || name == "apt-get" },
+			hostInfo:                  hostStaticInfo{Distro: distroInfo{ID: "debian", Version: "13", ServiceManager: "systemd"}},
+			cfMeshOSOverride:          "linux",
+			cfMeshArchOverride:        "amd64",
+			cfMeshRootOverride:        &root,
+			cfMeshInstallerSocketPath: filepath.Join(t.TempDir(), "nonexistent.sock"),
+			cfMeshLookPath:            func(name string) bool { return name == "warp-cli" || name == "apt-get" },
 			cfMeshExec: func(_ context.Context, name string, args ...string) (string, error) {
 				if name == "apt-get" || name == "apt-cache" {
 					t.Fatalf("existing client must not trigger package manager call: %s %v", name, args)
@@ -731,6 +875,289 @@ func TestCFMeshPreferHeadlessPackageOnFreshInstall(t *testing.T) {
 		})
 		if err != nil || !res.OK || !res.Installed {
 			t.Fatalf("expected existing client preserved, got res=%+v err=%v", res, err)
+		}
+	})
+}
+
+func TestCFMeshKeyringRepairsExisting0600AndRepeatsCleanly(t *testing.T) {
+	root := true
+	rootDir := t.TempDir()
+	keyringPath := filepath.Join(rootDir, strings.TrimPrefix(cfMeshAPTKeyringPath, "/"))
+	if err := os.MkdirAll(filepath.Dir(keyringPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// YT scenario: preexisting broken 0600 keyring from older install.
+	if err := os.WriteFile(keyringPath, []byte("old-0600-keyring"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	aptReadableChecks := 0
+	r := &Runner{
+		hostInfo:               hostStaticInfo{Distro: distroInfo{ID: "debian", Version: "13", ServiceManager: "systemd"}},
+		cfMeshOSOverride:       "linux",
+		cfMeshArchOverride:     "amd64",
+		cfMeshRootOverride:     &root,
+		cfMeshCodenameOverride: "trixie",
+		cfMeshRootDir:          rootDir,
+		cfMeshLookPath:         func(name string) bool { return name == "apt-get" || name == "gpg" },
+		cfMeshFileExists:       func(path string) bool { return path == "/etc/ssl/certs/ca-certificates.crt" },
+		cfMeshFetchURL:         func(_ context.Context, _ string, _ int64) ([]byte, error) { return []byte("asc-key"), nil },
+		cfMeshVerifyAptReadable: func(ctx context.Context, path string) error {
+			aptReadableChecks++
+			return cfMeshVerifyKeyringReadableByAptOS(ctx, path)
+		},
+		cfMeshExec: func(_ context.Context, name string, args ...string) (string, error) {
+			cmd := name + " " + strings.Join(args, " ")
+			switch {
+			case strings.HasPrefix(cmd, "gpg --yes --dearmor -o "):
+				// Ensure GPG never writes directly to final keyringPath!
+				for i := 0; i+1 < len(args); i++ {
+					if args[i] == "-o" && args[i+1] == keyringPath {
+						t.Fatalf("gpg --dearmor must write to isolated temp dir, not directly to %s", keyringPath)
+					}
+				}
+				if err := mockGPGDearmorWrite0600(args); err != nil {
+					return err.Error(), err
+				}
+				return "", nil
+			case cmd == "apt-get update -qq":
+				info, err := os.Stat(keyringPath)
+				if err != nil || info.Mode().Perm() != 0o644 {
+					t.Fatalf("keyring must be 0644 before apt-get update, got info=%v err=%v", info, err)
+				}
+				return "", nil
+			case cmd == "apt-cache show cloudflare-mesh":
+				return "Package: cloudflare-mesh\n", nil
+			default:
+				return "", nil
+			}
+		},
+	}
+
+	// Run twice consecutively (YT acceptance gate: both runs leave 0644 and _apt readable).
+	for attempt := 1; attempt <= 2; attempt++ {
+		pkg, err := r.installCloudflareAptPackage(context.Background(), "trixie")
+		if err != nil || pkg != "cloudflare-mesh" {
+			t.Fatalf("attempt %d failed: pkg=%q err=%v", attempt, pkg, err)
+		}
+		info, err := os.Stat(keyringPath)
+		if err != nil || info.Mode().Perm() != 0o644 {
+			t.Fatalf("attempt %d: expected keyring mode 0644, got %v err=%v", attempt, info, err)
+		}
+	}
+	if aptReadableChecks != 2 {
+		t.Fatalf("expected 2 _apt readability checks, got %d", aptReadableChecks)
+	}
+}
+
+func TestCFMeshKeyringFailureDoesNotPublishOrRunAptUpdate(t *testing.T) {
+	t.Run("gpg dearmor error keeps keyring untouched and skips apt-get update", func(t *testing.T) {
+		root := true
+		rootDir := t.TempDir()
+		aptUpdateCalled := false
+		r := &Runner{
+			cfMeshRootOverride: &root,
+			cfMeshRootDir:      rootDir,
+			cfMeshLookPath:     func(name string) bool { return name == "apt-get" || name == "gpg" },
+			cfMeshFileExists:   func(path string) bool { return path == "/etc/ssl/certs/ca-certificates.crt" },
+			cfMeshFetchURL:     func(_ context.Context, _ string, _ int64) ([]byte, error) { return []byte("bad-key"), nil },
+			cfMeshExec: func(_ context.Context, name string, args ...string) (string, error) {
+				cmd := name + " " + strings.Join(args, " ")
+				if strings.HasPrefix(cmd, "gpg --yes --dearmor") {
+					return "gpg: no valid OpenPGP data found", errors.New("exit 2")
+				}
+				if cmd == "apt-get update -qq" {
+					aptUpdateCalled = true
+				}
+				return "", nil
+			},
+		}
+		_, err := r.installCloudflareAptPackage(context.Background(), "trixie")
+		var typed *cfMeshTypedError
+		if !errors.As(err, &typed) || typed.Code != model.CFMeshFailureAptSignatureFailed || typed.Retryable {
+			t.Fatalf("expected non-retryable apt_signature_failed, got err=%v", err)
+		}
+		if aptUpdateCalled {
+			t.Fatalf("apt-get update must not run when gpg dearmor fails")
+		}
+		if _, statErr := os.Stat(filepath.Join(rootDir, strings.TrimPrefix(cfMeshAPTKeyringPath, "/"))); statErr == nil {
+			t.Fatalf("formal keyring must not be published when gpg dearmor fails")
+		}
+	})
+
+	t.Run("unreadable keyring by _apt skips apt-get update", func(t *testing.T) {
+		root := true
+		rootDir := t.TempDir()
+		aptUpdateCalled := false
+		r := &Runner{
+			cfMeshRootOverride: &root,
+			cfMeshRootDir:      rootDir,
+			cfMeshLookPath:     func(name string) bool { return name == "apt-get" || name == "gpg" },
+			cfMeshFileExists:   func(path string) bool { return path == "/etc/ssl/certs/ca-certificates.crt" },
+			cfMeshFetchURL:     func(_ context.Context, _ string, _ int64) ([]byte, error) { return []byte("key"), nil },
+			cfMeshVerifyAptReadable: func(_ context.Context, _ string) error {
+				return errors.New("_apt cannot read keyring")
+			},
+			cfMeshExec: func(_ context.Context, name string, args ...string) (string, error) {
+				cmd := name + " " + strings.Join(args, " ")
+				if strings.HasPrefix(cmd, "gpg --yes --dearmor") {
+					_ = mockGPGDearmorWrite0600(args)
+					return "", nil
+				}
+				if cmd == "apt-get update -qq" {
+					aptUpdateCalled = true
+				}
+				return "", nil
+			},
+		}
+		_, err := r.installCloudflareAptPackage(context.Background(), "trixie")
+		var typed *cfMeshTypedError
+		if !errors.As(err, &typed) || typed.Code != model.CFMeshFailureAptSignatureFailed || typed.Retryable {
+			t.Fatalf("expected non-retryable apt_signature_failed, got err=%v", err)
+		}
+		if aptUpdateCalled {
+			t.Fatalf("apt-get update must not run when _apt readability check fails")
+		}
+	})
+}
+
+func TestCFMeshInstallerUnavailableNeverFallsBackToResidentAPT(t *testing.T) {
+	root := true
+	resident := &Runner{
+		hostInfo:                  hostStaticInfo{Distro: distroInfo{ID: "debian", Version: "13", ServiceManager: "systemd"}},
+		cfMeshOSOverride:          "linux",
+		cfMeshArchOverride:        "amd64",
+		cfMeshRootOverride:        &root,
+		cfMeshInstallerSocketPath: filepath.Join(t.TempDir(), "missing.sock"),
+		cfMeshLookPath:            func(name string) bool { return name == "apt-get" || name == "gpg" },
+		cfMeshExec: func(_ context.Context, name string, args ...string) (string, error) {
+			if name == "apt-get" || name == "gpg" {
+				t.Fatalf("resident Agent must NEVER fall back to in-process %s", name)
+			}
+			if name == "ip" {
+				return "default via 203.0.113.1 dev eth0\n", nil
+			}
+			return "", nil
+		},
+	}
+	resident.config.Store(&Config{StateDir: t.TempDir()})
+
+	if slices.Contains(resident.agentCapabilities(nil), model.AgentCapabilityCFMeshInstaller) {
+		t.Fatalf("must not advertise cf_mesh_installer_v1 when socket is unavailable")
+	}
+
+	res, err := resident.runCFMeshManageTask(context.Background(), model.CFMeshManageTaskPayload{
+		Action:   model.CFMeshActionInstall,
+		MeshCIDR: "100.96.0.0/12",
+	})
+	if err == nil || res.OK {
+		t.Fatalf("expected installer_unavailable error, got res=%+v err=%v", res, err)
+	}
+	if res.FailureCode != model.CFMeshFailureInstallerUnavailable || res.Retryable {
+		t.Fatalf("expected non-retryable installer_unavailable (NOT missing_dependency), got %+v", res)
+	}
+}
+
+func TestCFMeshInstallerContractCoalescingAndAptErrorClassification(t *testing.T) {
+	t.Run("rejects arbitrary parameters and coalesces concurrent requests", func(t *testing.T) {
+		root := true
+		hasWarpCLI := false
+		var installCalls atomic.Int32
+		installerRunner := &Runner{
+			hostInfo:               hostStaticInfo{Distro: distroInfo{ID: "debian", Version: "13", ServiceManager: "systemd"}},
+			cfMeshOSOverride:       "linux",
+			cfMeshArchOverride:     "amd64",
+			cfMeshRootOverride:     &root,
+			cfMeshCodenameOverride: "trixie",
+			cfMeshRootDir:          t.TempDir(),
+			cfMeshLookPath:         func(name string) bool { return name == "apt-get" || name == "gpg" || (name == "warp-cli" && hasWarpCLI) },
+			cfMeshFileExists:       func(path string) bool { return path == "/etc/ssl/certs/ca-certificates.crt" },
+			cfMeshFetchURL:         func(_ context.Context, _ string, _ int64) ([]byte, error) { return []byte("key"), nil },
+			cfMeshExec: func(_ context.Context, name string, args ...string) (string, error) {
+				cmd := name + " " + strings.Join(args, " ")
+				switch {
+				case strings.HasPrefix(cmd, "gpg --yes --dearmor -o "):
+					_ = mockGPGDearmorWrite0600(args)
+					return "", nil
+				case cmd == "apt-cache show cloudflare-mesh":
+					return "Package: cloudflare-mesh\n", nil
+				case cmd == "apt-get install -y -qq cloudflare-mesh":
+					installCalls.Add(1)
+					time.Sleep(150 * time.Millisecond)
+					hasWarpCLI = true
+					return "", nil
+				case cmd == "warp-cli --version":
+					return "warp-cli 2026.5.10", nil
+				case cmd == "systemctl cat warp-svc":
+					return "[Unit]\n", nil
+				default:
+					return "", nil
+				}
+			},
+		}
+		sockPath := startTestCFMeshInstaller(t, installerRunner)
+
+		// Dynamic capability advertised once socket responds cf_mesh_installer_v1.
+		resident := &Runner{cfMeshInstallerSocketPath: sockPath}
+		resident.config.Store(&Config{StateDir: t.TempDir()})
+		if !slices.Contains(resident.agentCapabilities(nil), model.AgentCapabilityCFMeshInstaller) {
+			t.Fatalf("expected cf_mesh_installer_v1 advertised when socket is live")
+		}
+
+		// Fixed API rejects custom repo/package/shell/token fields with HTTP 400.
+		client := cfMeshInstallerHTTPClient(sockPath, 5*time.Second)
+		badReq, _ := http.NewRequest(http.MethodPost, "http://cf-mesh-installer/ensure-cf-mesh-client", bytes.NewReader([]byte(`{"repo":"https://evil.example","package":"bash","token":"secret"}`)))
+		badResp, err := client.Do(badReq)
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		_ = badResp.Body.Close()
+		if badResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected HTTP 400 rejecting custom params, got %d", badResp.StatusCode)
+		}
+
+		// Concurrent requests coalesce to 1 package install!
+		var wg sync.WaitGroup
+		errs := make(chan error, 3)
+		for i := 0; i < 3; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				resp, err := resident.callCFMeshInstallerEnsure(context.Background())
+				if err != nil || !resp.OK || resp.PackageName != "cloudflare-mesh" {
+					errs <- errors.New("concurrent ensure failed")
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatal(err)
+		}
+		if installCalls.Load() != 1 {
+			t.Fatalf("expected concurrent ensure calls coalesced into 1 install, got %d", installCalls.Load())
+		}
+	})
+
+	t.Run("classifies apt_busy as retryable and apt_signature_failed as non-retryable", func(t *testing.T) {
+		codeBusy, retryBusy := classifyAptCommandError("E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 421", errors.New("exit 100"))
+		if codeBusy != model.CFMeshFailureAptBusy || !retryBusy {
+			t.Fatalf("expected apt_busy retryable=true, got %q %v", codeBusy, retryBusy)
+		}
+		codeSig, retrySig := classifyAptCommandError("Err:4 https://pkg.cloudflareclient.com trixie InRelease\n  The following signatures couldn't be verified because the public key is not available: NO_PUBKEY 1234", errors.New("exit 100"))
+		if codeSig != model.CFMeshFailureAptSignatureFailed || retrySig {
+			t.Fatalf("expected apt_signature_failed retryable=false, got %q %v", codeSig, retrySig)
+		}
+	})
+
+	t.Run("renders hardened root-managed installer units", func(t *testing.T) {
+		sockUnit := RenderCFMeshInstallerSocketUnit()
+		if !strings.Contains(sockUnit, "DirectoryMode=0700") || !strings.Contains(sockUnit, "SocketMode=0600") || !strings.Contains(sockUnit, "SocketUser=root") {
+			t.Fatalf("unexpected socket unit:\n%s", sockUnit)
+		}
+		svcUnit := RenderCFMeshInstallerServiceUnit("/usr/local/bin/oboard-agent")
+		if !strings.Contains(svcUnit, "UMask=0022") || !strings.Contains(svcUnit, "NoNewPrivileges=false") || !strings.Contains(svcUnit, "RestrictSUIDSGID=false") || !strings.Contains(svcUnit, "ExecStart=/usr/local/bin/oboard-agent -cf-mesh-installer-serve") {
+			t.Fatalf("unexpected service unit:\n%s", svcUnit)
 		}
 	})
 }

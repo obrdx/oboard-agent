@@ -128,6 +128,12 @@ type Runner struct {
 	cfMeshResolveIP             func(context.Context, string) ([]netip.Addr, error)
 	cfMeshCodenameOverride      string
 	cfMeshRootDir               string
+	cfMeshInstallerSocketPath   string
+	cfMeshInstallerLockPath     string
+	cfMeshVerifyAptReadable     func(context.Context, string) error
+	cfMeshInstallerCapMu        sync.Mutex
+	cfMeshInstallerCapOK        bool
+	cfMeshInstallerCapAt        time.Time
 	cfMeshRootOverride          *bool
 	cfMeshOSOverride            string
 	cfMeshArchOverride          string
@@ -3859,6 +3865,9 @@ func (r *Runner) agentCapabilities(kernelCapabilities []string) []string {
 		model.AgentCapabilityLocalPolicyRemote,
 		model.AgentCapabilityPortForwardTraffic,
 		model.AgentCapabilityCFMesh)
+	if r.checkCFMeshInstallerReady(context.Background()) {
+		capabilities = append(capabilities, model.AgentCapabilityCFMeshInstaller)
+	}
 	capabilities = append(capabilities, networkDiagnosticCapabilities()...)
 	for _, capability := range kernelCapabilities {
 		if capability == "account_activity_local_v1" {

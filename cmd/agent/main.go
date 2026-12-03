@@ -110,6 +110,11 @@ func main() {
 	verifyOS := flag.String("verify-os", "", "release OS")
 	verifyArch := flag.String("verify-arch", "", "release architecture")
 	verifyCoreRuntime := flag.Bool("verify-core-runtime", false, "verify that the running kernel serves the deployed configuration and the installed build, then exit")
+	cfMeshInstallerServe := flag.Bool("cf-mesh-installer-serve", false, "run the isolated root-managed CF Mesh client installer socket service")
+	cfMeshInstallerSetup := flag.Bool("cf-mesh-installer-setup", false, "install and verify the oboard-cf-mesh-installer systemd socket and service units")
+	cfMeshInstallerCheck := flag.Bool("cf-mesh-installer-check", false, "verify the local oboard-cf-mesh-installer socket interface version")
+	cfMeshInstallerSocket := flag.String("cf-mesh-installer-socket", agent.CFMeshInstallerSocketPath, "unix socket path for the CF Mesh installer service")
+	cfMeshInstallerBinary := flag.String("cf-mesh-installer-binary", "", "agent binary path written into oboard-cf-mesh-installer.service")
 	install := flag.Bool("install", false, "print a systemd unit template")
 	logFile := flag.String("log-file", "", "append Agent output to this file; used where no service manager captures stdout")
 	flag.Parse()
@@ -117,6 +122,35 @@ func main() {
 	provided := providedFlags()
 	if *showVersion {
 		fmt.Println("OBoard Agent", version.String())
+		return
+	}
+	if *cfMeshInstallerServe {
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer cancel()
+		if err := agent.ServeCFMeshInstaller(ctx, nil, *cfMeshInstallerSocket, 0); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if *cfMeshInstallerSetup {
+		binPath := strings.TrimSpace(*cfMeshInstallerBinary)
+		if binPath == "" {
+			if exe, err := os.Executable(); err == nil {
+				binPath = exe
+			}
+		}
+		if err := agent.SetupCFMeshInstallerService(context.Background(), binPath); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("cf-mesh installer ready:", agent.CFMeshInstallerAPIVersion)
+		return
+	}
+	if *cfMeshInstallerCheck {
+		ver, err := agent.CheckCFMeshInstallerSocket(context.Background(), *cfMeshInstallerSocket)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(ver.APIVersion)
 		return
 	}
 	if err := redirectProcessOutput(*logFile); err != nil {

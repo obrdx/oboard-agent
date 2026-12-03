@@ -4,6 +4,7 @@ const (
 	AgentTaskTypeCFMeshManage         = "cf_mesh_manage"
 	AgentTaskTypeProbeMeshLink        = "probe_mesh_link"
 	AgentCapabilityCFMesh             = "cf_mesh_v1"
+	AgentCapabilityCFMeshInstaller    = "cf_mesh_installer_v1"
 	KernelCapabilityMeshOutboundProbe = "mesh_outbound_probe_v1"
 )
 
@@ -19,13 +20,16 @@ const (
 )
 
 const (
-	CFMeshFailureMissingDependency = "missing_dependency"
-	CFMeshFailureInstallFailed     = "install_failed"
-	CFMeshFailureRegisterFailed    = "register_failed"
-	CFMeshFailureRouteVerification = "route_verification_failed"
-	CFMeshFailureConflict          = "conflict"
-	CFMeshFailureUnsupportedSystem = "unsupported_system"
-	CFMeshFailurePermissionDenied  = "permission_denied"
+	CFMeshFailureMissingDependency    = "missing_dependency"
+	CFMeshFailureInstallFailed        = "install_failed"
+	CFMeshFailureInstallerUnavailable = "installer_unavailable"
+	CFMeshFailureAptBusy              = "apt_busy"
+	CFMeshFailureAptSignatureFailed   = "apt_signature_failed"
+	CFMeshFailureRegisterFailed       = "register_failed"
+	CFMeshFailureRouteVerification    = "route_verification_failed"
+	CFMeshFailureConflict             = "conflict"
+	CFMeshFailureUnsupportedSystem    = "unsupported_system"
+	CFMeshFailurePermissionDenied     = "permission_denied"
 )
 
 type CFMeshHealthReport struct {
@@ -71,6 +75,7 @@ type CFMeshManageTaskResult struct {
 	Retryable             bool     `json:"retryable"`
 	MissingDependencies   []string `json:"missing_dependencies,omitempty"`
 	PackageName           string   `json:"package_name,omitempty"`
+	InstallerReady        bool     `json:"installer_ready,omitempty"`
 	DistroSupported       bool     `json:"distro_supported"`
 	UnsupportedReason     string   `json:"unsupported_reason,omitempty"`
 	ConflictReason        string   `json:"conflict_reason,omitempty"`

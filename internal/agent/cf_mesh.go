@@ -47,6 +47,27 @@ type cfMeshDependencyError struct {
 	Err     error
 }
 
+type cfMeshTypedError struct {
+	Code                string
+	Retryable           bool
+	MissingDependencies []string
+	Err                 error
+}
+
+func (e *cfMeshTypedError) Error() string {
+	if e == nil || e.Err == nil {
+		return ""
+	}
+	return e.Err.Error()
+}
+
+func (e *cfMeshTypedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
 func (e *cfMeshDependencyError) Error() string {
 	if e == nil {
 		return ""
@@ -420,6 +441,7 @@ func (r *Runner) inspectCFMeshState(ctx context.Context, expectedOrg, meshCIDR s
 		DistroSupported:     supported,
 		UnsupportedReason:   unsupportedReason,
 		MissingDependencies: r.detectMissingCFMeshDeps(r.hostInfo.Distro.ID),
+		InstallerReady:      r.checkCFMeshInstallerReady(ctx),
 		CheckedAt:           time.Now().UTC().Format(time.RFC3339),
 	}
 
@@ -509,56 +531,25 @@ func (r *Runner) installCFMeshClient(ctx context.Context, payload model.CFMeshMa
 		return res, nil
 	}
 
-	var installedPkg string
-	distro := strings.ToLower(strings.TrimSpace(r.hostInfo.Distro.ID))
-	switch distro {
-	case "debian", "ubuntu":
-		codename := r.cfMeshCodename()
-		if codename == "" {
-			res.FailureCode = model.CFMeshFailureUnsupportedSystem
+	// Uninstalled hosts NEVER run APT/RPM directly inside the hardened resident
+	// Agent process; they invoke the dedicated root-managed socket-activated
+	// oboard-cf-mesh-installer service and never fall back to in-process APT.
+	installResp, err := r.callCFMeshInstallerEnsure(ctx)
+	if err != nil {
+		if errors.Is(err, errCFMeshInstallerUnavailable) {
+			res.InstallerReady = false
+			res.FailureCode = model.CFMeshFailureInstallerUnavailable
 			res.Retryable = false
-			res.Error = "无法识别 Debian/Ubuntu 发行版代号（VERSION_CODENAME）"
+			res.Error = "本机 CF Mesh 安装组件（oboard-cf-mesh-installer）不可用，请先升级 Agent 以部署安装服务"
 			return res, errors.New(res.Error)
 		}
-		pkgName, err := r.installCloudflareAptPackage(ctx, codename)
-		if err != nil {
-			var depErr *cfMeshDependencyError
-			if errors.As(err, &depErr) {
-				res.FailureCode = model.CFMeshFailureMissingDependency
-				res.MissingDependencies = depErr.Missing
-				res.Retryable = true
-				res.Error = boundedCFMeshError(depErr.Error())
-			} else {
-				res.FailureCode = model.CFMeshFailureInstallFailed
-				res.Retryable = true
-				res.Error = boundedCFMeshError("安装 Cloudflare APT 软件包失败: " + err.Error())
-			}
-			return res, errors.New(res.Error)
-		}
-		installedPkg = pkgName
-	case "rhel", "rocky", "almalinux", "centos", "ol", "fedora":
-		pkgName, err := r.installCloudflareRPMPackage(ctx)
-		if err != nil {
-			var depErr *cfMeshDependencyError
-			if errors.As(err, &depErr) {
-				res.FailureCode = model.CFMeshFailureMissingDependency
-				res.MissingDependencies = depErr.Missing
-				res.Retryable = true
-				res.Error = boundedCFMeshError(depErr.Error())
-			} else {
-				res.FailureCode = model.CFMeshFailureInstallFailed
-				res.Retryable = true
-				res.Error = boundedCFMeshError("安装 Cloudflare RPM 软件包失败: " + err.Error())
-			}
-			return res, errors.New(res.Error)
-		}
-		installedPkg = pkgName
-	default:
-		res.FailureCode = model.CFMeshFailureUnsupportedSystem
-		res.Retryable = false
-		res.Error = res.UnsupportedReason
+		res.FailureCode = firstNonEmptyString(installResp.FailureCode, model.CFMeshFailureInstallFailed)
+		res.Retryable = installResp.Retryable
+		res.MissingDependencies = installResp.MissingDependencies
+		res.Error = boundedCFMeshError(firstNonEmptyString(installResp.Error, err.Error()))
 		return res, errors.New(res.Error)
 	}
+	installedPkg := installResp.PackageName
 
 	if err := r.verifyCFMeshClientInstalled(ctx); err != nil {
 		res.FailureCode = model.CFMeshFailureInstallFailed
@@ -573,6 +564,7 @@ func (r *Runner) installCFMeshClient(ctx context.Context, payload model.CFMeshMa
 	after.Action = model.CFMeshActionInstall
 	after.Stage = "install_client"
 	after.PackageName = installedPkg
+	after.InstallerReady = true
 	if !after.Installed {
 		after.FailureCode = model.CFMeshFailureInstallFailed
 		after.Retryable = true
@@ -581,6 +573,98 @@ func (r *Runner) installCFMeshClient(ctx context.Context, payload model.CFMeshMa
 	}
 	after.OK = true
 	return after, nil
+}
+
+// ensureCFMeshClientLocally executes the fixed local package installation inside
+// the dedicated root-managed oboard-cf-mesh-installer service process.
+func (r *Runner) ensureCFMeshClientLocally(ctx context.Context) CFMeshInstallerEnsureResponse {
+	resp := CFMeshInstallerEnsureResponse{
+		APIVersion: CFMeshInstallerAPIVersion,
+	}
+	osName, archName := r.cfMeshHostOSArch()
+	supported, unsupportedReason := checkCFMeshDistroSupport(
+		osName, archName, r.hostInfo.Distro.ID, r.hostInfo.Distro.Version, r.hostInfo.Distro.ServiceManager,
+	)
+	if !supported {
+		resp.FailureCode = model.CFMeshFailureUnsupportedSystem
+		resp.Retryable = false
+		resp.Error = unsupportedReason
+		return resp
+	}
+	if !r.cfMeshIsRoot() {
+		resp.FailureCode = model.CFMeshFailurePermissionDenied
+		resp.Retryable = false
+		resp.Error = "安装服务缺少 root 权限，无法安装 Cloudflare 客户端"
+		return resp
+	}
+	// Preserve any already-installed client without uninstalling or replacing it.
+	if r.cfMeshHasBinary("warp-cli") {
+		if err := r.verifyCFMeshClientInstalled(ctx); err == nil {
+			if verOut, verErr := r.runCFMeshCommand(ctx, "warp-cli", "--version"); verErr == nil {
+				resp.ClientVersion = parseWarpVersion(verOut)
+			}
+			resp.OK = true
+			return resp
+		}
+	}
+
+	var (
+		installedPkg string
+		installErr   error
+	)
+	distro := strings.ToLower(strings.TrimSpace(r.hostInfo.Distro.ID))
+	switch distro {
+	case "debian", "ubuntu":
+		codename := r.cfMeshCodename()
+		if codename == "" {
+			resp.FailureCode = model.CFMeshFailureUnsupportedSystem
+			resp.Retryable = false
+			resp.Error = "无法识别 Debian/Ubuntu 发行版代号（VERSION_CODENAME）"
+			return resp
+		}
+		installedPkg, installErr = r.installCloudflareAptPackage(ctx, codename)
+	case "rhel", "rocky", "almalinux", "centos", "ol", "fedora":
+		installedPkg, installErr = r.installCloudflareRPMPackage(ctx)
+	default:
+		resp.FailureCode = model.CFMeshFailureUnsupportedSystem
+		resp.Retryable = false
+		resp.Error = unsupportedReason
+		return resp
+	}
+	if installErr != nil {
+		var typedErr *cfMeshTypedError
+		var depErr *cfMeshDependencyError
+		switch {
+		case errors.As(installErr, &typedErr):
+			resp.FailureCode = typedErr.Code
+			resp.Retryable = typedErr.Retryable
+			resp.MissingDependencies = typedErr.MissingDependencies
+			resp.Error = boundedCFMeshError(typedErr.Error())
+		case errors.As(installErr, &depErr):
+			resp.FailureCode = model.CFMeshFailureMissingDependency
+			resp.Retryable = true
+			resp.MissingDependencies = depErr.Missing
+			resp.Error = boundedCFMeshError(depErr.Error())
+		default:
+			resp.FailureCode = model.CFMeshFailureInstallFailed
+			resp.Retryable = true
+			resp.Error = boundedCFMeshError("安装 Cloudflare 软件包失败: " + installErr.Error())
+		}
+		return resp
+	}
+	if err := r.verifyCFMeshClientInstalled(ctx); err != nil {
+		resp.FailureCode = model.CFMeshFailureInstallFailed
+		resp.Retryable = true
+		resp.PackageName = installedPkg
+		resp.Error = boundedCFMeshError("软件包安装后校验失败: " + err.Error())
+		return resp
+	}
+	if verOut, verErr := r.runCFMeshCommand(ctx, "warp-cli", "--version"); verErr == nil {
+		resp.ClientVersion = parseWarpVersion(verOut)
+	}
+	resp.PackageName = installedPkg
+	resp.OK = true
+	return resp
 }
 
 func (r *Runner) verifyCFMeshClientInstalled(ctx context.Context) error {
@@ -594,6 +678,51 @@ func (r *Runner) verifyCFMeshClientInstalled(ctx context.Context) error {
 		return fmt.Errorf("未检测到 warp-svc systemd 服务: %v (%s)", err, boundedCFMeshError(out))
 	}
 	return nil
+}
+
+func classifyAptCommandError(out string, err error) (string, bool) {
+	combined := strings.ToLower(out)
+	if err != nil {
+		combined += " " + strings.ToLower(err.Error())
+	}
+	busyHints := []string{
+		"could not get lock",
+		"unable to acquire the dpkg frontend lock",
+		"unable to lock directory",
+		"is held by process",
+		"/var/lib/dpkg/lock",
+		"/var/lib/apt/lists/lock",
+		"resource temporarily unavailable",
+	}
+	for _, hint := range busyHints {
+		if strings.Contains(combined, hint) {
+			return model.CFMeshFailureAptBusy, true
+		}
+	}
+	sigHints := []string{
+		"no_pubkey",
+		"expkeysig",
+		"badsig",
+		"gpg error",
+		"is not signed",
+		"signatures couldn't be verified",
+		"the following signatures were invalid",
+		"cloudflare-warp-archive-keyring.gpg",
+		"signed-by",
+	}
+	for _, hint := range sigHints {
+		if strings.Contains(combined, hint) {
+			return model.CFMeshFailureAptSignatureFailed, false
+		}
+	}
+	return model.CFMeshFailureInstallFailed, true
+}
+
+func (r *Runner) verifyCFMeshKeyringReadableByApt(ctx context.Context, path string) error {
+	if r.cfMeshVerifyAptReadable != nil {
+		return r.cfMeshVerifyAptReadable(ctx, path)
+	}
+	return cfMeshVerifyKeyringReadableByAptOS(ctx, path)
 }
 
 func (r *Runner) installCloudflareAptPackage(ctx context.Context, codename string) (string, error) {
@@ -613,6 +742,14 @@ func (r *Runner) installCloudflareAptPackage(ctx context.Context, codename strin
 			}
 		}
 		if out, err := r.runCFMeshCommand(ctx, "apt-get", "update", "-qq"); err != nil {
+			code, retryable := classifyAptCommandError(out, err)
+			if code == model.CFMeshFailureAptBusy || code == model.CFMeshFailureAptSignatureFailed {
+				return "", &cfMeshTypedError{
+					Code:      code,
+					Retryable: retryable,
+					Err:       fmt.Errorf("补齐依赖时 apt-get update 失败: %v (%s)", err, boundedCFMeshError(out)),
+				}
+			}
 			return "", &cfMeshDependencyError{
 				Missing: missingDeps,
 				Err:     fmt.Errorf("从系统仓库更新索引以补齐依赖失败: %v (%s)", err, boundedCFMeshError(out)),
@@ -620,6 +757,14 @@ func (r *Runner) installCloudflareAptPackage(ctx context.Context, codename strin
 		}
 		installArgs := append([]string{"install", "-y", "-qq"}, missingDeps...)
 		if out, err := r.runCFMeshCommand(ctx, "apt-get", installArgs...); err != nil {
+			code, retryable := classifyAptCommandError(out, err)
+			if code == model.CFMeshFailureAptBusy || code == model.CFMeshFailureAptSignatureFailed {
+				return "", &cfMeshTypedError{
+					Code:      code,
+					Retryable: retryable,
+					Err:       fmt.Errorf("补齐依赖时 apt-get install 失败: %v (%s)", err, boundedCFMeshError(out)),
+				}
+			}
 			return "", &cfMeshDependencyError{
 				Missing: missingDeps,
 				Err:     fmt.Errorf("从系统仓库安装依赖失败: %v (%s)", err, boundedCFMeshError(out)),
@@ -638,31 +783,95 @@ func (r *Runner) installCloudflareAptPackage(ctx context.Context, codename strin
 		return "", fmt.Errorf("下载 Cloudflare APT 签名公钥失败: %w", err)
 	}
 	keyringPath := r.cfMeshFSPath(cfMeshAPTKeyringPath)
-	if err := os.MkdirAll(filepath.Dir(keyringPath), 0o755); err != nil {
+	keyringDir := filepath.Dir(keyringPath)
+	if err := os.MkdirAll(keyringDir, 0o755); err != nil {
 		return "", err
 	}
-	tmpKey := keyringPath + ".asc.tmp"
-	if err := os.WriteFile(tmpKey, keyData, 0o644); err != nil {
+
+	// Stage GPG dearmor inside an isolated temp directory on the same filesystem
+	// as the final keyring, set root:root 0644 explicitly, atomically rename into
+	// place (repairing any preexisting 0600 keyring), and verify _apt readability
+	// before invoking apt-get update. Never publish a broken keyring.
+	stageDir, err := os.MkdirTemp(keyringDir, ".cf-mesh-gpg-*")
+	if err != nil {
 		return "", err
 	}
-	defer os.Remove(tmpKey)
-	if out, err := r.runCFMeshCommand(ctx, "gpg", "--yes", "--dearmor", "-o", keyringPath, tmpKey); err != nil {
-		return "", fmt.Errorf("gpg dearmor: %v (%s)", err, boundedCFMeshError(out))
+	defer os.RemoveAll(stageDir)
+
+	stagedASC := filepath.Join(stageDir, "pubkey.asc")
+	stagedKeyring := filepath.Join(stageDir, "cloudflare-warp-archive-keyring.gpg")
+	if err := os.WriteFile(stagedASC, keyData, 0o600); err != nil {
+		return "", err
 	}
+	if out, err := r.runCFMeshCommand(ctx, "gpg", "--yes", "--dearmor", "-o", stagedKeyring, stagedASC); err != nil {
+		return "", &cfMeshTypedError{
+			Code:      model.CFMeshFailureAptSignatureFailed,
+			Retryable: false,
+			Err:       fmt.Errorf("转换 Cloudflare APT 公钥失败（gpg dearmor）: %v (%s)", err, boundedCFMeshError(out)),
+		}
+	}
+	stagedInfo, statErr := os.Stat(stagedKeyring)
+	if statErr != nil || !stagedInfo.Mode().IsRegular() || stagedInfo.Size() == 0 {
+		return "", &cfMeshTypedError{
+			Code:      model.CFMeshFailureAptSignatureFailed,
+			Retryable: false,
+			Err:       errors.New("gpg --dearmor 未生成有效的非空公钥文件"),
+		}
+	}
+	if err := cfMeshChownRoot(stagedKeyring); err != nil {
+		return "", &cfMeshTypedError{
+			Code:      model.CFMeshFailureAptSignatureFailed,
+			Retryable: false,
+			Err:       fmt.Errorf("设置公钥属主 root:root 失败: %w", err),
+		}
+	}
+	if err := os.Chmod(stagedKeyring, 0o644); err != nil {
+		return "", &cfMeshTypedError{
+			Code:      model.CFMeshFailureAptSignatureFailed,
+			Retryable: false,
+			Err:       fmt.Errorf("设置公钥权限 0644 失败: %w", err),
+		}
+	}
+	if err := os.Rename(stagedKeyring, keyringPath); err != nil {
+		return "", &cfMeshTypedError{
+			Code:      model.CFMeshFailureAptSignatureFailed,
+			Retryable: false,
+			Err:       fmt.Errorf("原子替换正式公钥文件失败: %w", err),
+		}
+	}
+	if err := r.verifyCFMeshKeyringReadableByApt(ctx, keyringPath); err != nil {
+		return "", &cfMeshTypedError{
+			Code:      model.CFMeshFailureAptSignatureFailed,
+			Retryable: false,
+			Err:       fmt.Errorf("校验 _apt 读取公钥权限失败: %w", err),
+		}
+	}
+
 	sourcesPath := r.cfMeshFSPath(cfMeshAPTSourcesPath)
-	if err := os.MkdirAll(filepath.Dir(sourcesPath), 0o755); err != nil {
+	sourcesDir := filepath.Dir(sourcesPath)
+	if err := os.MkdirAll(sourcesDir, 0o755); err != nil {
 		return "", err
 	}
 	repoLine := fmt.Sprintf("deb [signed-by=%s] https://pkg.cloudflareclient.com/ %s main\n", cfMeshAPTKeyringPath, codename)
-	if err := os.WriteFile(sourcesPath, []byte(repoLine), 0o644); err != nil {
+	if err := writeRootUnitFileAtomic(sourcesPath, repoLine); err != nil {
 		return "", err
 	}
 	if out, err := r.runCFMeshCommand(ctx, "apt-get", "update", "-qq"); err != nil {
-		return "", fmt.Errorf("apt-get update: %v (%s)", err, boundedCFMeshError(out))
+		code, retryable := classifyAptCommandError(out, err)
+		return "", &cfMeshTypedError{
+			Code:      code,
+			Retryable: retryable,
+			Err:       fmt.Errorf("apt-get update: %v (%s)", err, boundedCFMeshError(out)),
+		}
 	}
 	pkgName := r.selectCloudflareAptPackage(ctx)
 	if out, err := r.runCFMeshCommand(ctx, "apt-get", "install", "-y", "-qq", pkgName); err != nil {
-		return "", fmt.Errorf("apt-get install %s: %v (%s)", pkgName, err, boundedCFMeshError(out))
+		code, retryable := classifyAptCommandError(out, err)
+		return "", &cfMeshTypedError{
+			Code:      code,
+			Retryable: retryable,
+			Err:       fmt.Errorf("apt-get install %s: %v (%s)", pkgName, err, boundedCFMeshError(out)),
+		}
 	}
 	return pkgName, nil
 }
