@@ -122,6 +122,12 @@ type Runner struct {
 	cfMeshCachedAt              time.Time
 	cfMeshExec                  cfMeshCommandRunner
 	cfMeshLookPath              func(string) bool
+	cfMeshFileExists            func(string) bool
+	cfMeshFetchURL              func(context.Context, string, int64) ([]byte, error)
+	cfMeshDialController        func(context.Context, string) error
+	cfMeshResolveIP             func(context.Context, string) ([]netip.Addr, error)
+	cfMeshCodenameOverride      string
+	cfMeshRootDir               string
 	cfMeshRootOverride          *bool
 	cfMeshOSOverride            string
 	cfMeshArchOverride          string

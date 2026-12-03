@@ -18,6 +18,16 @@ const (
 	CFMeshActionReconcile  = "reconcile"
 )
 
+const (
+	CFMeshFailureMissingDependency = "missing_dependency"
+	CFMeshFailureInstallFailed     = "install_failed"
+	CFMeshFailureRegisterFailed    = "register_failed"
+	CFMeshFailureRouteVerification = "route_verification_failed"
+	CFMeshFailureConflict          = "conflict"
+	CFMeshFailureUnsupportedSystem = "unsupported_system"
+	CFMeshFailurePermissionDenied  = "permission_denied"
+)
+
 type CFMeshHealthReport struct {
 	Managed           bool   `json:"managed"`
 	Installed         bool   `json:"installed"`
@@ -57,6 +67,10 @@ type CFMeshManageTaskResult struct {
 	Action                string   `json:"action"`
 	OK                    bool     `json:"ok"`
 	Stage                 string   `json:"stage,omitempty"`
+	FailureCode           string   `json:"failure_code,omitempty"`
+	Retryable             bool     `json:"retryable"`
+	MissingDependencies   []string `json:"missing_dependencies,omitempty"`
+	PackageName           string   `json:"package_name,omitempty"`
 	DistroSupported       bool     `json:"distro_supported"`
 	UnsupportedReason     string   `json:"unsupported_reason,omitempty"`
 	ConflictReason        string   `json:"conflict_reason,omitempty"`
@@ -72,6 +86,10 @@ type CFMeshManageTaskResult struct {
 	RouteVerified         bool     `json:"route_verified"`
 	DNSVerified           bool     `json:"dns_verified"`
 	DefaultRouteIntact    bool     `json:"default_route_intact"`
+	ControllerRouteIntact bool     `json:"controller_route_intact"`
+	PublicIPv4RouteIntact bool     `json:"public_ipv4_route_intact"`
+	PublicIPv6RouteIntact bool     `json:"public_ipv6_route_intact"`
+	ControllerDialOK      bool     `json:"controller_dial_ok"`
 	FailClosedRouteActive bool     `json:"fail_closed_route_active"`
 	ExistingVPNs          []string `json:"existing_vpns,omitempty"`
 	CheckedAt             string   `json:"checked_at,omitempty"`

@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -34,10 +35,40 @@ const (
 	cfMeshAPTKeyringPath    = "/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg"
 	cfMeshAPTSourcesPath    = "/etc/apt/sources.list.d/cloudflare-client.list"
 	cfMeshRPMRepoPath       = "/etc/yum.repos.d/cloudflare-warp.repo"
+	cfMeshPublicProbeIPv4   = "1.1.1.1"
+	cfMeshPublicProbeIPv6   = "2606:4700:4700::1111"
 	cfMeshMaxErrorLen       = 512
 )
 
 type cfMeshCommandRunner func(ctx context.Context, name string, args ...string) (string, error)
+
+type cfMeshDependencyError struct {
+	Missing []string
+	Err     error
+}
+
+func (e *cfMeshDependencyError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if len(e.Missing) > 0 && e.Err != nil {
+		return fmt.Sprintf("缺少必要系统依赖（%s）: %v", strings.Join(e.Missing, ", "), e.Err)
+	}
+	if len(e.Missing) > 0 {
+		return fmt.Sprintf("缺少必要系统依赖（%s）", strings.Join(e.Missing, ", "))
+	}
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return "缺少必要系统依赖"
+}
+
+func (e *cfMeshDependencyError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
 
 type cfMeshLocalState struct {
 	NetworkID        int64  `json:"network_id"`
@@ -54,6 +85,9 @@ func (r *Runner) runCFMeshCommand(ctx context.Context, name string, args ...stri
 		return r.cfMeshExec(ctx, name, args...)
 	}
 	cmd := exec.CommandContext(ctx, name, args...)
+	if name == "apt-get" {
+		cmd.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
+	}
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
@@ -64,6 +98,53 @@ func (r *Runner) cfMeshHasBinary(name string) bool {
 	}
 	_, err := exec.LookPath(name)
 	return err == nil
+}
+
+func (r *Runner) cfMeshFSPath(absPath string) string {
+	if strings.TrimSpace(r.cfMeshRootDir) == "" {
+		return absPath
+	}
+	return filepath.Join(r.cfMeshRootDir, strings.TrimPrefix(absPath, "/"))
+}
+
+func (r *Runner) cfMeshCheckFileExists(absPath string) bool {
+	if r.cfMeshFileExists != nil {
+		return r.cfMeshFileExists(absPath)
+	}
+	_, err := os.Stat(r.cfMeshFSPath(absPath))
+	return err == nil
+}
+
+func (r *Runner) cfMeshFetchHTTPS(ctx context.Context, rawURL string, maxBytes int64) ([]byte, error) {
+	if r.cfMeshFetchURL != nil {
+		return r.cfMeshFetchURL(ctx, rawURL, maxBytes)
+	}
+	return fetchHTTPSBytes(ctx, rawURL, maxBytes)
+}
+
+func (r *Runner) cfMeshCodename() string {
+	if strings.TrimSpace(r.cfMeshCodenameOverride) != "" {
+		return strings.TrimSpace(r.cfMeshCodenameOverride)
+	}
+	return detectOSCodename()
+}
+
+func (r *Runner) detectMissingCFMeshDeps(distroID string) []string {
+	var missing []string
+	switch strings.ToLower(strings.TrimSpace(distroID)) {
+	case "debian", "ubuntu":
+		if !r.cfMeshHasBinary("gpg") {
+			missing = append(missing, "gnupg")
+		}
+		if !r.cfMeshCheckFileExists("/etc/ssl/certs/ca-certificates.crt") {
+			missing = append(missing, "ca-certificates")
+		}
+	case "rhel", "rocky", "almalinux", "centos", "ol", "fedora":
+		if !r.cfMeshCheckFileExists("/etc/pki/tls/certs/ca-bundle.crt") && !r.cfMeshCheckFileExists("/etc/ssl/certs/ca-certificates.crt") {
+			missing = append(missing, "ca-certificates")
+		}
+	}
+	return missing
 }
 
 func (r *Runner) cfMeshIsRoot() bool {
@@ -270,16 +351,22 @@ func (r *Runner) runCFMeshManageTask(ctx context.Context, payload model.CFMeshMa
 		if action == model.CFMeshActionEnvCheck {
 			if !res.DistroSupported {
 				res.OK = false
+				res.FailureCode = model.CFMeshFailureUnsupportedSystem
+				res.Retryable = false
 				res.Error = res.UnsupportedReason
 				return res, errors.New(res.Error)
 			}
 			if !r.cfMeshIsRoot() {
 				res.OK = false
+				res.FailureCode = model.CFMeshFailurePermissionDenied
+				res.Retryable = false
 				res.Error = "Agent 缺少 root 权限，无法安装和配置 CF Mesh"
 				return res, errors.New(res.Error)
 			}
 			if res.ConflictReason != "" {
 				res.OK = false
+				res.FailureCode = model.CFMeshFailureConflict
+				res.Retryable = false
 				res.Error = res.ConflictReason
 				return res, errors.New(res.Error)
 			}
@@ -330,9 +417,10 @@ func (r *Runner) inspectCFMeshState(ctx context.Context, expectedOrg, meshCIDR s
 		osName, archName, r.hostInfo.Distro.ID, r.hostInfo.Distro.Version, r.hostInfo.Distro.ServiceManager,
 	)
 	res := model.CFMeshManageTaskResult{
-		DistroSupported:   supported,
-		UnsupportedReason: unsupportedReason,
-		CheckedAt:         time.Now().UTC().Format(time.RFC3339),
+		DistroSupported:     supported,
+		UnsupportedReason:   unsupportedReason,
+		MissingDependencies: r.detectMissingCFMeshDeps(r.hostInfo.Distro.ID),
+		CheckedAt:           time.Now().UTC().Format(time.RFC3339),
 	}
 
 	prefix, _ := netip.ParsePrefix(meshCIDR)
@@ -375,7 +463,12 @@ func (r *Runner) inspectCFMeshState(ctx context.Context, expectedOrg, meshCIDR s
 			meshIP, ifaceName := r.detectCFMeshInterfaceIP(ctx, prefix)
 			res.MeshIP = meshIP
 			res.InterfaceName = ifaceName
-			res.RouteVerified = meshIP != "" && meshRoutePointsToWarp(routeOut, prefix, ifaceName) && res.DefaultRouteIntact
+			routeCheck := r.verifyCFMeshActualRoutes(ctx, prefix, meshIP, ifaceName, routeOut, nil)
+			res.DefaultRouteIntact = routeCheck.defaultRouteIntact
+			res.ControllerRouteIntact = routeCheck.controllerRouteIntact
+			res.PublicIPv4RouteIntact = routeCheck.publicIPv4RouteIntact
+			res.PublicIPv6RouteIntact = routeCheck.publicIPv6RouteIntact
+			res.RouteVerified = meshIP != "" && routeCheck.ok
 			res.DNSVerified = r.verifyCFMeshDNS(ctx)
 		}
 	}
@@ -388,41 +481,90 @@ func (r *Runner) installCFMeshClient(ctx context.Context, payload model.CFMeshMa
 	res.Action = model.CFMeshActionInstall
 	res.Stage = "install_client"
 	if !res.DistroSupported {
+		res.FailureCode = model.CFMeshFailureUnsupportedSystem
+		res.Retryable = false
 		res.Error = res.UnsupportedReason
 		return res, errors.New(res.Error)
 	}
 	if !r.cfMeshIsRoot() {
+		res.FailureCode = model.CFMeshFailurePermissionDenied
+		res.Retryable = false
 		res.Error = "Agent 缺少 root 权限，无法安装 Cloudflare 客户端"
 		return res, errors.New(res.Error)
 	}
 	if res.ConflictReason != "" {
+		res.FailureCode = model.CFMeshFailureConflict
+		res.Retryable = false
 		res.Error = res.ConflictReason
 		return res, errors.New(res.Error)
 	}
 	if res.Installed {
+		if err := r.verifyCFMeshClientInstalled(ctx); err != nil {
+			res.FailureCode = model.CFMeshFailureInstallFailed
+			res.Retryable = true
+			res.Error = boundedCFMeshError("已安装的 Cloudflare 客户端校验失败: " + err.Error())
+			return res, errors.New(res.Error)
+		}
 		res.OK = true
 		return res, nil
 	}
 
+	var installedPkg string
 	distro := strings.ToLower(strings.TrimSpace(r.hostInfo.Distro.ID))
 	switch distro {
 	case "debian", "ubuntu":
-		codename := detectOSCodename()
+		codename := r.cfMeshCodename()
 		if codename == "" {
+			res.FailureCode = model.CFMeshFailureUnsupportedSystem
+			res.Retryable = false
 			res.Error = "无法识别 Debian/Ubuntu 发行版代号（VERSION_CODENAME）"
 			return res, errors.New(res.Error)
 		}
-		if err := r.installCloudflareAptPackage(ctx, codename); err != nil {
-			res.Error = boundedCFMeshError("安装 Cloudflare APT 软件包失败: " + err.Error())
+		pkgName, err := r.installCloudflareAptPackage(ctx, codename)
+		if err != nil {
+			var depErr *cfMeshDependencyError
+			if errors.As(err, &depErr) {
+				res.FailureCode = model.CFMeshFailureMissingDependency
+				res.MissingDependencies = depErr.Missing
+				res.Retryable = true
+				res.Error = boundedCFMeshError(depErr.Error())
+			} else {
+				res.FailureCode = model.CFMeshFailureInstallFailed
+				res.Retryable = true
+				res.Error = boundedCFMeshError("安装 Cloudflare APT 软件包失败: " + err.Error())
+			}
 			return res, errors.New(res.Error)
 		}
+		installedPkg = pkgName
 	case "rhel", "rocky", "almalinux", "centos", "ol", "fedora":
-		if err := r.installCloudflareRPMPackage(ctx); err != nil {
-			res.Error = boundedCFMeshError("安装 Cloudflare RPM 软件包失败: " + err.Error())
+		pkgName, err := r.installCloudflareRPMPackage(ctx)
+		if err != nil {
+			var depErr *cfMeshDependencyError
+			if errors.As(err, &depErr) {
+				res.FailureCode = model.CFMeshFailureMissingDependency
+				res.MissingDependencies = depErr.Missing
+				res.Retryable = true
+				res.Error = boundedCFMeshError(depErr.Error())
+			} else {
+				res.FailureCode = model.CFMeshFailureInstallFailed
+				res.Retryable = true
+				res.Error = boundedCFMeshError("安装 Cloudflare RPM 软件包失败: " + err.Error())
+			}
 			return res, errors.New(res.Error)
 		}
+		installedPkg = pkgName
 	default:
+		res.FailureCode = model.CFMeshFailureUnsupportedSystem
+		res.Retryable = false
 		res.Error = res.UnsupportedReason
+		return res, errors.New(res.Error)
+	}
+
+	if err := r.verifyCFMeshClientInstalled(ctx); err != nil {
+		res.FailureCode = model.CFMeshFailureInstallFailed
+		res.Retryable = true
+		res.PackageName = installedPkg
+		res.Error = boundedCFMeshError("软件包安装后校验失败: " + err.Error())
 		return res, errors.New(res.Error)
 	}
 
@@ -430,7 +572,10 @@ func (r *Runner) installCFMeshClient(ctx context.Context, payload model.CFMeshMa
 	after.OperationID = payload.OperationID
 	after.Action = model.CFMeshActionInstall
 	after.Stage = "install_client"
+	after.PackageName = installedPkg
 	if !after.Installed {
+		after.FailureCode = model.CFMeshFailureInstallFailed
+		after.Retryable = true
 		after.Error = "软件包安装完成后未检测到 warp-cli"
 		return after, errors.New(after.Error)
 	}
@@ -438,57 +583,134 @@ func (r *Runner) installCFMeshClient(ctx context.Context, payload model.CFMeshMa
 	return after, nil
 }
 
-func (r *Runner) installCloudflareAptPackage(ctx context.Context, codename string) error {
-	if !validCodename(codename) {
-		return errors.New("invalid distro codename")
+func (r *Runner) verifyCFMeshClientInstalled(ctx context.Context) error {
+	if !r.cfMeshHasBinary("warp-cli") {
+		return errors.New("未找到 warp-cli 可执行文件")
 	}
-	keyData, err := fetchHTTPSBytes(ctx, cfMeshGPGKeyURL, 1<<20)
-	if err != nil {
-		return err
+	if out, err := r.runCFMeshCommand(ctx, "warp-cli", "--version"); err != nil {
+		return fmt.Errorf("warp-cli --version 失败: %v (%s)", err, boundedCFMeshError(out))
 	}
-	if err := os.MkdirAll(filepath.Dir(cfMeshAPTKeyringPath), 0o755); err != nil {
-		return err
-	}
-	tmpKey := cfMeshAPTKeyringPath + ".asc.tmp"
-	if err := os.WriteFile(tmpKey, keyData, 0o644); err != nil {
-		return err
-	}
-	defer os.Remove(tmpKey)
-	if out, err := r.runCFMeshCommand(ctx, "gpg", "--yes", "--dearmor", "-o", cfMeshAPTKeyringPath, tmpKey); err != nil {
-		return fmt.Errorf("gpg dearmor: %v (%s)", err, boundedCFMeshError(out))
-	}
-	repoLine := fmt.Sprintf("deb [signed-by=%s] https://pkg.cloudflareclient.com/ %s main\n", cfMeshAPTKeyringPath, codename)
-	if err := os.WriteFile(cfMeshAPTSourcesPath, []byte(repoLine), 0o644); err != nil {
-		return err
-	}
-	if out, err := r.runCFMeshCommand(ctx, "apt-get", "update", "-qq"); err != nil {
-		return fmt.Errorf("apt-get update: %v (%s)", err, boundedCFMeshError(out))
-	}
-	if out, err := r.runCFMeshCommand(ctx, "apt-get", "install", "-y", "-qq", "cloudflare-warp"); err != nil {
-		return fmt.Errorf("apt-get install: %v (%s)", err, boundedCFMeshError(out))
+	if out, err := r.runCFMeshCommand(ctx, "systemctl", "cat", "warp-svc"); err != nil {
+		return fmt.Errorf("未检测到 warp-svc systemd 服务: %v (%s)", err, boundedCFMeshError(out))
 	}
 	return nil
 }
 
-func (r *Runner) installCloudflareRPMPackage(ctx context.Context) error {
-	repoData, err := fetchHTTPSBytes(ctx, cfMeshRPMRepoURL, 1<<20)
+func (r *Runner) installCloudflareAptPackage(ctx context.Context, codename string) (string, error) {
+	if !validCodename(codename) {
+		return "", errors.New("invalid distro codename")
+	}
+
+	// Ensure prerequisites (gnupg, ca-certificates) are installed from the
+	// system's existing repositories BEFORE adding Cloudflare's APT source.
+	// Never bypass APT signature verification.
+	missingDeps := r.detectMissingCFMeshDeps("debian")
+	if len(missingDeps) > 0 {
+		if !r.cfMeshHasBinary("apt-get") {
+			return "", &cfMeshDependencyError{
+				Missing: append(missingDeps, "apt-get"),
+				Err:     errors.New("系统缺少 apt-get，无法自动补齐依赖"),
+			}
+		}
+		if out, err := r.runCFMeshCommand(ctx, "apt-get", "update", "-qq"); err != nil {
+			return "", &cfMeshDependencyError{
+				Missing: missingDeps,
+				Err:     fmt.Errorf("从系统仓库更新索引以补齐依赖失败: %v (%s)", err, boundedCFMeshError(out)),
+			}
+		}
+		installArgs := append([]string{"install", "-y", "-qq"}, missingDeps...)
+		if out, err := r.runCFMeshCommand(ctx, "apt-get", installArgs...); err != nil {
+			return "", &cfMeshDependencyError{
+				Missing: missingDeps,
+				Err:     fmt.Errorf("从系统仓库安装依赖失败: %v (%s)", err, boundedCFMeshError(out)),
+			}
+		}
+		if stillMissing := r.detectMissingCFMeshDeps("debian"); len(stillMissing) > 0 {
+			return "", &cfMeshDependencyError{
+				Missing: stillMissing,
+				Err:     errors.New("安装后仍未检测到所需系统依赖"),
+			}
+		}
+	}
+
+	keyData, err := r.cfMeshFetchHTTPS(ctx, cfMeshGPGKeyURL, 1<<20)
 	if err != nil {
-		return err
+		return "", fmt.Errorf("下载 Cloudflare APT 签名公钥失败: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(cfMeshRPMRepoPath), 0o755); err != nil {
-		return err
+	keyringPath := r.cfMeshFSPath(cfMeshAPTKeyringPath)
+	if err := os.MkdirAll(filepath.Dir(keyringPath), 0o755); err != nil {
+		return "", err
 	}
-	if err := os.WriteFile(cfMeshRPMRepoPath, repoData, 0o644); err != nil {
-		return err
+	tmpKey := keyringPath + ".asc.tmp"
+	if err := os.WriteFile(tmpKey, keyData, 0o644); err != nil {
+		return "", err
 	}
+	defer os.Remove(tmpKey)
+	if out, err := r.runCFMeshCommand(ctx, "gpg", "--yes", "--dearmor", "-o", keyringPath, tmpKey); err != nil {
+		return "", fmt.Errorf("gpg dearmor: %v (%s)", err, boundedCFMeshError(out))
+	}
+	sourcesPath := r.cfMeshFSPath(cfMeshAPTSourcesPath)
+	if err := os.MkdirAll(filepath.Dir(sourcesPath), 0o755); err != nil {
+		return "", err
+	}
+	repoLine := fmt.Sprintf("deb [signed-by=%s] https://pkg.cloudflareclient.com/ %s main\n", cfMeshAPTKeyringPath, codename)
+	if err := os.WriteFile(sourcesPath, []byte(repoLine), 0o644); err != nil {
+		return "", err
+	}
+	if out, err := r.runCFMeshCommand(ctx, "apt-get", "update", "-qq"); err != nil {
+		return "", fmt.Errorf("apt-get update: %v (%s)", err, boundedCFMeshError(out))
+	}
+	pkgName := "cloudflare-warp"
+	if out, err := r.runCFMeshCommand(ctx, "apt-get", "install", "-y", "-qq", pkgName); err != nil {
+		return "", fmt.Errorf("apt-get install %s: %v (%s)", pkgName, err, boundedCFMeshError(out))
+	}
+	return pkgName, nil
+}
+
+func (r *Runner) installCloudflareRPMPackage(ctx context.Context) (string, error) {
 	pkgMgr := "dnf"
-	if !r.cfMeshHasBinary("dnf") && r.cfMeshHasBinary("yum") {
-		pkgMgr = "yum"
+	if !r.cfMeshHasBinary("dnf") {
+		if r.cfMeshHasBinary("yum") {
+			pkgMgr = "yum"
+		} else {
+			return "", &cfMeshDependencyError{
+				Missing: []string{"dnf/yum"},
+				Err:     errors.New("系统缺少 dnf/yum，无法安装软件包"),
+			}
+		}
 	}
-	if out, err := r.runCFMeshCommand(ctx, pkgMgr, "install", "-y", "cloudflare-warp"); err != nil {
-		return fmt.Errorf("%s install: %v (%s)", pkgMgr, err, boundedCFMeshError(out))
+	missingDeps := r.detectMissingCFMeshDeps("rhel")
+	if len(missingDeps) > 0 {
+		installArgs := append([]string{"install", "-y"}, missingDeps...)
+		if out, err := r.runCFMeshCommand(ctx, pkgMgr, installArgs...); err != nil {
+			return "", &cfMeshDependencyError{
+				Missing: missingDeps,
+				Err:     fmt.Errorf("从系统仓库安装依赖失败: %v (%s)", err, boundedCFMeshError(out)),
+			}
+		}
+		if stillMissing := r.detectMissingCFMeshDeps("rhel"); len(stillMissing) > 0 {
+			return "", &cfMeshDependencyError{
+				Missing: stillMissing,
+				Err:     errors.New("安装后仍未检测到所需系统依赖"),
+			}
+		}
 	}
-	return nil
+	repoData, err := r.cfMeshFetchHTTPS(ctx, cfMeshRPMRepoURL, 1<<20)
+	if err != nil {
+		return "", fmt.Errorf("下载 Cloudflare RPM 源配置失败: %w", err)
+	}
+	repoPath := r.cfMeshFSPath(cfMeshRPMRepoPath)
+	if err := os.MkdirAll(filepath.Dir(repoPath), 0o755); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(repoPath, repoData, 0o644); err != nil {
+		return "", err
+	}
+	pkgName := "cloudflare-warp"
+	if out, err := r.runCFMeshCommand(ctx, pkgMgr, "install", "-y", pkgName); err != nil {
+		return "", fmt.Errorf("%s install %s: %v (%s)", pkgMgr, pkgName, err, boundedCFMeshError(out))
+	}
+	return pkgName, nil
 }
 
 func (r *Runner) registerCFMeshNode(ctx context.Context, payload model.CFMeshManageTaskPayload, meshCIDR string, local *cfMeshLocalState) (model.CFMeshManageTaskResult, error) {
@@ -497,23 +719,33 @@ func (r *Runner) registerCFMeshNode(ctx context.Context, payload model.CFMeshMan
 	res.Action = model.CFMeshActionRegister
 	res.Stage = "register_node"
 	if !r.cfMeshIsRoot() {
+		res.FailureCode = model.CFMeshFailurePermissionDenied
+		res.Retryable = false
 		res.Error = "Agent 缺少 root 权限，无法注册 CF Mesh 节点"
 		return res, errors.New(res.Error)
 	}
 	if !res.Installed {
+		res.FailureCode = model.CFMeshFailureInstallFailed
+		res.Retryable = true
 		res.Error = "尚未安装 Cloudflare 客户端"
 		return res, errors.New(res.Error)
 	}
 	if res.ConflictReason != "" {
+		res.FailureCode = model.CFMeshFailureConflict
+		res.Retryable = false
 		res.Error = res.ConflictReason
 		return res, errors.New(res.Error)
 	}
 	if !payload.AcceptTOS {
+		res.FailureCode = model.CFMeshFailureRegisterFailed
+		res.Retryable = false
 		res.Error = "尚未确认 Cloudflare 官方客户端条款"
 		return res, errors.New(res.Error)
 	}
 	token := strings.TrimSpace(payload.ConnectorToken)
 	if token == "" {
+		res.FailureCode = model.CFMeshFailureRegisterFailed
+		res.Retryable = false
 		res.Error = "缺少节点注册凭据"
 		return res, errors.New(res.Error)
 	}
@@ -532,6 +764,8 @@ func (r *Runner) registerCFMeshNode(ctx context.Context, payload model.CFMeshMan
 	if err != nil {
 		// Never include the token in any error string.
 		safeOut := strings.ReplaceAll(redact.Text(out), token, "[redacted]")
+		res.FailureCode = model.CFMeshFailureRegisterFailed
+		res.Retryable = true
 		res.Error = boundedCFMeshError("注册 CF Mesh 节点失败: " + safeOut)
 		return res, errors.New(res.Error)
 	}
@@ -545,6 +779,8 @@ func (r *Runner) registerCFMeshNode(ctx context.Context, payload model.CFMeshMan
 		DesiredDisabled:  false,
 		ManagedAt:        time.Now().UTC().Format(time.RFC3339),
 	}); err != nil {
+		res.FailureCode = model.CFMeshFailureRegisterFailed
+		res.Retryable = true
 		res.Error = "保存本机 CF Mesh 元数据失败: " + err.Error()
 		return res, errors.New(res.Error)
 	}
@@ -555,6 +791,8 @@ func (r *Runner) registerCFMeshNode(ctx context.Context, payload model.CFMeshMan
 	after.Action = model.CFMeshActionRegister
 	after.Stage = "register_node"
 	if !after.Registered {
+		after.FailureCode = model.CFMeshFailureRegisterFailed
+		after.Retryable = true
 		after.Error = "节点注册后未能确认本机身份"
 		return after, errors.New(after.Error)
 	}
@@ -568,28 +806,49 @@ func (r *Runner) connectCFMeshNode(ctx context.Context, payload model.CFMeshMana
 	res.Action = model.CFMeshActionConnect
 	res.Stage = "connect"
 	if !r.cfMeshIsRoot() {
+		res.FailureCode = model.CFMeshFailurePermissionDenied
+		res.Retryable = false
 		res.Error = "Agent 缺少 root 权限，无法启动 CF Mesh 连接"
 		return res, errors.New(res.Error)
 	}
-	if !res.Installed || !res.Registered {
-		res.Error = "CF Mesh 客户端未安装或未完成节点注册"
+	if !res.Installed {
+		res.FailureCode = model.CFMeshFailureInstallFailed
+		res.Retryable = true
+		res.Error = "CF Mesh 客户端尚未安装"
+		return res, errors.New(res.Error)
+	}
+	if !res.Registered {
+		res.FailureCode = model.CFMeshFailureRegisterFailed
+		res.Retryable = true
+		res.Error = "CF Mesh 节点尚未完成注册"
 		return res, errors.New(res.Error)
 	}
 	if res.ConflictReason != "" {
+		res.FailureCode = model.CFMeshFailureConflict
+		res.Retryable = false
 		res.Error = res.ConflictReason
 		return res, errors.New(res.Error)
 	}
+
+	prefix, _ := netip.ParsePrefix(meshCIDR)
+	// Capture pre-connect route baseline (enabled IPv4/IPv6 families and resolved
+	// Controller IPs) so post-connect checks verify policy routing against reality.
+	baseline := r.captureCFMeshRouteBaseline(ctx)
 
 	_, _ = r.runCFMeshCommand(ctx, "systemctl", "enable", "--now", "warp-svc")
 
 	// Install fail-closed fallback route so if CloudflareWARP drops, traffic to
 	// meshCIDR fails closed instead of falling into the public default route.
 	if out, err := r.runCFMeshCommand(ctx, "ip", "-4", "route", "replace", "unreachable", meshCIDR, "metric", cfMeshFailClosedMetric); err != nil {
+		res.FailureCode = model.CFMeshFailureRouteVerification
+		res.Retryable = true
 		res.Error = boundedCFMeshError("配置 Mesh 故障封闭路由失败: " + redact.Text(out))
 		return res, errors.New(res.Error)
 	}
 
 	if out, err := r.runCFMeshCommand(ctx, "warp-cli", "--accept-tos", "connect"); err != nil {
+		res.FailureCode = model.CFMeshFailureRouteVerification
+		res.Retryable = true
 		res.Error = boundedCFMeshError("启动 CF Mesh 连接失败: " + redact.Text(out))
 		return res, errors.New(res.Error)
 	}
@@ -602,11 +861,19 @@ func (r *Runner) connectCFMeshNode(ctx context.Context, payload model.CFMeshMana
 		_ = r.saveCFMeshLocalState(*local)
 	}
 
-	// Poll briefly for interface + route convergence.
+	// Poll briefly for interface + actual policy-route convergence.
 	var verified model.CFMeshManageTaskResult
+	var routeCheck cfMeshRouteCheckResult
 	deadline := time.Now().Add(15 * time.Second)
 	for {
 		verified = r.inspectCFMeshState(ctx, payload.Organization, meshCIDR, local)
+		routeOut, _ := r.runCFMeshCommand(ctx, "ip", "-4", "route", "show")
+		routeCheck = r.verifyCFMeshActualRoutes(ctx, prefix, verified.MeshIP, verified.InterfaceName, routeOut, &baseline)
+		verified.DefaultRouteIntact = routeCheck.defaultRouteIntact
+		verified.ControllerRouteIntact = routeCheck.controllerRouteIntact
+		verified.PublicIPv4RouteIntact = routeCheck.publicIPv4RouteIntact
+		verified.PublicIPv6RouteIntact = routeCheck.publicIPv6RouteIntact
+		verified.RouteVerified = verified.MeshIP != "" && routeCheck.ok
 		if verified.Connected && verified.MeshIP != "" && verified.RouteVerified && verified.DefaultRouteIntact {
 			break
 		}
@@ -618,25 +885,37 @@ func (r *Runner) connectCFMeshNode(ctx context.Context, payload model.CFMeshMana
 	verified.OperationID = payload.OperationID
 	verified.Action = model.CFMeshActionConnect
 	verified.Stage = "verify_state"
-	if !verified.Connected {
-		verified.Error = "CF Mesh 客户端未能进入 Connected 状态"
-		return verified, errors.New(verified.Error)
-	}
-	if !verified.DefaultRouteIntact {
-		// Safety rollback: disconnect immediately if default route was hijacked!
+
+	rollbackDisconnect := func(reason string) (model.CFMeshManageTaskResult, error) {
 		_, _ = r.runCFMeshCommand(ctx, "warp-cli", "--accept-tos", "disconnect")
 		verified.Connected = false
-		verified.Error = "检测到默认路由被 CF Mesh 覆盖，已自动断开以保护公网出口和管理连接，请检查 Include Split Tunnel 配置"
+		verified.RouteVerified = false
+		verified.FailureCode = model.CFMeshFailureRouteVerification
+		verified.Retryable = true
+		verified.Error = boundedCFMeshError(reason)
 		return verified, errors.New(verified.Error)
+	}
+
+	if !verified.Connected {
+		return rollbackDisconnect("CF Mesh 客户端未能进入 Connected 状态，已自动断开本次连接")
 	}
 	if verified.MeshIP == "" {
-		verified.Error = "CF Mesh 已连接，但未检测到网段内的有效 Mesh IP 地址"
-		return verified, errors.New(verified.Error)
+		return rollbackDisconnect("CF Mesh 已连接，但未检测到网段内的有效 Mesh IP 地址，已自动断开本次连接")
 	}
-	if !verified.RouteVerified {
-		verified.Error = "CF Mesh 路由核验未通过：目标 Mesh 网段未指向 CloudflareWARP 接口"
-		return verified, errors.New(verified.Error)
+	if !routeCheck.ok {
+		reason := routeCheck.errMsg
+		if reason == "" {
+			reason = "CF Mesh 实际路由核验未通过"
+		}
+		return rollbackDisconnect(reason + "；已自动断开本次连接以保护管理链路和公网出口，请检查 Split Tunnel（Include）配置")
 	}
+
+	// Verify a fresh TCP connection can still be established to Controller.
+	if err := r.cfMeshCheckControllerDial(ctx, baseline.controllerDialAddr); err != nil {
+		verified.ControllerDialOK = false
+		return rollbackDisconnect(fmt.Sprintf("连接 CF Mesh 后无法新建到主控（%s）的管理连接: %v", baseline.controllerDialAddr, err))
+	}
+	verified.ControllerDialOK = true
 	verified.OK = true
 	return verified, nil
 }
@@ -920,7 +1199,7 @@ func parseWarpConnected(output string) bool {
 func defaultRouteNotHijackedByWarp(routeTable string) bool {
 	for _, line := range strings.Split(routeTable, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "default ") || strings.HasPrefix(trimmed, "0.0.0.0/0 ") {
+		if strings.HasPrefix(trimmed, "default ") || strings.HasPrefix(trimmed, "0.0.0.0/0 ") || strings.HasPrefix(trimmed, "::/0 ") {
 			if strings.Contains(strings.ToLower(trimmed), "cloudflarewarp") {
 				return false
 			}
@@ -980,6 +1259,310 @@ func meshRoutePointsToWarp(routeTable string, meshPrefix netip.Prefix, ifaceName
 		}
 	}
 	return false
+}
+
+type cfMeshRouteBaseline struct {
+	ipv4Active         bool
+	ipv6Active         bool
+	controllerDialAddr string
+	controllerIPv4s    []netip.Addr
+	controllerIPv6s    []netip.Addr
+}
+
+type cfMeshRouteCheckResult struct {
+	ok                    bool
+	defaultRouteIntact    bool
+	controllerRouteIntact bool
+	publicIPv4RouteIntact bool
+	publicIPv6RouteIntact bool
+	meshRouteIntact       bool
+	errMsg                string
+}
+
+func (r *Runner) hasIPFamilyDefaultRoute(ctx context.Context, family int, fallbackV4Table string) bool {
+	flag := "-4"
+	if family == 6 {
+		flag = "-6"
+	}
+	if out, err := r.runCFMeshCommand(ctx, "ip", flag, "route", "show", "default"); err == nil {
+		for _, line := range strings.Split(out, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "default ") || strings.HasPrefix(trimmed, "0.0.0.0/0 ") || strings.HasPrefix(trimmed, "::/0 ") {
+				return true
+			}
+		}
+	}
+	if family == 4 && fallbackV4Table != "" {
+		for _, line := range strings.Split(fallbackV4Table, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, "default ") || strings.HasPrefix(trimmed, "0.0.0.0/0 ") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (r *Runner) cfMeshControllerEndpoint() (host string, dialAddr string) {
+	cfg := r.config.Load()
+	if cfg == nil {
+		return "", ""
+	}
+	if raw := strings.TrimSpace(cfg.ControllerAddr); raw != "" {
+		if h, p, err := net.SplitHostPort(raw); err == nil && h != "" && p != "" {
+			return h, net.JoinHostPort(h, p)
+		}
+		if addr, err := netip.ParseAddr(strings.Trim(raw, "[]")); err == nil {
+			return addr.Unmap().String(), net.JoinHostPort(addr.Unmap().String(), "443")
+		}
+	}
+	if rawURL := strings.TrimSpace(cfg.ControllerURL); rawURL != "" {
+		if u, err := url.Parse(rawURL); err == nil && u.Hostname() != "" {
+			port := u.Port()
+			if port == "" {
+				if strings.EqualFold(u.Scheme, "http") {
+					port = "80"
+				} else {
+					port = "443"
+				}
+			}
+			return u.Hostname(), net.JoinHostPort(u.Hostname(), port)
+		}
+	}
+	return "", ""
+}
+
+func (r *Runner) resolveCFMeshHostIPs(ctx context.Context, host string) []netip.Addr {
+	host = strings.TrimSpace(strings.Trim(host, "[]"))
+	if host == "" {
+		return nil
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return []netip.Addr{addr.Unmap()}
+	}
+	if r.cfMeshResolveIP != nil {
+		addrs, err := r.cfMeshResolveIP(ctx, host)
+		if err != nil {
+			return nil
+		}
+		out := make([]netip.Addr, 0, len(addrs))
+		for _, a := range addrs {
+			if a.IsValid() {
+				out = append(out, a.Unmap())
+			}
+		}
+		return out
+	}
+	resolveCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupNetIP(resolveCtx, "ip", host)
+	if err != nil {
+		return nil
+	}
+	out := make([]netip.Addr, 0, len(addrs))
+	for _, a := range addrs {
+		if a.IsValid() {
+			out = append(out, a.Unmap())
+		}
+	}
+	return out
+}
+
+func (r *Runner) captureCFMeshRouteBaseline(ctx context.Context) cfMeshRouteBaseline {
+	v4Table, _ := r.runCFMeshCommand(ctx, "ip", "-4", "route", "show")
+	b := cfMeshRouteBaseline{
+		ipv4Active: r.hasIPFamilyDefaultRoute(ctx, 4, v4Table),
+		ipv6Active: r.hasIPFamilyDefaultRoute(ctx, 6, ""),
+	}
+	host, dialAddr := r.cfMeshControllerEndpoint()
+	b.controllerDialAddr = dialAddr
+	for _, ip := range r.resolveCFMeshHostIPs(ctx, host) {
+		if ip.Is4() {
+			b.controllerIPv4s = append(b.controllerIPv4s, ip)
+		} else if ip.Is6() {
+			b.controllerIPv6s = append(b.controllerIPv6s, ip)
+		}
+	}
+	return b
+}
+
+func (r *Runner) verifyCFMeshActualRoutes(
+	ctx context.Context,
+	meshPrefix netip.Prefix,
+	meshIP string,
+	ifaceName string,
+	routeOutV4 string,
+	baseline *cfMeshRouteBaseline,
+) cfMeshRouteCheckResult {
+	res := cfMeshRouteCheckResult{
+		defaultRouteIntact:    defaultRouteNotHijackedByWarp(routeOutV4),
+		controllerRouteIntact: true,
+		publicIPv4RouteIntact: true,
+		publicIPv6RouteIntact: true,
+	}
+	var b cfMeshRouteBaseline
+	if baseline != nil {
+		b = *baseline
+	} else {
+		b = r.captureCFMeshRouteBaseline(ctx)
+	}
+	meshIface := firstNonEmptyString(ifaceName, cfMeshDefaultInterface)
+
+	if !res.defaultRouteIntact {
+		res.errMsg = "主路由表 IPv4 默认路由被 CloudflareWARP 覆盖"
+		return res
+	}
+	if b.ipv6Active {
+		if v6Def, err := r.runCFMeshCommand(ctx, "ip", "-6", "route", "show", "default"); err == nil && !defaultRouteNotHijackedByWarp(v6Def) {
+			res.defaultRouteIntact = false
+			res.publicIPv6RouteIntact = false
+			res.errMsg = "主路由表 IPv6 默认路由被 CloudflareWARP 覆盖"
+			return res
+		}
+	}
+
+	// Verify actual kernel policy-routing decision (`ip route get`) for public IPv4.
+	if b.ipv4Active {
+		out, err := r.runCFMeshCommand(ctx, "ip", "-4", "route", "get", cfMeshPublicProbeIPv4)
+		dev := parseRouteGetDevice(out)
+		if err != nil || dev == "" || isWarpInterface(dev, meshIface) {
+			res.publicIPv4RouteIntact = false
+			res.defaultRouteIntact = false
+			if isWarpInterface(dev, meshIface) {
+				res.errMsg = fmt.Sprintf("IPv4 公网探测地址（%s）实际路由被策略路由劫持至 %s", cfMeshPublicProbeIPv4, dev)
+			} else {
+				res.errMsg = fmt.Sprintf("IPv4 公网探测地址（%s）实际路由查询失败", cfMeshPublicProbeIPv4)
+			}
+			return res
+		}
+	}
+
+	// Verify actual kernel policy-routing decision (`ip -6 route get`) for public IPv6.
+	if b.ipv6Active {
+		out, err := r.runCFMeshCommand(ctx, "ip", "-6", "route", "get", cfMeshPublicProbeIPv6)
+		dev := parseRouteGetDevice(out)
+		if err != nil || dev == "" || isWarpInterface(dev, meshIface) {
+			res.publicIPv6RouteIntact = false
+			res.defaultRouteIntact = false
+			if isWarpInterface(dev, meshIface) {
+				res.errMsg = fmt.Sprintf("IPv6 公网探测地址（%s）实际路由被策略路由劫持至 %s", cfMeshPublicProbeIPv6, dev)
+			} else {
+				res.errMsg = fmt.Sprintf("IPv6 公网探测地址（%s）实际路由查询失败", cfMeshPublicProbeIPv6)
+			}
+			return res
+		}
+	}
+
+	// Verify actual kernel policy-routing decision for Controller IPv4 & IPv6 addresses.
+	if b.ipv4Active {
+		for _, ctrlIP := range b.controllerIPv4s {
+			out, err := r.runCFMeshCommand(ctx, "ip", "-4", "route", "get", ctrlIP.String())
+			dev := parseRouteGetDevice(out)
+			if err != nil || dev == "" || isWarpInterface(dev, meshIface) {
+				res.controllerRouteIntact = false
+				if isWarpInterface(dev, meshIface) {
+					res.errMsg = fmt.Sprintf("主控 IPv4 地址（%s）实际路由被策略路由劫持至 %s", ctrlIP.String(), dev)
+				} else {
+					res.errMsg = fmt.Sprintf("主控 IPv4 地址（%s）实际路由查询失败", ctrlIP.String())
+				}
+				return res
+			}
+		}
+	}
+	if b.ipv6Active {
+		for _, ctrlIP := range b.controllerIPv6s {
+			out, err := r.runCFMeshCommand(ctx, "ip", "-6", "route", "get", ctrlIP.String())
+			dev := parseRouteGetDevice(out)
+			if err != nil || dev == "" || isWarpInterface(dev, meshIface) {
+				res.controllerRouteIntact = false
+				if isWarpInterface(dev, meshIface) {
+					res.errMsg = fmt.Sprintf("主控 IPv6 地址（%s）实际路由被策略路由劫持至 %s", ctrlIP.String(), dev)
+				} else {
+					res.errMsg = fmt.Sprintf("主控 IPv6 地址（%s）实际路由查询失败", ctrlIP.String())
+				}
+				return res
+			}
+		}
+	}
+
+	// Verify actual kernel route for a peer IP inside meshCIDR points to CloudflareWARP.
+	probeMeshIP := pickMeshCIDRProbeIP(meshPrefix, meshIP)
+	if probeMeshIP != "" {
+		out, err := r.runCFMeshCommand(ctx, "ip", "-4", "route", "get", probeMeshIP)
+		dev := parseRouteGetDevice(out)
+		if err == nil && isWarpInterface(dev, meshIface) {
+			res.meshRouteIntact = true
+		} else {
+			res.meshRouteIntact = false
+			res.errMsg = fmt.Sprintf("Mesh 网段探测地址（%s）实际路由未指向 %s（当前出接口：%s）", probeMeshIP, meshIface, firstNonEmptyString(dev, "无"))
+			return res
+		}
+	} else {
+		res.meshRouteIntact = meshRoutePointsToWarp(routeOutV4, meshPrefix, ifaceName)
+		if !res.meshRouteIntact {
+			res.errMsg = "目标 Mesh 网段未指向 CloudflareWARP 接口"
+			return res
+		}
+	}
+
+	res.ok = res.defaultRouteIntact && res.controllerRouteIntact && res.publicIPv4RouteIntact && res.publicIPv6RouteIntact && res.meshRouteIntact
+	return res
+}
+
+func (r *Runner) cfMeshCheckControllerDial(ctx context.Context, dialAddr string) error {
+	if r.cfMeshDialController != nil {
+		return r.cfMeshDialController(ctx, dialAddr)
+	}
+	if strings.TrimSpace(dialAddr) == "" {
+		return nil
+	}
+	dialer := &net.Dialer{Timeout: 3 * time.Second}
+	conn, err := dialer.DialContext(ctx, "tcp", dialAddr)
+	if err != nil {
+		return err
+	}
+	_ = conn.Close()
+	return nil
+}
+
+func parseRouteGetDevice(output string) string {
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(line)
+		for i := 0; i+1 < len(fields); i++ {
+			if fields[i] == "dev" {
+				return strings.TrimSpace(fields[i+1])
+			}
+		}
+	}
+	return ""
+}
+
+func isWarpInterface(dev, meshIface string) bool {
+	dev = strings.TrimSpace(dev)
+	if dev == "" {
+		return false
+	}
+	if meshIface != "" && strings.EqualFold(dev, meshIface) {
+		return true
+	}
+	return strings.Contains(strings.ToLower(dev), "cloudflarewarp")
+}
+
+func pickMeshCIDRProbeIP(prefix netip.Prefix, selfIP string) string {
+	if !prefix.IsValid() || !prefix.Addr().Is4() {
+		return ""
+	}
+	candidate := prefix.Masked().Addr().Next()
+	if !prefix.Contains(candidate) {
+		return ""
+	}
+	if candidate.String() == strings.TrimSpace(selfIP) {
+		next := candidate.Next()
+		if prefix.Contains(next) {
+			candidate = next
+		}
+	}
+	return candidate.String()
 }
 
 func detectOSCodename() string {
