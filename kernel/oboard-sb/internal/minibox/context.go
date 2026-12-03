@@ -32,6 +32,7 @@ import (
 	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/protocol/familyselector"
 	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/protocol/hysteria2"
 	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/protocol/mieru"
+	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/protocol/oproto"
 	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/protocol/shadowsocks"
 	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/protocol/snell"
 	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/protocol/sourceprefix"
@@ -57,6 +58,7 @@ func Context(parent context.Context, clocks ...*RuntimeClock) context.Context {
 	anytls.RegisterInbound(inbounds)
 	shadowsocks.RegisterInbound(inbounds)
 	mieru.RegisterInbound(inbounds)
+	oproto.RegisterInbound(inbounds)
 	snell.RegisterInbound(inbounds)
 	socks.RegisterInbound(inbounds)
 
@@ -69,6 +71,7 @@ func Context(parent context.Context, clocks ...*RuntimeClock) context.Context {
 	anytls.RegisterOutbound(outbounds)
 	upstreamSS.RegisterOutbound(outbounds)
 	mieru.RegisterOutbound(outbounds)
+	oproto.RegisterOutbound(outbounds)
 	upstreamSnell.RegisterOutbound(outbounds)
 	sourceprefix.RegisterOutbound(outbounds)
 	familyselector.RegisterOutbound(outbounds)

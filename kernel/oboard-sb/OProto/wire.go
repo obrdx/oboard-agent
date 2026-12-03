@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package oproto
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"strconv"
+	"strings"
+)
+
+const (
+	settings = 1
+	open     = 3
+	openOK   = 4
+	openErr  = 5
+	goAway   = 0x12
+	maxFlows = 64
+)
+
+var errProtocol = errors.New("invalid OProto control frame")
+
+type frame struct {
+	kind byte
+	id   uint32
+	body []byte
+}
+
+func readFrame(r io.Reader) (frame, error) {
+	var header [8]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
+		return frame{}, err
+	}
+	size := binary.BigEndian.Uint16(header[6:])
+	if header[1] != 0 || size > 8192 {
+		return frame{}, errProtocol
+	}
+	f := frame{header[0], binary.BigEndian.Uint32(header[2:]), make([]byte, size)}
+	_, err := io.ReadFull(r, f.body)
+	return f, err
+}
+
+func writeFrame(w io.Writer, f frame) error {
+	b := make([]byte, 8+len(f.body))
+	b[0] = f.kind
+	binary.BigEndian.PutUint32(b[2:], f.id)
+	binary.BigEndian.PutUint16(b[6:], uint16(len(f.body)))
+	copy(b[8:], f.body)
+	_, err := w.Write(b)
+	return err
+}
+
+func settingsFrame(capacity uint64) frame {
+	b := binary.BigEndian.AppendUint16(nil, 9)
+	for i, value := range []uint64{capacity, 0, 262144, 8388608, 65507, 0, 0, 0, 0} {
+		b = binary.BigEndian.AppendUint16(b, uint16(i+1))
+		b = binary.BigEndian.AppendUint64(b, value)
+	}
+	return frame{kind: settings, body: b}
+}
+
+func readSettings(r io.Reader) (uint64, error) {
+	f, err := readFrame(r)
+	if err != nil {
+		return 0, err
+	}
+	if f.kind != settings || f.id != 0 || len(f.body) < 2 ||
+		len(f.body) != 2+10*int(binary.BigEndian.Uint16(f.body)) {
+		return 0, errProtocol
+	}
+	seen := make(map[uint16]bool)
+	capacity := uint64(maxFlows)
+	for b := f.body[2:]; len(b) != 0; b = b[10:] {
+		id := binary.BigEndian.Uint16(b)
+		value := binary.BigEndian.Uint64(b[2:])
+		if seen[id] || (id < 1 || id > 9) && id&0x8000 == 0 ||
+			(id == 6 || id == 8 || id == 9) && value > 1 {
+			return 0, errProtocol
+		}
+		seen[id] = true
+		if id == 1 {
+			capacity = min(value, maxFlows)
+		}
+	}
+	return capacity, nil
+}
+
+type Request struct {
+	Route, Grant uint64
+	HopLimit     byte
+	Target       string
+}
+
+func targetBytes(target string) ([]byte, error) {
+	host, portText, err := net.SplitHostPort(target)
+	if err != nil {
+		return nil, errors.New("invalid OProto destination")
+	}
+	port, err := strconv.ParseUint(portText, 10, 16)
+	if err != nil || port == 0 {
+		return nil, errors.New("invalid OProto destination port")
+	}
+	var raw []byte
+	if ip, err := netip.ParseAddr(host); err == nil && ip.Zone() == "" {
+		ip = ip.Unmap()
+		kind := byte(4)
+		if ip.Is4() {
+			kind = 1
+		}
+		raw = append([]byte{kind}, ip.AsSlice()...)
+	} else {
+		host = strings.ToLower(host)
+		if len(host) == 0 || len(host) > 253 {
+			return nil, errors.New("invalid OProto destination host")
+		}
+		for _, label := range strings.Split(host, ".") {
+			if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+				return nil, errors.New("invalid OProto destination label")
+			}
+			for _, c := range label {
+				if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+					return nil, errors.New("OProto destination must be an IP or ASCII DNS name")
+				}
+			}
+		}
+		raw = append([]byte{3, byte(len(host))}, host...)
+	}
+	return binary.BigEndian.AppendUint16(raw, uint16(port)), nil
+}
+
+func CanonicalTarget(target string) (string, error) {
+	raw, err := targetBytes(target)
+	if err != nil {
+		return "", err
+	}
+	host, _, err := parseTarget(raw)
+	return host, err
+}
+
+func parseTarget(b []byte) (string, []byte, error) {
+	if len(b) < 1 {
+		return "", nil, errProtocol
+	}
+	var n, offset int
+	switch b[0] {
+	case 1:
+		n, offset = 4, 1
+	case 4:
+		n, offset = 16, 1
+	case 3:
+		if len(b) < 2 {
+			return "", nil, errProtocol
+		}
+		n, offset = int(b[1]), 2
+	default:
+		return "", nil, errProtocol
+	}
+	end := offset + n
+	if len(b) < end+2 {
+		return "", nil, errProtocol
+	}
+	host := string(b[offset:end])
+	if b[0] != 3 {
+		ip, _ := netip.AddrFromSlice(b[offset:end])
+		host = ip.Unmap().String()
+	}
+	return net.JoinHostPort(host, strconv.Itoa(int(binary.BigEndian.Uint16(b[end:])))), b[end+2:], nil
+}
+
+func openBody(r Request, streamID uint64) ([]byte, error) {
+	if r.Route == 0 || r.Grant == 0 || r.HopLimit == 0 {
+		return nil, errors.New("OProto requires route, grant and nonzero hop limit")
+	}
+	target, err := targetBytes(r.Target)
+	if err != nil {
+		return nil, err
+	}
+	b := binary.BigEndian.AppendUint64(nil, r.Route)
+	b = binary.BigEndian.AppendUint64(b, r.Grant)
+	b = append(b, 1, 0, r.HopLimit, 0)
+	return append(binary.BigEndian.AppendUint64(b, streamID), target...), nil
+}
+
+func parseOpen(b []byte) (Request, uint64, []byte, error) {
+	if len(b) < 28 || b[16] != 1 || b[17] != 0 || b[18] == 0 || b[19] != 0 {
+		return Request{}, 0, nil, errProtocol
+	}
+	id := binary.BigEndian.Uint64(b[20:])
+	target, initial, err := parseTarget(b[28:])
+	if err != nil || len(initial) > 4096 || id == 0 || id >= 1<<62 || id%4 != 0 {
+		return Request{}, 0, nil, errProtocol
+	}
+	target, err = CanonicalTarget(target)
+	if err != nil {
+		return Request{}, 0, nil, fmt.Errorf("%w: destination", errProtocol)
+	}
+	return Request{binary.BigEndian.Uint64(b), binary.BigEndian.Uint64(b[8:]), b[18], target}, id, initial, nil
+}
