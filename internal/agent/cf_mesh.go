@@ -660,11 +660,28 @@ func (r *Runner) installCloudflareAptPackage(ctx context.Context, codename strin
 	if out, err := r.runCFMeshCommand(ctx, "apt-get", "update", "-qq"); err != nil {
 		return "", fmt.Errorf("apt-get update: %v (%s)", err, boundedCFMeshError(out))
 	}
-	pkgName := "cloudflare-warp"
+	pkgName := r.selectCloudflareAptPackage(ctx)
 	if out, err := r.runCFMeshCommand(ctx, "apt-get", "install", "-y", "-qq", pkgName); err != nil {
 		return "", fmt.Errorf("apt-get install %s: %v (%s)", pkgName, err, boundedCFMeshError(out))
 	}
 	return pkgName, nil
+}
+
+func (r *Runner) selectCloudflareAptPackage(ctx context.Context) string {
+	out, err := r.runCFMeshCommand(ctx, "apt-cache", "show", "cloudflare-mesh")
+	trimmed := strings.TrimSpace(out)
+	if err == nil && trimmed != "" && !strings.Contains(strings.ToLower(trimmed), "no packages found") {
+		return "cloudflare-mesh"
+	}
+	return "cloudflare-warp"
+}
+
+func (r *Runner) selectCloudflareRPMPackage(ctx context.Context, pkgMgr string) string {
+	out, err := r.runCFMeshCommand(ctx, pkgMgr, "info", "cloudflare-mesh")
+	if err == nil && strings.TrimSpace(out) != "" {
+		return "cloudflare-mesh"
+	}
+	return "cloudflare-warp"
 }
 
 func (r *Runner) installCloudflareRPMPackage(ctx context.Context) (string, error) {
@@ -706,7 +723,7 @@ func (r *Runner) installCloudflareRPMPackage(ctx context.Context) (string, error
 	if err := os.WriteFile(repoPath, repoData, 0o644); err != nil {
 		return "", err
 	}
-	pkgName := "cloudflare-warp"
+	pkgName := r.selectCloudflareRPMPackage(ctx, pkgMgr)
 	if out, err := r.runCFMeshCommand(ctx, pkgMgr, "install", "-y", pkgName); err != nil {
 		return "", fmt.Errorf("%s install %s: %v (%s)", pkgMgr, pkgName, err, boundedCFMeshError(out))
 	}

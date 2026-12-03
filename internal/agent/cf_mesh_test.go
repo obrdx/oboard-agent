@@ -602,3 +602,135 @@ func TestCFMeshConnectPolicyRouteAndControllerDialRollback(t *testing.T) {
 		})
 	}
 }
+
+func TestCFMeshPreferHeadlessPackageOnFreshInstall(t *testing.T) {
+	t.Run("debian prefers cloudflare-mesh when repo provides it", func(t *testing.T) {
+		root := true
+		hasWarpCLI := false
+		installedPkg := ""
+		r := &Runner{
+			hostInfo:               hostStaticInfo{Distro: distroInfo{ID: "debian", Version: "13", ServiceManager: "systemd"}},
+			cfMeshOSOverride:       "linux",
+			cfMeshArchOverride:     "amd64",
+			cfMeshRootOverride:     &root,
+			cfMeshCodenameOverride: "trixie",
+			cfMeshRootDir:          t.TempDir(),
+			cfMeshLookPath: func(name string) bool {
+				return name == "apt-get" || name == "gpg" || (name == "warp-cli" && hasWarpCLI)
+			},
+			cfMeshFileExists: func(path string) bool { return path == "/etc/ssl/certs/ca-certificates.crt" },
+			cfMeshFetchURL:   func(_ context.Context, _ string, _ int64) ([]byte, error) { return []byte("key"), nil },
+			cfMeshExec: func(_ context.Context, name string, args ...string) (string, error) {
+				cmd := name + " " + strings.Join(args, " ")
+				switch {
+				case cmd == "apt-cache show cloudflare-mesh":
+					return "Package: cloudflare-mesh\nVersion: 2026.5.10\n", nil
+				case strings.HasPrefix(cmd, "apt-get install -y -qq "):
+					installedPkg = args[len(args)-1]
+					hasWarpCLI = true
+					return "", nil
+				case cmd == "warp-cli --version":
+					return "warp-cli 2026.5.10", nil
+				case cmd == "systemctl cat warp-svc":
+					return "[Unit]\n", nil
+				case cmd == "ip -4 route show":
+					return "default via 203.0.113.1 dev eth0\n", nil
+				default:
+					return "", nil
+				}
+			},
+		}
+		r.config.Store(&Config{StateDir: t.TempDir()})
+		res, err := r.runCFMeshManageTask(context.Background(), model.CFMeshManageTaskPayload{
+			Action:   model.CFMeshActionInstall,
+			MeshCIDR: "100.96.0.0/12",
+		})
+		if err != nil || !res.OK || installedPkg != "cloudflare-mesh" || res.PackageName != "cloudflare-mesh" {
+			t.Fatalf("expected cloudflare-mesh installed, got pkg=%q res=%+v err=%v", installedPkg, res, err)
+		}
+	})
+
+	t.Run("rhel prefers cloudflare-mesh when dnf info provides it", func(t *testing.T) {
+		root := true
+		hasWarpCLI := false
+		installedPkg := ""
+		r := &Runner{
+			hostInfo:           hostStaticInfo{Distro: distroInfo{ID: "rocky", Version: "9.4", ServiceManager: "systemd"}},
+			cfMeshOSOverride:   "linux",
+			cfMeshArchOverride: "amd64",
+			cfMeshRootOverride: &root,
+			cfMeshRootDir:      t.TempDir(),
+			cfMeshLookPath: func(name string) bool {
+				return name == "dnf" || (name == "warp-cli" && hasWarpCLI)
+			},
+			cfMeshFileExists: func(path string) bool { return path == "/etc/pki/tls/certs/ca-bundle.crt" },
+			cfMeshFetchURL:   func(_ context.Context, _ string, _ int64) ([]byte, error) { return []byte("[cloudflare-warp]\n"), nil },
+			cfMeshExec: func(_ context.Context, name string, args ...string) (string, error) {
+				cmd := name + " " + strings.Join(args, " ")
+				switch {
+				case cmd == "dnf info cloudflare-mesh":
+					return "Name : cloudflare-mesh\nVersion : 2026.5.10\n", nil
+				case strings.HasPrefix(cmd, "dnf install -y "):
+					installedPkg = args[len(args)-1]
+					hasWarpCLI = true
+					return "", nil
+				case cmd == "warp-cli --version":
+					return "warp-cli 2026.5.10", nil
+				case cmd == "systemctl cat warp-svc":
+					return "[Unit]\n", nil
+				case cmd == "ip -4 route show":
+					return "default via 203.0.113.1 dev eth0\n", nil
+				default:
+					return "", nil
+				}
+			},
+		}
+		r.config.Store(&Config{StateDir: t.TempDir()})
+		res, err := r.runCFMeshManageTask(context.Background(), model.CFMeshManageTaskPayload{
+			Action:   model.CFMeshActionInstall,
+			MeshCIDR: "100.96.0.0/12",
+		})
+		if err != nil || !res.OK || installedPkg != "cloudflare-mesh" || res.PackageName != "cloudflare-mesh" {
+			t.Fatalf("expected cloudflare-mesh installed on rocky, got pkg=%q res=%+v err=%v", installedPkg, res, err)
+		}
+	})
+
+	t.Run("existing installed warp-cli is preserved without uninstall or replacement", func(t *testing.T) {
+		root := true
+		r := &Runner{
+			hostInfo:           hostStaticInfo{Distro: distroInfo{ID: "debian", Version: "13", ServiceManager: "systemd"}},
+			cfMeshOSOverride:   "linux",
+			cfMeshArchOverride: "amd64",
+			cfMeshRootOverride: &root,
+			cfMeshLookPath:     func(name string) bool { return name == "warp-cli" || name == "apt-get" },
+			cfMeshExec: func(_ context.Context, name string, args ...string) (string, error) {
+				if name == "apt-get" || name == "apt-cache" {
+					t.Fatalf("existing client must not trigger package manager call: %s %v", name, args)
+				}
+				cmd := name + " " + strings.Join(args, " ")
+				switch cmd {
+				case "warp-cli --version":
+					return "warp-cli 2026.4.1", nil
+				case "warp-cli --accept-tos registration show":
+					return "Registration Missing", errors.New("exit 1")
+				case "warp-cli --accept-tos status":
+					return "Status update: Disconnected", nil
+				case "systemctl cat warp-svc":
+					return "[Unit]\n", nil
+				case "ip -4 route show":
+					return "default via 203.0.113.1 dev eth0\n", nil
+				default:
+					return "", nil
+				}
+			},
+		}
+		r.config.Store(&Config{StateDir: t.TempDir()})
+		res, err := r.runCFMeshManageTask(context.Background(), model.CFMeshManageTaskPayload{
+			Action:   model.CFMeshActionInstall,
+			MeshCIDR: "100.96.0.0/12",
+		})
+		if err != nil || !res.OK || !res.Installed {
+			t.Fatalf("expected existing client preserved, got res=%+v err=%v", res, err)
+		}
+	})
+}
