@@ -1197,3 +1197,74 @@ func TestCFMeshInstallerUpgradeFlowCallsSetupBeforeRestart(t *testing.T) {
 		t.Fatalf("expected cf_mesh_installer=failed with error note, got %+v", res2)
 	}
 }
+
+func TestProbeMeshLinkLatencyMode(t *testing.T) {
+	t.Run("measures ICMP latency stats over CloudflareWARP", func(t *testing.T) {
+		r := &Runner{
+			cfMeshExec: func(_ context.Context, name string, args ...string) (string, error) {
+				if name == "ip" && strings.Join(args, " ") == "-4 route get 100.96.0.20" {
+					return "100.96.0.20 dev CloudflareWARP src 100.96.0.10 uid 0\n", nil
+				}
+				return "", nil
+			},
+			cfMeshLatencyProbeFunc: func(_ context.Context, host string, port, count int, _, _ time.Duration) ([]int64, []string) {
+				if host != "100.96.0.20" || port != 0 || count != 4 {
+					t.Fatalf("unexpected probe args host=%q port=%d count=%d", host, port, count)
+				}
+				return []int64{22, 26, 24}, []string{"目标未响应"}
+			},
+		}
+		r.config.Store(&Config{StateDir: t.TempDir()})
+		res, err := r.runProbeMeshLinkTask(context.Background(), model.ProbeMeshLinkTaskPayload{
+			Mode:         "latency",
+			SampleCount:  4,
+			MeshCIDR:     "100.96.0.0/12",
+			TargetMeshIP: "100.96.0.20",
+		})
+		if err != nil || !res.OK || res.Mode != "icmp" {
+			t.Fatalf("expected icmp latency probe OK, got res=%+v err=%v", res, err)
+		}
+		if res.MinLatencyMS != 22 || res.AvgLatencyMS != 24 || res.MaxLatencyMS != 26 || res.JitterMS != 3 || res.SuccessCount != 3 || res.LossRate != 25 {
+			t.Fatalf("unexpected latency stats: %+v", res)
+		}
+	})
+
+	t.Run("rejects target routing outside CloudflareWARP", func(t *testing.T) {
+		r := &Runner{
+			cfMeshExec: func(_ context.Context, name string, args ...string) (string, error) {
+				if name == "ip" && strings.Join(args, " ") == "-4 route get 100.96.0.20" {
+					return "100.96.0.20 via 203.0.113.1 dev eth0 src 203.0.113.10 uid 0\n", nil
+				}
+				return "", nil
+			},
+			cfMeshLatencyProbeFunc: func(_ context.Context, _ string, _, _ int, _, _ time.Duration) ([]int64, []string) {
+				t.Fatalf("probe must not execute when route does not go through CloudflareWARP")
+				return nil, nil
+			},
+		}
+		r.config.Store(&Config{StateDir: t.TempDir()})
+		res, err := r.runProbeMeshLinkTask(context.Background(), model.ProbeMeshLinkTaskPayload{
+			Mode:         "latency",
+			MeshCIDR:     "100.96.0.0/12",
+			TargetMeshIP: "100.96.0.20",
+		})
+		if err == nil || res.OK || !strings.Contains(res.Error, "非 CloudflareWARP") {
+			t.Fatalf("expected non-WARP route rejected, got res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("parses ping fallback output cleanly", func(t *testing.T) {
+		r := &Runner{
+			cfMeshExec: func(_ context.Context, name string, _ ...string) (string, error) {
+				if name == "ping" {
+					return "64 bytes from 100.96.0.20: icmp_seq=1 ttl=64 time=18.2 ms\n64 bytes from 100.96.0.20: icmp_seq=2 ttl=64 time=21.7 ms\n", nil
+				}
+				return "", nil
+			},
+		}
+		samples, err := r.pingCFMeshSamples(context.Background(), netip.MustParseAddr("100.96.0.20"), 2)
+		if err != nil || len(samples) != 2 || samples[0] != 18 || samples[1] != 22 {
+			t.Fatalf("unexpected ping fallback samples=%v err=%v", samples, err)
+		}
+	})
+}

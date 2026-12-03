@@ -132,6 +132,7 @@ type Runner struct {
 	cfMeshInstallerLockPath     string
 	cfMeshInstallerSetupHook    func(context.Context, string) error
 	cfMeshVerifyAptReadable     func(context.Context, string) error
+	cfMeshLatencyProbeFunc      latencyProbeSamplesFunc
 	cfMeshInstallerCapMu        sync.Mutex
 	cfMeshInstallerCapOK        bool
 	cfMeshInstallerCapAt        time.Time

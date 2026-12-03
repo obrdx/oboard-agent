@@ -1238,6 +1238,9 @@ func (r *Runner) runProbeMeshLinkTask(ctx context.Context, payload model.ProbeMe
 		result.Error = "目标 Mesh 地址不在当前互联网络网段内"
 		return result, errors.New(result.Error)
 	}
+	if strings.EqualFold(strings.TrimSpace(payload.Mode), "latency") {
+		return r.runCFMeshLatencyProbe(ctx, payload, targetAddr.Unmap(), result)
+	}
 	if payload.TargetPort < 1 || payload.TargetPort > 65535 {
 		result.Error = "无效的目标链式端口"
 		return result, errors.New(result.Error)
@@ -1314,6 +1317,149 @@ func (r *Runner) runProbeMeshLinkTask(ctx context.Context, payload model.ProbeMe
 		return result, errors.New(result.Error)
 	}
 	return result, nil
+}
+
+var cfMeshPingTimePattern = regexp.MustCompile(`time=([0-9]+(?:\.[0-9]+)?)\s*ms`)
+
+func (r *Runner) runCFMeshLatencyProbe(ctx context.Context, payload model.ProbeMeshLinkTaskPayload, targetAddr netip.Addr, result model.ProbeMeshLinkTaskResult) (model.ProbeMeshLinkTaskResult, error) {
+	samples := payload.SampleCount
+	if samples < 1 || samples > 10 {
+		samples = 4
+	}
+	result.SampleCount = samples
+
+	// Verify the target Mesh IP actually routes via CloudflareWARP before measuring
+	// so we never accidentally report local/public latency as CF Mesh latency.
+	ipFamilyFlag := "-4"
+	if targetAddr.Is6() {
+		ipFamilyFlag = "-6"
+	}
+	if routeOut, routeErr := r.runCFMeshCommand(ctx, "ip", ipFamilyFlag, "route", "get", targetAddr.String()); routeErr == nil {
+		if dev := parseRouteGetDevice(routeOut); dev != "" && !isWarpInterface(dev, cfMeshDefaultInterface) {
+			result.Error = fmt.Sprintf("目标 Mesh 地址 %s 当前实际出接口为 %s（非 CloudflareWARP），已终止延迟测试", targetAddr.String(), dev)
+			return result, errors.New(result.Error)
+		}
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	var latencies []int64
+	var failures []string
+
+	if payload.TargetPort >= 1 && payload.TargetPort <= 65535 {
+		result.Mode = "tcp"
+		probeFn := r.cfMeshLatencyProbeFunc
+		if probeFn == nil {
+			probeFn = tcpProbeSamplesContext
+		}
+		latencies, failures = probeFn(probeCtx, targetAddr.String(), payload.TargetPort, samples, 150*time.Millisecond, 3*time.Second)
+		result.TCPReachable = len(latencies) > 0
+	} else {
+		result.Mode = "icmp"
+		if r.cfMeshLatencyProbeFunc != nil {
+			latencies, failures = r.cfMeshLatencyProbeFunc(probeCtx, targetAddr.String(), 0, samples, 200*time.Millisecond, 3*time.Second)
+		} else {
+			latencies, failures = icmpProbeSamplesContext(probeCtx, targetAddr.String(), 0, samples, 200*time.Millisecond, 3*time.Second)
+			if len(latencies) == 0 && len(failures) > 0 && strings.Contains(failures[0], "不允许执行 ICMP") {
+				if pingSamples, pingErr := r.pingCFMeshSamples(probeCtx, targetAddr, samples); pingErr == nil || len(pingSamples) > 0 {
+					latencies = pingSamples
+					failures = nil
+					if pingErr != nil && len(pingSamples) == 0 {
+						failures = []string{pingErr.Error()}
+					}
+				}
+			}
+		}
+	}
+
+	applyCFMeshLatencyStats(&result, latencies, samples)
+	if result.SuccessCount > 0 {
+		result.OK = true
+		return result, nil
+	}
+	if len(failures) > 0 {
+		result.Error = boundedCFMeshError(failures[0])
+	} else {
+		result.Error = fmt.Sprintf("经 CF Mesh 探测 %s 无响应（丢包 100%%）", targetAddr.String())
+	}
+	return result, errors.New(result.Error)
+}
+
+func (r *Runner) pingCFMeshSamples(ctx context.Context, targetAddr netip.Addr, samples int) ([]int64, error) {
+	args := []string{"-n", "-c", strconv.Itoa(samples), "-W", "3", "-i", "0.2"}
+	if targetAddr.Is6() {
+		args = append([]string{"-6"}, args...)
+	} else {
+		args = append([]string{"-4"}, args...)
+	}
+	args = append(args, targetAddr.String())
+	out, err := r.runCFMeshCommand(ctx, "ping", args...)
+	matches := cfMeshPingTimePattern.FindAllStringSubmatch(out, -1)
+	if len(matches) == 0 {
+		if err != nil {
+			return nil, fmt.Errorf("经 CF Mesh ping %s 失败: %s", targetAddr.String(), boundedCFMeshError(out))
+		}
+		return nil, fmt.Errorf("经 CF Mesh ping %s 无响应", targetAddr.String())
+	}
+	latencies := make([]int64, 0, len(matches))
+	for _, m := range matches {
+		if len(m) < 2 {
+			continue
+		}
+		v, parseErr := strconv.ParseFloat(m[1], 64)
+		if parseErr != nil {
+			continue
+		}
+		ms := int64(v + 0.5)
+		if ms < 1 && v > 0 {
+			ms = 1
+		}
+		latencies = append(latencies, ms)
+	}
+	return latencies, nil
+}
+
+func applyCFMeshLatencyStats(res *model.ProbeMeshLinkTaskResult, latencies []int64, total int) {
+	res.SampleCount = total
+	res.SuccessCount = len(latencies)
+	if total > 0 {
+		loss := float64(total-len(latencies)) * 100 / float64(total)
+		res.LossRate = float64(int(loss*10+0.5)) / 10
+	}
+	if len(latencies) == 0 {
+		return
+	}
+	res.SamplesMS = append([]int64(nil), latencies...)
+	minV, maxV := latencies[0], latencies[0]
+	var sum int64
+	var diffSum int64
+	for i, v := range latencies {
+		if v < minV {
+			minV = v
+		}
+		if v > maxV {
+			maxV = v
+		}
+		sum += v
+		if i > 0 {
+			diff := v - latencies[i-1]
+			if diff < 0 {
+				diff = -diff
+			}
+			diffSum += diff
+		}
+	}
+	n := int64(len(latencies))
+	avg := (sum + n/2) / n
+	res.MinLatencyMS = minV
+	res.MaxLatencyMS = maxV
+	res.AvgLatencyMS = avg
+	res.LatencyMS = avg
+	if len(latencies) > 1 {
+		d := int64(len(latencies) - 1)
+		res.JitterMS = (diffSum + d/2) / d
+	}
 }
 
 func (r *Runner) detectCFMeshInterfaceIP(ctx context.Context, prefix netip.Prefix) (string, string) {
