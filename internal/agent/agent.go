@@ -130,6 +130,7 @@ type Runner struct {
 	cfMeshRootDir               string
 	cfMeshInstallerSocketPath   string
 	cfMeshInstallerLockPath     string
+	cfMeshInstallerSetupHook    func(context.Context, string) error
 	cfMeshVerifyAptReadable     func(context.Context, string) error
 	cfMeshInstallerCapMu        sync.Mutex
 	cfMeshInstallerCapOK        bool
@@ -2031,6 +2032,17 @@ func (r *Runner) updateAgentResult(err error, outcome releaseInstallOutcome, sou
 	result["release_version"] = manifest.Version
 	result["release_build"] = manifest.Build
 	result["release_commit"] = manifest.Commit
+
+	// Migrate/provision the isolated root-managed CF Mesh installer socket and
+	// service units on hosts with Linux systemd install privileges right after
+	// verified binaries land on disk. Never installs Cloudflare packages,
+	// registers a node, or connects CF Mesh during upgrade.
+	installerStatus, installerErr := r.ensureCFMeshInstallerDuringUpgrade(context.Background(), targets.Agent)
+	result["cf_mesh_installer"] = installerStatus
+	if installerErr != nil {
+		result["cf_mesh_installer_error"] = installerErr.Error()
+		logging.Warnf("cf-mesh installer unit setup during update_agent: %v", installerErr)
+	}
 
 	// Installing the release only replaced files. The Agent restarts itself
 	// once the Controller has acknowledged this result, but nothing else would

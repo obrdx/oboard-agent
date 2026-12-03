@@ -1161,3 +1161,39 @@ func TestCFMeshInstallerContractCoalescingAndAptErrorClassification(t *testing.T
 		}
 	})
 }
+
+func TestCFMeshInstallerUpgradeFlowCallsSetupBeforeRestart(t *testing.T) {
+	var setupCalledWith string
+	r := New(Config{StateDir: t.TempDir(), RestartCommand: "none"})
+	r.cfMeshInstallerSetupHook = func(_ context.Context, agentBinary string) error {
+		setupCalledWith = agentBinary
+		return nil
+	}
+	targets := signedReleaseTargets{
+		Agent: "/usr/local/bin/oboard-agent",
+		Core:  "/usr/local/bin/oboard-sb",
+		Realm: "/usr/local/bin/oboard-realm",
+	}
+	res, err := r.updateAgentResult(nil, releaseInstallOutcome{}, "panel", "https://panel.example.com", model.UpdateAgentTaskPayload{}, targets, "old", "old-core")
+	if err != nil {
+		t.Fatalf("expected updateAgentResult success, got err=%v res=%+v", err, res)
+	}
+	if setupCalledWith != "/usr/local/bin/oboard-agent" {
+		t.Fatalf("expected cf-mesh installer setup called with new binary, got %q", setupCalledWith)
+	}
+	if res["cf_mesh_installer"] != "ready" {
+		t.Fatalf("expected cf_mesh_installer=ready in task result, got %+v", res)
+	}
+
+	// If installer setup fails, updateAgentResult records failure without blocking Agent restart.
+	r.cfMeshInstallerSetupHook = func(_ context.Context, _ string) error {
+		return errors.New("systemctl daemon-reload failed")
+	}
+	res2, err2 := r.updateAgentResult(nil, releaseInstallOutcome{}, "panel", "https://panel.example.com", model.UpdateAgentTaskPayload{}, targets, "old", "old-core")
+	if err2 != nil {
+		t.Fatalf("installer setup warning should not block Agent restart, got err=%v", err2)
+	}
+	if res2["cf_mesh_installer"] != "failed" || res2["cf_mesh_installer_error"] == "" {
+		t.Fatalf("expected cf_mesh_installer=failed with error note, got %+v", res2)
+	}
+}

@@ -260,6 +260,34 @@ func (r *Runner) invalidateCFMeshInstallerCapCache() {
 	r.cfMeshInstallerCapMu.Unlock()
 }
 
+// ensureCFMeshInstallerDuringUpgrade provisions oboard-cf-mesh-installer.{socket,service}
+// during in-band Agent upgrades using the freshly verified Agent binary so existing
+// hosts gain the isolated installer service before any CF Mesh activation is allowed.
+func (r *Runner) ensureCFMeshInstallerDuringUpgrade(ctx context.Context, agentBinaryPath string) (string, error) {
+	defer r.invalidateCFMeshInstallerCapCache()
+	if r.cfMeshInstallerSetupHook != nil {
+		if err := r.cfMeshInstallerSetupHook(ctx, agentBinaryPath); err != nil {
+			return "failed", err
+		}
+		return "ready", nil
+	}
+	if runtime.GOOS != "linux" || !r.cfMeshIsRoot() || detectServiceManager() != "systemd" || r.stealthOn() {
+		return "skipped", nil
+	}
+	agentBinaryPath = filepath.Clean(strings.TrimSpace(agentBinaryPath))
+	if agentBinaryPath == "" || !filepath.IsAbs(agentBinaryPath) {
+		return "failed", errors.New("agent binary path is not absolute")
+	}
+	setupCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(setupCtx, agentBinaryPath, "-cf-mesh-installer-setup", "-binary", agentBinaryPath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "failed", fmt.Errorf("初始化 oboard-cf-mesh-installer 失败: %v (%s)", err, boundedCFMeshError(string(out)))
+	}
+	return "ready", nil
+}
+
 func (r *Runner) checkCFMeshInstallerReady(ctx context.Context) bool {
 	r.cfMeshInstallerCapMu.Lock()
 	if !r.cfMeshInstallerCapAt.IsZero() && time.Since(r.cfMeshInstallerCapAt) < cfMeshInstallerCapTTL {
