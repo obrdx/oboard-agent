@@ -280,7 +280,7 @@ func (r *Runner) ensureCFMeshInstallerDuringUpgrade(ctx context.Context, agentBi
 	}
 	setupCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(setupCtx, agentBinaryPath, "-cf-mesh-installer-setup", "-binary", agentBinaryPath)
+	cmd := exec.CommandContext(setupCtx, agentBinaryPath, "-cf-mesh-installer-setup", "-cf-mesh-installer-binary", agentBinaryPath)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return "failed", fmt.Errorf("初始化 oboard-cf-mesh-installer 失败: %v (%s)", err, boundedCFMeshError(string(out)))
