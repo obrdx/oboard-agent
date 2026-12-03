@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"sync"
 	"time"
@@ -27,6 +28,8 @@ const (
 var errTCPLinkCapacity = errors.New("OProto TCP link capacity exhausted")
 
 type TCPLink struct {
+	nativeUDP *nativeUDPLink
+	closeUDP  bool
 	net.Conn
 	sender, receiver                   *recordDirection
 	readRecord                         []byte
@@ -48,6 +51,7 @@ type TCPLink struct {
 type TCPHandler func(context.Context, *TCPFlow, Request)
 
 type TCPFlow struct {
+	native                             bool
 	responded                          bool
 	resultDone                         chan struct{}
 	resultOK                           bool
@@ -70,24 +74,29 @@ type TCPFlow struct {
 	reportErr                          error
 }
 
-func tcpSettings(capacity int) frame {
+func tcpSettings(capacity int, native bool) frame {
 	f := settingsFrame(uint64(capacity), false)
 	binary.BigEndian.PutUint64(f.body[14:22], uint64(capacity))
+	if native {
+		binary.BigEndian.PutUint64(f.body[54:62], 1)
+		binary.BigEndian.PutUint64(f.body[64:72], 1)
+	}
 	return f
 }
 
-func readTCPSettings(r io.Reader) (int, uint64, uint64, error) {
+func readTCPSettings(r io.Reader) (int, uint64, uint64, bool, error) {
 	f, err := readFrame(r)
 	if err != nil || f.kind != settings || f.id != 0 || len(f.body) < 2 ||
 		len(f.body) != 2+10*int(binary.BigEndian.Uint16(f.body)) {
-		return 0, 0, 0, errProtocol
+		return 0, 0, 0, false, errProtocol
 	}
 	max, flow, link := uint64(maxFlows), uint64(initialFlowCredit), uint64(initialLinkCredit)
+	var udp, channels uint64
 	seen := map[uint16]bool{}
 	for b := f.body[2:]; len(b) > 0; b = b[10:] {
 		id, v := binary.BigEndian.Uint16(b), binary.BigEndian.Uint64(b[2:])
 		if seen[id] || (id < 1 || id > 9) && id&0x8000 == 0 {
-			return 0, 0, 0, errProtocol
+			return 0, 0, 0, false, errProtocol
 		}
 		seen[id] = true
 		switch id {
@@ -97,37 +106,62 @@ func readTCPSettings(r io.Reader) (int, uint64, uint64, error) {
 			flow = v
 		case 4:
 			link = v
+		case 6:
+			udp = v
+		case 7:
+			channels = v
 		}
 	}
 	if flow < 16384 || link < 16384 {
-		return 0, 0, 0, errProtocol
+		return 0, 0, 0, false, errProtocol
 	}
-	return int(min(max, maxFlows)), flow, link, nil
+	return int(min(max, maxFlows)), flow, link, udp == 1 && channels > 0, nil
 }
 
-func startTCPLink(ctx context.Context, socket net.Conn, k tcpKeys, handler TCPHandler, allow func(Request) bool) (*TCPLink, error) {
-	l := &TCPLink{Conn: socket, sender: k.sender, receiver: k.receiver,
+func startTCPLink(ctx context.Context, socket net.Conn, k tcpKeys, handler TCPHandler, allow func(Request) bool, hub *NativeUDPHub, expected netip.AddrPort, ownUDP bool) (*TCPLink, error) {
+	l := &TCPLink{Conn: socket, sender: k.sender, receiver: k.receiver, readRecord: k.early,
 		flows: make(map[uint32]*TCPFlow), changed: make(chan struct{}), next: 1, handler: handler, allow: allow,
 		recvLimit: initialLinkCredit}
+	if k.earlySent {
+		if handler != nil {
+			return nil, errProtocol
+		}
+		f := l.newFlow(1)
+		f.sendLimit = 16384
+		f.sendBytes = k.earlyBytes
+		l.sendBytes = k.earlyBytes
+		l.next = 3
+	}
 	_ = socket.SetDeadline(time.Now().Add(timeout))
 	capacity := 0
 	if handler != nil {
 		capacity = maxFlows
 	}
-	if handler == nil {
-		if err := l.send(tcpSettings(capacity)); err != nil {
+	if handler == nil && !k.earlySent {
+		if err := l.send(tcpSettings(capacity, hub != nil)); err != nil {
 			return nil, err
 		}
 	}
 	var err error
-	l.capacity, l.flowCredit, l.sendLimit, err = readTCPSettings(recordReader{l})
+	var native bool
+	l.capacity, l.flowCredit, l.sendLimit, native, err = readTCPSettings(recordReader{l})
 	if err != nil {
 		return nil, err
 	}
+	if k.earlySent {
+		l.flows[1].sendLimit = l.flowCredit
+	}
 	if handler != nil {
-		if err = l.send(tcpSettings(capacity)); err != nil {
+		if err = l.send(tcpSettings(capacity, hub != nil && native)); err != nil {
 			return nil, err
 		}
+	}
+	if native && hub != nil {
+		l.nativeUDP = newNativeUDPLink(l, hub, k.udp, expected, handler == nil)
+		l.closeUDP = ownUDP
+		go l.nativeUDP.run(ctx)
+	} else if ownUDP && hub != nil {
+		_ = hub.Close()
 	}
 	_ = socket.SetDeadline(time.Time{})
 	stop := context.AfterFunc(ctx, func() { _ = l.Close() })
@@ -137,15 +171,21 @@ func startTCPLink(ctx context.Context, socket net.Conn, k tcpKeys, handler TCPHa
 
 // OpenTCPLink authenticates a native TCP client connection by challenge and FINISH.
 func OpenTCPLink(ctx context.Context, socket net.Conn, credential PSKCredential) (*TCPLink, error) {
+	return openTCPLink(ctx, socket, credential, nil, netip.AddrPort{})
+}
+func openTCPLink(ctx context.Context, socket net.Conn, credential PSKCredential, hub *NativeUDPHub, expected netip.AddrPort) (*TCPLink, error) {
 	keys, err := clientTCPHandshake(socket, credential)
 	if err == nil {
 		var l *TCPLink
-		l, err = startTCPLink(ctx, socket, keys, nil, nil)
+		l, err = startTCPLink(ctx, socket, keys, nil, nil, hub, expected, hub != nil)
 		if err == nil {
 			return l, nil
 		}
 	}
 	_ = socket.Close()
+	if hub != nil {
+		_ = hub.Close()
+	}
 	return nil, err
 }
 
@@ -155,19 +195,46 @@ type TCPPeer struct {
 }
 
 // ServeTCPLink serves a single transport connection using explicitly provisioned credentials.
-func ServeTCPLink(ctx context.Context, socket net.Conn, peers map[[8]byte]TCPPeer, handler TCPHandler) error {
+func ServeTCPLink(ctx context.Context, socket net.Conn, peers map[[8]byte]TCPPeer, handler TCPHandler, hubs ...*NativeUDPHub) error {
+	return serveTCPLink(ctx, socket, peers, handler, nil, hubs...)
+}
+
+func serveTCPLink(ctx context.Context, socket net.Conn, peers map[[8]byte]TCPPeer, handler TCPHandler, authority *ManagedAuthority, hubs ...*NativeUDPHub) error {
 	defer socket.Close()
-	keys, credential, err := serverTCPHandshake(socket, func(handle [8]byte) (PSKCredential, bool) { p, ok := peers[handle]; return p.Credential, ok })
-	if err != nil {
-		return err
+	var hub *NativeUDPHub
+	if len(hubs) != 0 {
+		hub = hubs[0]
 	}
-	peer := peers[credential.Handle]
 	if handler == nil {
 		return errProtocol
 	}
+	authorize := func(p PSKCredential, r Request) bool {
+		return r.Route == p.Route && r.Grant == p.Grant && r.Target == peers[p.Handle].Target
+	}
+	var accept coldAcceptFunc
+	if authority != nil {
+		accept = func(p PSKCredential, id coldReplayID, stamp int64, epoch [16]byte, req Request) error {
+			if epoch == [16]byte{} || !authorize(p, req) {
+				return errProtocol
+			}
+			return authority.accept(ctx, id, stamp, epoch)
+		}
+	}
+	keys, credential, err := negotiateTCPServer(socket, func(handle [8]byte) (PSKCredential, bool) {
+		p, ok := peers[handle]
+		return p.Credential, ok
+	}, accept)
+	if err != nil {
+		return err
+	}
+	if authority != nil && len(keys.early) == 0 {
+		if err := authority.verify(ctx, credential.Handle); err != nil {
+			return err
+		}
+	}
 	l, err := startTCPLink(ctx, socket, keys, handler, func(r Request) bool {
-		return r.Route == credential.Route && r.Grant == credential.Grant && r.Target == peer.Target
-	})
+		return authorize(credential, r)
+	}, hub, netip.AddrPort{}, false)
 	if err != nil {
 		return err
 	}
@@ -198,6 +265,12 @@ func (l *TCPLink) Close() error {
 	l.closed = true
 	l.signalLocked()
 	l.mu.Unlock()
+	if l.nativeUDP != nil {
+		l.nativeUDP.close()
+		if l.closeUDP {
+			_ = l.nativeUDP.hub.Close()
+		}
+	}
 	return l.Conn.Close()
 }
 
@@ -252,11 +325,14 @@ func (l *TCPLink) sendLocked(f frame) error {
 	return nil
 }
 
-func nativeOpen(r Request, packet bool) ([]byte, error) {
+func nativeOpen(r Request, packet, native bool) ([]byte, error) {
 	b, err := openBody(r, 0)
 	if err == nil {
 		if packet {
 			b[16], b[17] = 2, 2
+			if native {
+				b[17] = 1
+			}
 		} else {
 			b[16], b[17] = 1, 0
 		}
@@ -265,7 +341,7 @@ func nativeOpen(r Request, packet bool) ([]byte, error) {
 }
 
 func parseNativeOpen(b []byte) (Request, []byte, error) {
-	if len(b) < 20 || !(b[16] == 1 && b[17] == 0 || b[16] == 2 && b[17] == 2) || b[18] == 0 || b[19] != 0 {
+	if len(b) < 20 || !(b[16] == 1 && b[17] == 0 || b[16] == 2 && (b[17] == 2 || b[17] == 1)) || b[18] == 0 || b[19] != 0 {
 		return Request{}, nil, errProtocol
 	}
 	target, initial, err := parseTarget(b[20:])
@@ -280,10 +356,10 @@ func parseNativeOpen(b []byte) (Request, []byte, error) {
 }
 
 func (l *TCPLink) Open(ctx context.Context, r Request) (*TCPFlow, error) {
-	return l.openFlow(ctx, r, false)
+	return l.openFlow(ctx, r, false, false)
 }
-func (l *TCPLink) openPacket(ctx context.Context, r Request) (*TCPFlow, error) {
-	f, err := l.openFlow(ctx, r, true)
+func (l *TCPLink) openPacket(ctx context.Context, r Request, native bool) (*TCPFlow, error) {
+	f, err := l.openFlow(ctx, r, true, native)
 	if err != nil {
 		return nil, err
 	}
@@ -312,8 +388,8 @@ func (l *TCPLink) openPacket(ctx context.Context, r Request) (*TCPFlow, error) {
 	}
 }
 
-func (l *TCPLink) openFlow(ctx context.Context, r Request, packet bool) (*TCPFlow, error) {
-	body, err := nativeOpen(r, packet)
+func (l *TCPLink) openFlow(ctx context.Context, r Request, packet, native bool) (*TCPFlow, error) {
+	body, err := nativeOpen(r, packet, native)
 	if err != nil {
 		return nil, err
 	}
@@ -330,7 +406,7 @@ func (l *TCPLink) openFlow(ctx context.Context, r Request, packet bool) (*TCPFlo
 	id := l.next
 	l.next += 2
 	flow := l.newFlow(id)
-	flow.packet = packet
+	flow.packet, flow.native = packet, native
 	if packet {
 		target, _ := CanonicalTarget(r.Target)
 		flow.target = packetAddress(target)
@@ -349,6 +425,19 @@ func (l *TCPLink) readLoop(ctx context.Context) {
 			return
 		}
 		switch f.kind {
+		case udpChannelFrame:
+			if l.nativeUDP == nil || !l.nativeUDP.control(f) {
+				return
+			}
+		case datagramLimitFrame:
+			if f.id == 0 || len(f.body) != 2 || binary.BigEndian.Uint16(f.body) == 0 {
+				return
+			}
+			l.mu.Lock()
+			if flow := l.flows[f.id]; flow != nil && flow.native {
+				flow.packetLimit = min(flow.packetLimit, binary.BigEndian.Uint16(f.body))
+			}
+			l.mu.Unlock()
 		case rekeyFrame:
 			if len(l.readRecord) != 0 || l.receiver.receiveRekey(f) != nil {
 				return
@@ -403,9 +492,18 @@ func (l *TCPLink) handleOpen(ctx context.Context, f frame) bool {
 	admitted := !l.draining && len(l.flows) < maxFlows && l.allow(r)
 	flow := l.newFlow(f.id)
 	flow.packet = f.body[16] == 2
+	flow.native = flow.packet && f.body[17] == 1
 	if flow.packet {
 		flow.target = packetAddress(r.Target)
 		flow.packetLimit = uint16(min(65507, l.flowCredit, l.sendLimit))
+	}
+	if flow.native {
+		size := 0
+		if l.nativeUDP != nil {
+			size = l.nativeUDP.limit()
+		}
+		admitted = admitted && size > 0
+		flow.packetLimit = uint16(size)
 	}
 	if !flow.receiveLocked(initial) {
 		l.mu.Unlock()
@@ -438,7 +536,7 @@ func (l *TCPLink) handleFlowFrame(f frame) bool {
 	}
 	switch f.kind {
 	case dataFrame, datagramFrame:
-		if s.remoteFinal || s.packet != (f.kind == datagramFrame) || !s.packet && len(f.body) > recordMax-8 ||
+		if s.remoteFinal || s.native || s.packet != (f.kind == datagramFrame) || !s.packet && len(f.body) > recordMax-8 ||
 			s.packet && (!s.packetReady || len(f.body) > int(s.packetLimit)) || !s.receiveLocked(f.body) {
 			return false
 		}
@@ -667,7 +765,9 @@ func (f *TCPFlow) removeIfDoneLocked() {
 
 func (f *TCPFlow) discardLocked() {
 	f.aborted = true
-	f.link.recvConsumed += uint64(f.buffer.Len() + f.packetBytes)
+	if !f.native {
+		f.link.recvConsumed += uint64(f.buffer.Len() + f.packetBytes)
+	}
 	f.packets = nil
 	f.packetBytes = 0
 	f.buffer = bytes.Buffer{}
@@ -773,6 +873,14 @@ func (f *TCPFlow) readPacket(p []byte) (int, error) {
 			f.packets[0] = nil
 			f.packets = f.packets[1:]
 			f.packetBytes -= len(b)
+			if f.native {
+				f.removeIfDoneLocked()
+				l.mu.Unlock()
+				if len(b) > len(p) {
+					return 0, io.ErrShortBuffer
+				}
+				return copy(p, b), nil
+			}
 			f.recvConsumed += uint64(len(b))
 			l.recvConsumed += uint64(len(b))
 			var credit uint64
@@ -822,6 +930,13 @@ func (f *TCPFlow) writePacket(p []byte) (int, error) {
 			l.mu.Unlock()
 			return 0, errors.New("OProto UoT packet exceeds negotiated size")
 		}
+		if f.native {
+			l.mu.Unlock()
+			if err := l.nativeUDP.send(frame{datagramFrame, f.id, p}); err != nil {
+				return 0, err
+			}
+			return len(p), nil
+		}
 		if size <= min(f.sendLimit-f.sendBytes, l.sendLimit-l.sendBytes) {
 			f.sendBytes += size
 			l.sendBytes += size
@@ -865,4 +980,35 @@ func (f *TCPFlow) PacketConnHandshakeSuccess(downstream net.PacketConn) error {
 		f.reportErr = l.send(frame{openOK, f.id, binary.BigEndian.AppendUint16(nil, size)})
 	})
 	return f.reportErr
+}
+
+func (l *TCPLink) receiveNativeUDP(f frame) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	flow := l.flows[f.id]
+	if l.closed || flow == nil || !flow.native || !flow.packetReady || flow.remoteFinal || flow.aborted ||
+		len(f.body) > int(flow.packetLimit) || len(flow.packets) >= 32 || flow.packetBytes+len(f.body) > 64<<10 {
+		return
+	}
+	flow.packets = append(flow.packets, f.body)
+	flow.packetBytes += len(f.body)
+	l.signalLocked()
+}
+
+func (l *TCPLink) reduceNativeUDPLimit(limit int) {
+	if limit <= 0 {
+		return
+	}
+	var ids []uint32
+	l.mu.Lock()
+	for id, f := range l.flows {
+		if f.native && f.packetReady && int(f.packetLimit) > limit {
+			f.packetLimit = uint16(limit)
+			ids = append(ids, id)
+		}
+	}
+	l.mu.Unlock()
+	for _, id := range ids {
+		_ = l.send(frame{datagramLimitFrame, id, binary.BigEndian.AppendUint16(nil, uint16(limit))})
+	}
 }

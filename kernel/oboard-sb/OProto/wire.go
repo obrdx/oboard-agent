@@ -66,25 +66,37 @@ func settingsFrame(capacity uint64, datagrams bool) frame {
 	return frame{kind: settings, body: b}
 }
 
-func readSettings(r io.Reader) (uint64, int, error) {
+const streamActivationSetting = 0x8001
+const streamActivationByte = 0
+
+func quicSettings(capacity uint64, datagrams bool) frame {
+	f := settingsFrame(capacity, datagrams)
+	binary.BigEndian.PutUint16(f.body, 10)
+	f.body = binary.BigEndian.AppendUint16(f.body, streamActivationSetting)
+	f.body = binary.BigEndian.AppendUint64(f.body, 1)
+	return f
+}
+
+func readSettings(r io.Reader) (uint64, int, bool, error) {
 	f, err := readFrame(r)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, false, err
 	}
 	if f.kind != settings || f.id != 0 || len(f.body) < 2 ||
 		len(f.body) != 2+10*int(binary.BigEndian.Uint16(f.body)) {
-		return 0, 0, errProtocol
+		return 0, 0, false, errProtocol
 	}
 	seen := make(map[uint16]bool)
 	capacity := uint64(maxFlows)
 	datagrams := 0
 	enabled := false
+	activation := false
 	for b := f.body[2:]; len(b) != 0; b = b[10:] {
 		id := binary.BigEndian.Uint16(b)
 		value := binary.BigEndian.Uint64(b[2:])
 		if seen[id] || (id < 1 || id > 9) && id&0x8000 == 0 ||
 			(id == 6 || id == 8 || id == 9) && value > 1 {
-			return 0, 0, errProtocol
+			return 0, 0, false, errProtocol
 		}
 		seen[id] = true
 		if id == 1 {
@@ -93,6 +105,12 @@ func readSettings(r io.Reader) (uint64, int, error) {
 		if id == 2 {
 			datagrams = int(min(value, maxDatagramFlows))
 		}
+		if id == streamActivationSetting {
+			if value > 1 {
+				return 0, 0, false, errProtocol
+			}
+			activation = value == 1
+		}
 		if id == 8 {
 			enabled = value == 1
 		}
@@ -100,7 +118,7 @@ func readSettings(r io.Reader) (uint64, int, error) {
 	if !enabled {
 		datagrams = 0
 	}
-	return capacity, datagrams, nil
+	return capacity, datagrams, activation, nil
 }
 
 type Request struct {

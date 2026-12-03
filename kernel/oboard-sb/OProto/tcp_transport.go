@@ -8,10 +8,19 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"net/netip"
 	"sync"
+	"time"
 )
 
+type NativeUDPOptions struct {
+	Dial     func(context.Context) (net.Conn, error)
+	Required bool
+}
+
 type TCPClient struct {
+	authority  *ManagedAuthority
+	native     NativeUDPOptions
 	dial       func(context.Context) (net.Conn, error)
 	credential PSKCredential
 	ctx        context.Context
@@ -21,9 +30,24 @@ type TCPClient struct {
 	muxOff     bool
 }
 
-func NewTCPClient(ctx context.Context, p PSKCredential, muxOff bool, dial func(context.Context) (net.Conn, error)) *TCPClient {
+func NewTCPClient(ctx context.Context, p PSKCredential, muxOff bool, dial func(context.Context) (net.Conn, error), native ...NativeUDPOptions) *TCPClient {
 	ctx, cancel := context.WithCancel(ctx)
-	return &TCPClient{dial: dial, credential: p, ctx: ctx, cancel: cancel, muxOff: muxOff}
+	client := &TCPClient{dial: dial, credential: p, ctx: ctx, cancel: cancel, muxOff: muxOff}
+	if len(native) != 0 {
+		client.native = native[0]
+	}
+	return client
+}
+
+// SetManagedAuthority must be called before opening a flow.
+func (c *TCPClient) SetManagedAuthority(authority *ManagedAuthority) {
+	c.authority = authority
+}
+
+func (c *TCPClient) Start() {
+	if c.authority != nil {
+		c.authority.start(c.ctx, c.credential.Handle)
+	}
 }
 
 func (c *TCPClient) Open(ctx context.Context, r Request) (*TCPFlow, error) {
@@ -34,13 +58,30 @@ func (c *TCPClient) OpenPacket(ctx context.Context, r Request) (*TCPFlow, error)
 }
 func (c *TCPClient) open(ctx context.Context, r Request, packet bool) (*TCPFlow, error) {
 	for attempts := 0; attempts < 4; attempts++ {
-		link, err := c.getLink(ctx)
+		var request *Request
+		if !packet {
+			request = &r
+		}
+		link, earlyFlow, err := c.getLink(ctx, request)
 		if err != nil {
 			return nil, err
 		}
+		if earlyFlow != nil {
+			return earlyFlow, nil
+		}
 		var flow *TCPFlow
 		if packet {
-			flow, err = link.openPacket(ctx, r)
+			useNative := false
+			if link.nativeUDP != nil {
+				probe, cancel := context.WithTimeout(ctx, 4*time.Second)
+				err = link.nativeUDP.await(probe)
+				cancel()
+				useNative = err == nil
+			}
+			if c.native.Required && !useNative {
+				return nil, errNativeUDPUnavailable
+			}
+			flow, err = link.openPacket(ctx, r, useNative)
 		} else {
 			flow, err = link.Open(ctx, r)
 		}
@@ -52,11 +93,11 @@ func (c *TCPClient) open(ctx context.Context, r Request, packet bool) (*TCPFlow,
 	return nil, errTCPLinkCapacity
 }
 
-func (c *TCPClient) getLink(ctx context.Context) (*TCPLink, error) {
+func (c *TCPClient) getLink(ctx context.Context, request *Request) (*TCPLink, *TCPFlow, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var selected *TCPLink
 	kept := c.links[:0]
@@ -76,25 +117,79 @@ func (c *TCPClient) getLink(ctx context.Context) (*TCPLink, error) {
 	clear(c.links[len(kept):])
 	c.links = kept
 	if selected != nil {
-		return selected, nil
+		return selected, nil, nil
 	}
 	if len(c.links) >= 4 {
-		return nil, errors.New("OProto TCP link pool capacity exhausted")
+		return nil, nil, errors.New("OProto TCP link pool capacity exhausted")
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	socket, err := c.dial(dialCtx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	stop := context.AfterFunc(dialCtx, func() { _ = socket.Close() })
-	link, err := OpenTCPLink(c.ctx, socket, c.credential)
+	var hub *NativeUDPHub
+	var expected netip.AddrPort
+	if c.native.Dial != nil {
+		udp, udpErr := c.native.Dial(dialCtx)
+		if udpErr == nil {
+			expected, udpErr = netip.ParseAddrPort(udp.RemoteAddr().String())
+			if udpErr == nil {
+				expected = netip.AddrPortFrom(expected.Addr().Unmap(), expected.Port())
+				hub = NewNativeUDPHub(connectedUDPSocket{udp})
+			} else {
+				_ = udp.Close()
+			}
+		}
+		if c.native.Required && udpErr != nil {
+			stop()
+			_ = socket.Close()
+			return nil, nil, udpErr
+		}
+	}
+	var link *TCPLink
+	var flow *TCPFlow
+	var epoch [16]byte
+	if c.authority != nil && request != nil {
+		epoch = c.authority.currentEpoch()
+	}
+	if epoch == [16]byte{} {
+		link, err = openTCPLink(c.ctx, socket, c.credential, hub, expected)
+	} else {
+		var early []byte
+		early, err = makeEarlyOpen(*request, nil, hub != nil)
+		if err == nil {
+			var keys tcpKeys
+			keys, err = negotiateTCPClient(socket, c.credential, early, epoch)
+			if errors.Is(err, errColdReplayDisabled) {
+				c.authority.clearEpoch(epoch)
+			}
+			if err == nil {
+				link, err = startTCPLink(c.ctx, socket, keys, nil, nil, hub, expected, hub != nil)
+			}
+		}
+		if err != nil {
+			_ = socket.Close()
+			if hub != nil {
+				_ = hub.Close()
+			}
+		} else {
+			link.mu.Lock()
+			flow = link.flows[1]
+			link.mu.Unlock()
+			if flow == nil {
+				_ = link.Close()
+				err = net.ErrClosed
+			}
+		}
+	}
 	if !stop() && err == nil {
 		_ = link.Close()
-		return nil, dialCtx.Err()
+		return nil, nil, dialCtx.Err()
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if c.muxOff {
 		link.mu.Lock()
@@ -102,7 +197,7 @@ func (c *TCPClient) getLink(ctx context.Context) (*TCPLink, error) {
 		link.mu.Unlock()
 	}
 	c.links = append(c.links, link)
-	return link, nil
+	return link, flow, nil
 }
 
 func (c *TCPClient) Close() error {
@@ -165,7 +260,11 @@ func ParseTCPPeers(config []TCPPeerConfig) (map[[8]byte]TCPPeer, error) {
 	return peers, nil
 }
 
-func ServeTCP(ctx context.Context, listener net.Listener, peers map[[8]byte]TCPPeer, handler TCPHandler) error {
+func ServeTCP(ctx context.Context, listener net.Listener, peers map[[8]byte]TCPPeer, handler TCPHandler, hubs ...*NativeUDPHub) error {
+	return ServeManagedTCP(ctx, listener, peers, handler, nil, hubs...)
+}
+
+func ServeManagedTCP(ctx context.Context, listener net.Listener, peers map[[8]byte]TCPPeer, handler TCPHandler, authority *ManagedAuthority, hubs ...*NativeUDPHub) error {
 	ctx, cancel := context.WithCancel(ctx)
 	var links sync.WaitGroup
 	defer func() { cancel(); links.Wait() }()
@@ -183,10 +282,25 @@ func ServeTCP(ctx context.Context, listener net.Listener, peers map[[8]byte]TCPP
 				defer func() { <-slots }()
 				stop := context.AfterFunc(ctx, func() { _ = c.Close() })
 				defer stop()
-				_ = ServeTCPLink(ctx, c, peers, handler)
+				_ = serveTCPLink(ctx, c, peers, handler, authority, hubs...)
 			})
 		default:
 			_ = c.Close()
 		}
 	}
+}
+
+type connectedUDPSocket struct{ net.Conn }
+
+func (s connectedUDPSocket) ReadFrom(b []byte) (int, net.Addr, error) {
+	n, err := s.Read(b)
+	return n, s.RemoteAddr(), err
+}
+func (s connectedUDPSocket) WriteTo(b []byte, addr net.Addr) (int, error) {
+	candidate, err := netip.ParseAddrPort(addr.String())
+	peer, peerErr := netip.ParseAddrPort(s.RemoteAddr().String())
+	if err != nil || peerErr != nil || candidate.Addr().Unmap() != peer.Addr().Unmap() || candidate.Port() != peer.Port() {
+		return 0, errNativeUDPUnavailable
+	}
+	return s.Write(b)
 }

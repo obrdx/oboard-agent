@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,35 +20,49 @@ import (
 )
 
 type configuration struct {
-	Transport  string                 `json:"transport"`
-	ShareURI   string                 `json:"share_uri"`
-	Credential string                 `json:"credential"`
-	TCPPeers   []oproto.TCPPeerConfig `json:"tcp_peers"`
-	Mux        string                 `json:"mux"`
-	Mode       string                 `json:"mode"`
-	Listen     string                 `json:"listen"`
-	Server     string                 `json:"server"`
-	ServerName string                 `json:"server_name"`
-	Target     string                 `json:"target"`
-	Route      uint64                 `json:"route_id"`
-	Grant      uint64                 `json:"grant_ref"`
-	TLS        oproto.TLSFiles        `json:"tls"`
-	Peers      []oproto.Policy        `json:"peers"`
+	CertificateProfiles map[string]oproto.CertificateProfile `json:"certificate_profiles"`
+	Transport           string                               `json:"transport"`
+	ShareURI            string                               `json:"share_uri"`
+	Credential          string                               `json:"credential"`
+	TCPPeers            []oproto.TCPPeerConfig               `json:"tcp_peers"`
+	Mux                 string                               `json:"mux"`
+	Mode                string                               `json:"mode"`
+	Listen              string                               `json:"listen"`
+	Server              string                               `json:"server"`
+	ServerName          string                               `json:"server_name"`
+	Target              string                               `json:"target"`
+	Route               uint64                               `json:"route_id"`
+	Grant               uint64                               `json:"grant_ref"`
+	TLS                 oproto.TLSFiles                      `json:"tls"`
+	Peers               []oproto.Policy                      `json:"peers"`
 }
 
 func run(ctx context.Context, c configuration) error {
+	var importedTLS *tls.Config
+	var disableDatagrams bool
 	if c.ShareURI != "" {
 		profile, err := oproto.ParseShareURI(c.ShareURI)
 		if err != nil {
 			return err
 		}
-		if c.Mode != "client" || profile.Method != oproto.PSKMethod || c.Credential != "" || c.Server != "" || c.Transport != "" || c.Mux != "" || c.Route != 0 || c.Grant != 0 {
-			return errors.New("share_uri requires an unambiguous native TCP client configuration")
+		if c.Mode != "client" || c.Credential != "" || c.Server != "" || c.Transport != "" || c.Mux != "" || c.Route != 0 || c.Grant != 0 || c.ServerName != "" || c.TLS != (oproto.TLSFiles{}) {
+			return errors.New("share_uri requires an unambiguous OProto client configuration")
 		}
-		if profile.UDP == "native" || profile.UDPPort != 0 {
-			return errors.New("native UDP channel options are unavailable in this build")
+		c.Server, c.Mux = profile.Server, profile.Mux
+		disableDatagrams = profile.UDP == "off"
+		switch profile.Method {
+		case oproto.PSKMethod:
+			if profile.UDP == "native" || profile.UDPPort != 0 {
+				return errors.New("native UDP channel options are unavailable in this build")
+			}
+			c.Transport, c.Credential = "tcp", oproto.EncodePSKCredential(profile.Credential)
+		case oproto.MTLSMethod:
+			importedTLS, err = profile.ResolveCertificate(c.CertificateProfiles)
+			if err != nil {
+				return err
+			}
+			c.Transport, c.Route, c.Grant = "quic", profile.Credential.Route, profile.Credential.Grant
 		}
-		c.Transport, c.Server, c.Mux, c.Credential = "tcp", profile.Server, profile.Mux, oproto.EncodePSKCredential(profile.Credential)
 	}
 	if c.Transport == "tcp" {
 		return runNativeTCP(ctx, c)
@@ -55,9 +70,13 @@ func run(ctx context.Context, c configuration) error {
 	if c.Transport != "" && c.Transport != "quic" {
 		return errors.New("unsupported OProto transport")
 	}
-	tlsConfig, err := c.TLS.Load(c.ServerName)
-	if err != nil {
-		return err
+	tlsConfig := importedTLS
+	if tlsConfig == nil {
+		var err error
+		tlsConfig, err = c.TLS.Load(c.ServerName)
+		if err != nil {
+			return err
+		}
 	}
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	switch c.Mode {
@@ -116,7 +135,7 @@ func run(ctx context.Context, c configuration) error {
 		}
 		client, err := oproto.NewClient(tlsConfig, func(ctx context.Context) (net.Conn, error) {
 			return dialer.DialContext(ctx, "udp", c.Server)
-		})
+		}, oproto.ClientOptions{MuxOff: c.Mux == "off", DisableDatagrams: disableDatagrams})
 		if err != nil {
 			return err
 		}

@@ -99,28 +99,36 @@ func (s *Stream) ConnHandshakeSuccess(remote net.Conn) error {
 func (s *Stream) HandshakeFailure(error) error { return s.reportResult(false) }
 
 type Client struct {
-	tls     *tls.Config
-	dial    func(context.Context) (net.Conn, error)
-	mu      sync.Mutex
-	connect chan struct{}
-	closed  bool
-	link    *clientLink
+	muxOff           bool
+	disableDatagrams bool
+	tls              *tls.Config
+	dial             func(context.Context) (net.Conn, error)
+	mu               sync.Mutex
+	connect          chan struct{}
+	closed           bool
+	link             *clientLink
 }
 
 type clientLink struct {
-	conn           *quic.Conn
-	control        *quic.Stream
-	mu             sync.Mutex
-	next           uint32
-	capacity       int
-	active         int
-	pending        map[uint32]*Stream
-	packets        datagramSet
-	packetCapacity int
-	draining       bool
+	streamActivation bool
+	conn             *quic.Conn
+	control          *quic.Stream
+	mu               sync.Mutex
+	next             uint32
+	capacity         int
+	active           int
+	pending          map[uint32]*Stream
+	packets          datagramSet
+	packetCapacity   int
+	draining         bool
 }
 
-func NewClient(tlsConfig *tls.Config, dial func(context.Context) (net.Conn, error)) (*Client, error) {
+type ClientOptions struct {
+	MuxOff           bool
+	DisableDatagrams bool
+}
+
+func NewClient(tlsConfig *tls.Config, dial func(context.Context) (net.Conn, error), options ...ClientOptions) (*Client, error) {
 	if tlsConfig == nil || tlsConfig.InsecureSkipVerify || tlsConfig.ServerName == "" ||
 		len(tlsConfig.Certificates) == 0 || dial == nil {
 		return nil, errors.New("OProto requires a verified server name, client certificate and dialer")
@@ -128,7 +136,12 @@ func NewClient(tlsConfig *tls.Config, dial func(context.Context) (net.Conn, erro
 	tlsConfig = tlsConfig.Clone()
 	tlsConfig.MinVersion = tls.VersionTLS13
 	tlsConfig.NextProtos = []string{ALPN}
-	return &Client{tls: tlsConfig, dial: dial}, nil
+	client := &Client{tls: tlsConfig, dial: dial}
+	if len(options) != 0 {
+		client.muxOff = options[0].MuxOff
+		client.disableDatagrams = options[0].DisableDatagrams
+	}
+	return client, nil
 }
 
 func (c *Client) connectLink(ctx context.Context) (*clientLink, error) {
@@ -138,7 +151,7 @@ func (c *Client) connectLink(ctx context.Context) (*clientLink, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn, err := quic.DialConn(ctx, socket, c.tls, config(-1, true))
+	conn, err := quic.DialConn(ctx, socket, c.tls, config(-1, !c.disableDatagrams))
 	if err != nil {
 		socket.Close()
 		return nil, err
@@ -147,12 +160,13 @@ func (c *Client) connectLink(ctx context.Context) (*clientLink, error) {
 	control, err := conn.OpenStreamSync(ctx)
 	if err == nil {
 		control.SetDeadline(time.Now().Add(timeout))
-		err = writeFrame(control, settingsFrame(0, conn.ConnectionState().SupportsDatagrams.Remote))
+		err = writeFrame(control, quicSettings(0, !c.disableDatagrams && conn.ConnectionState().SupportsDatagrams.Remote))
 	}
 	var capacity uint64
 	var packetCapacity int
+	var activation bool
 	if err == nil {
-		capacity, packetCapacity, err = readSettings(control)
+		capacity, packetCapacity, activation, err = readSettings(control)
 	}
 	if err != nil || capacity == 0 && packetCapacity == 0 {
 		conn.CloseWithError(1, "OProto negotiation failed")
@@ -162,8 +176,11 @@ func (c *Client) connectLink(ctx context.Context) (*clientLink, error) {
 		return nil, err
 	}
 	control.SetDeadline(time.Time{})
-	link := &clientLink{conn: conn, control: control, next: 1, capacity: int(capacity), pending: make(map[uint32]*Stream)}
-	if conn.ConnectionState().SupportsDatagrams.Remote {
+	if c.muxOff {
+		capacity = min(capacity, 1)
+	}
+	link := &clientLink{streamActivation: activation, conn: conn, control: control, next: 1, capacity: int(capacity), pending: make(map[uint32]*Stream)}
+	if !c.disableDatagrams && conn.ConnectionState().SupportsDatagrams.Remote {
 		link.packetCapacity = packetCapacity
 		go link.packets.receive(conn.Context(), conn)
 		go link.packets.reap(conn.Context())
@@ -252,6 +269,22 @@ func (c *Client) Open(ctx context.Context, r Request) (*Stream, error) {
 		l.active--
 		l.conn.CloseWithError(1, "OProto control send failed")
 		return nil, err
+	}
+	if l.streamActivation {
+		deadline := time.Now().Add(timeout)
+		if limit, ok := ctx.Deadline(); ok && limit.Before(deadline) {
+			deadline = limit
+		}
+		_ = stream.SetWriteDeadline(deadline)
+		err = writeAll(stream, []byte{streamActivationByte})
+		_ = stream.SetWriteDeadline(time.Time{})
+		if err != nil {
+			stream.CancelRead(0xf)
+			stream.CancelWrite(0xf)
+			delete(l.pending, id)
+			l.active--
+			return nil, err
+		}
 	}
 	return s, nil
 }
@@ -440,12 +473,12 @@ func serveLink(parent context.Context, conn *quic.Conn, allowed map[policyKey]st
 		return
 	}
 	control.SetDeadline(time.Now().Add(timeout))
-	_, packetCapacity, err := readSettings(control)
+	_, packetCapacity, activation, err := readSettings(control)
 	if err != nil {
 		return
 	}
 	enableDatagrams := handleDatagram != nil && packetCapacity > 0 && conn.ConnectionState().SupportsDatagrams.Remote
-	if err = writeFrame(control, settingsFrame(maxFlows, enableDatagrams)); err != nil {
+	if err = writeFrame(control, quicSettings(maxFlows, enableDatagrams)); err != nil {
 		return
 	}
 	control.SetDeadline(time.Time{})
@@ -523,7 +556,20 @@ func serveLink(parent context.Context, conn *quic.Conn, allowed map[policyKey]st
 			}
 			return reject(p.flowID, 7)
 		}
-		go handler(ctx, flow, p.request)
+		go func() {
+			if activation {
+				_ = s.SetReadDeadline(time.Now().Add(timeout))
+				var mark [1]byte
+				_, err := io.ReadFull(s, mark[:])
+				_ = s.SetReadDeadline(time.Time{})
+				if err != nil || mark[0] != streamActivationByte {
+					_ = reject(p.flowID, 1)
+					_ = flow.Close()
+					return
+				}
+			}
+			handler(ctx, flow, p.request)
+		}()
 	}
 	for {
 		select {
