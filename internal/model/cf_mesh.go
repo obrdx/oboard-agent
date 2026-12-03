@@ -1,0 +1,106 @@
+package model
+
+const (
+	AgentTaskTypeCFMeshManage         = "cf_mesh_manage"
+	AgentTaskTypeProbeMeshLink        = "probe_mesh_link"
+	AgentCapabilityCFMesh             = "cf_mesh_v1"
+	KernelCapabilityMeshOutboundProbe = "mesh_outbound_probe_v1"
+)
+
+const (
+	CFMeshActionEnvCheck   = "env_check"
+	CFMeshActionInstall    = "install"
+	CFMeshActionRegister   = "register"
+	CFMeshActionConnect    = "connect"
+	CFMeshActionStatus     = "status"
+	CFMeshActionDisconnect = "disconnect"
+	CFMeshActionRemove     = "remove"
+	CFMeshActionReconcile  = "reconcile"
+)
+
+type CFMeshHealthReport struct {
+	Managed           bool   `json:"managed"`
+	Installed         bool   `json:"installed"`
+	Registered        bool   `json:"registered"`
+	Connected         bool   `json:"connected"`
+	Organization      string `json:"organization,omitempty"`
+	DeviceID          string `json:"device_id,omitempty"`
+	CFNodeID          string `json:"cf_node_id,omitempty"`
+	NetworkID         int64  `json:"network_id,omitempty"`
+	MeshIP            string `json:"mesh_ip,omitempty"`
+	MeshIPv6          string `json:"mesh_ipv6,omitempty"`
+	InterfaceName     string `json:"interface_name,omitempty"`
+	ClientVersion     string `json:"client_version,omitempty"`
+	RouteVerified     bool   `json:"route_verified"`
+	DNSVerified       bool   `json:"dns_verified"`
+	ConflictReason    string `json:"conflict_reason,omitempty"`
+	DistroSupported   bool   `json:"distro_supported"`
+	UnsupportedReason string `json:"unsupported_reason,omitempty"`
+	CheckedAt         string `json:"checked_at,omitempty"`
+	Error             string `json:"error,omitempty"`
+}
+
+type CFMeshManageTaskPayload struct {
+	OperationID      string `json:"operation_id,omitempty"`
+	Action           string `json:"action"`
+	NetworkID        int64  `json:"network_id,omitempty"`
+	Organization     string `json:"organization,omitempty"`
+	CFNodeID         string `json:"cf_node_id,omitempty"`
+	MeshCIDR         string `json:"mesh_cidr,omitempty"`
+	ConnectorToken   string `json:"connector_token,omitempty"`
+	AcceptTOS        bool   `json:"accept_tos,omitempty"`
+	ConfigGeneration int64  `json:"config_generation,omitempty"`
+}
+
+type CFMeshManageTaskResult struct {
+	OperationID           string   `json:"operation_id,omitempty"`
+	Action                string   `json:"action"`
+	OK                    bool     `json:"ok"`
+	Stage                 string   `json:"stage,omitempty"`
+	DistroSupported       bool     `json:"distro_supported"`
+	UnsupportedReason     string   `json:"unsupported_reason,omitempty"`
+	ConflictReason        string   `json:"conflict_reason,omitempty"`
+	Installed             bool     `json:"installed"`
+	Registered            bool     `json:"registered"`
+	Connected             bool     `json:"connected"`
+	Organization          string   `json:"organization,omitempty"`
+	DeviceID              string   `json:"device_id,omitempty"`
+	MeshIP                string   `json:"mesh_ip,omitempty"`
+	MeshIPv6              string   `json:"mesh_ipv6,omitempty"`
+	InterfaceName         string   `json:"interface_name,omitempty"`
+	ClientVersion         string   `json:"client_version,omitempty"`
+	RouteVerified         bool     `json:"route_verified"`
+	DNSVerified           bool     `json:"dns_verified"`
+	DefaultRouteIntact    bool     `json:"default_route_intact"`
+	FailClosedRouteActive bool     `json:"fail_closed_route_active"`
+	ExistingVPNs          []string `json:"existing_vpns,omitempty"`
+	CheckedAt             string   `json:"checked_at,omitempty"`
+	Error                 string   `json:"error,omitempty"`
+}
+
+type ProbeMeshLinkTaskPayload struct {
+	OperationID    string         `json:"operation_id,omitempty"`
+	NetworkID      int64          `json:"network_id,omitempty"`
+	SourceServerID int64          `json:"source_server_id,omitempty"`
+	TargetServerID int64          `json:"target_server_id,omitempty"`
+	StepID         int64          `json:"step_id,omitempty"`
+	MeshCIDR       string         `json:"mesh_cidr,omitempty"`
+	TargetMeshIP   string         `json:"target_mesh_ip"`
+	TargetPort     int            `json:"target_port"`
+	Protocol       string         `json:"protocol,omitempty"`
+	Outbound       map[string]any `json:"outbound,omitempty"`
+}
+
+type ProbeMeshLinkTaskResult struct {
+	OperationID      string `json:"operation_id,omitempty"`
+	OK               bool   `json:"ok"`
+	TCPReachable     bool   `json:"tcp_reachable"`
+	ProtocolVerified bool   `json:"protocol_verified"`
+	LatencyMS        int64  `json:"latency_ms,omitempty"`
+	ExitIP           string `json:"exit_ip,omitempty"`
+	TargetMeshIP     string `json:"target_mesh_ip,omitempty"`
+	TargetPort       int    `json:"target_port,omitempty"`
+	Protocol         string `json:"protocol,omitempty"`
+	CheckedAt        string `json:"checked_at,omitempty"`
+	Error            string `json:"error,omitempty"`
+}

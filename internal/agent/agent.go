@@ -115,6 +115,15 @@ type Runner struct {
 	tunnelLifecycleMu           sync.Mutex
 	coreLifecycleMu             sync.Mutex
 	forwardLifecycleMu          sync.Mutex
+	cfMeshOpMu                  sync.Mutex
+	cfMeshMu                    sync.Mutex
+	cfMeshCached                *model.CFMeshHealthReport
+	cfMeshCachedAt              time.Time
+	cfMeshExec                  cfMeshCommandRunner
+	cfMeshLookPath              func(string) bool
+	cfMeshRootOverride          *bool
+	cfMeshOSOverride            string
+	cfMeshArchOverride          string
 	logMu                       sync.Mutex
 	syncLogMu                   sync.Mutex
 	syncLogStates               map[string]syncLogState
@@ -1882,6 +1891,34 @@ func (r *Runner) executeAgentTask(task model.AgentTask) (string, string) {
 		return r.executeRemoteExecTask(task)
 	case model.AgentTaskTypeRemoteOperation:
 		return r.executeRemoteOperationTask(task)
+	case model.AgentTaskTypeCFMeshManage:
+		var payload model.CFMeshManageTaskPayload
+		if err := json.Unmarshal([]byte(task.PayloadJSON), &payload); err != nil {
+			return "failed", jsonResult(err.Error())
+		}
+		result, err := r.runCFMeshManageTask(context.Background(), payload)
+		raw, marshalErr := json.Marshal(result)
+		if marshalErr != nil {
+			return "failed", jsonResult(marshalErr.Error())
+		}
+		if err != nil {
+			return "failed", string(raw)
+		}
+		return "succeeded", string(raw)
+	case model.AgentTaskTypeProbeMeshLink:
+		var payload model.ProbeMeshLinkTaskPayload
+		if err := json.Unmarshal([]byte(task.PayloadJSON), &payload); err != nil {
+			return "failed", jsonResult(err.Error())
+		}
+		result, err := r.runProbeMeshLinkTask(context.Background(), payload)
+		raw, marshalErr := json.Marshal(result)
+		if marshalErr != nil {
+			return "failed", jsonResult(marshalErr.Error())
+		}
+		if err != nil {
+			return "failed", string(raw)
+		}
+		return "succeeded", string(raw)
 	default:
 		return "failed", jsonResult("unknown task type")
 	}
@@ -3643,6 +3680,7 @@ func (r *Runner) Probe(force bool) model.HealthReport {
 	health.RemoteAccess = r.remoteAccessReport()
 	health.RuntimeSecurity = r.cachedRuntimeSecurity()
 	health.VPNGatePools = r.cachedVPNGateStatus()
+	health.CFMesh = r.cachedCFMeshHealth()
 	for _, capability := range kernelCapabilities {
 		if capability == model.ProxyDSCPKernelCapability {
 			health.ProxyDSCP = r.proxyDSCPHealth()
@@ -3757,7 +3795,8 @@ func (r *Runner) agentCapabilities(kernelCapabilities []string) []string {
 		"runtime_users_snell_psk_control_v1",
 		model.AgentCapabilityStealth, model.RuntimeSecurityCapability, model.ProxyDSCPCapability,
 		model.AgentCapabilityLocalPolicyRemote,
-		model.AgentCapabilityPortForwardTraffic)
+		model.AgentCapabilityPortForwardTraffic,
+		model.AgentCapabilityCFMesh)
 	capabilities = append(capabilities, networkDiagnosticCapabilities()...)
 	for _, capability := range kernelCapabilities {
 		if capability == "account_activity_local_v1" {
