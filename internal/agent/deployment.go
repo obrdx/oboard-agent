@@ -160,7 +160,7 @@ func (r *Runner) executeDeploymentTask(payload model.DeploymentTaskPayload) (str
 			configErr = errors.New("deployment marked core config changed but did not include a config")
 		}
 	} else {
-		applyResult, err := r.applyCoreConfigUnlocked(payload.Version, payload.Config.Config, payload.ForceRefresh)
+		applyResult, err := r.applyCoreConfigWithSSH(payload.Version, payload.Config.Config, payload.ForceRefresh, &payload.SSHInbounds)
 		applyResult["effective_config_sha256"] = effectiveConfigSHA256
 		result, configErr = applyResult, err
 		unchanged, _ = applyResult["unchanged"].(bool)
@@ -203,7 +203,14 @@ func (r *Runner) executeDeploymentTask(payload model.DeploymentTaskPayload) (str
 	}
 
 	started = time.Now()
-	sshInboundResult, sshInboundErr := r.applySSHInbounds(payload.SSHInbounds)
+	var sshInboundResult sshInboundApplyResult
+	var sshInboundErr error
+	coreResult, _ := result.(map[string]any)
+	if committed, ok := coreResult["ssh_inbounds"].(sshInboundApplyResult); ok {
+		sshInboundResult = committed
+	} else {
+		sshInboundResult, sshInboundErr = r.applySSHInbounds(payload.SSHInbounds)
+	}
 	add("ssh_inbounds", "应用 SSH 入站", true, started, sshInboundResult, sshInboundErr, sshInboundResult.Unchanged, "受限 SSH 入站已应用")
 	if sshInboundErr != nil {
 		return deploymentTaskResponse(payload.Version, steps, criticalFailures, warnings)

@@ -812,3 +812,60 @@ func TestControllerLinkDiagnosticsRedactCredentials(t *testing.T) {
 		t.Fatalf("signed query was not redacted: %s", detail)
 	}
 }
+
+func TestSSHListenerHandoffVerifiesKernelBeforeCommit(t *testing.T) {
+	for _, verified := range []bool{true, false} {
+		t.Run(fmt.Sprint(verified), func(t *testing.T) {
+			dir := t.TempDir()
+			writeCoreConfig(t, dir, coreConfigA)
+			kernel := newFakeCoreKernel(t, filepath.Join(dir, "sing-box.json"), verified)
+			r := newRuntimeTestRunner(t, dir, kernel)
+			plan := authenticationTestPlan(t)
+			plan.Inbounds[0].Users = nil
+			if _, err := r.applySSHInbounds(plan); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _, _ = r.applySSHInbounds(model.SSHInboundPlan{}) })
+			address := net.JoinHostPort("127.0.0.1", fmt.Sprint(plan.Inbounds[0].Port))
+			config := fmt.Sprintf(`{"inbounds":[{"type":"snell","version":6,"auth_mode":"multi_psk","tag":"in-48","listen":"127.0.0.1","listen_port":%d}]}`, plan.Inbounds[0].Port)
+			var bound net.Listener
+			defer func() {
+				if bound != nil {
+					_ = bound.Close()
+				}
+			}()
+			r.coreRestartCommand = func() error {
+				if bound != nil {
+					_ = bound.Close()
+				}
+				current, err := os.ReadFile(filepath.Join(dir, "sing-box.json"))
+				if err != nil {
+					return err
+				}
+				if strings.Contains(string(current), "in-48") {
+					bound, err = net.Listen("tcp", address)
+					if err != nil {
+						return err
+					}
+				}
+				kernel.boot()
+				return nil
+			}
+			_, err := r.applyCoreConfigTask(65, model.ApplyCoreConfigTaskPayload{Config: config, SSHInbounds: &model.SSHInboundPlan{Version: 65}})
+			if (err == nil) != verified || bound == nil {
+				t.Fatalf("verified=%v bound=%v error=%v", verified, bound, err)
+			}
+			if !verified {
+				conn, err := net.DialTimeout("tcp", address, time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = conn.Close()
+				raw, err := r.stateRead(singBoxConfigFile)
+				if err != nil || string(raw) != resolvedCoreConfig(t, coreConfigA) {
+					t.Fatal("old configuration was not restored", err)
+				}
+			}
+		})
+	}
+}

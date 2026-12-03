@@ -27,11 +27,13 @@ const (
 )
 
 var (
-	ErrUserInstallIllegal    = errors.New("invalid users install")
-	ErrUserInstallIncomplete = errors.New("users install is incomplete")
-	ErrUserInstallDigest     = errors.New("users digest mismatch")
-	ErrUserInstallBase       = errors.New("users install base revision mismatch")
-	ErrUserInstallCapability = errors.New("inbound does not support runtime users")
+	ErrUserInstallIllegal         = errors.New("invalid users install")
+	ErrUserInstallIncomplete      = errors.New("users install is incomplete")
+	ErrUserInstallDigest          = errors.New("users digest mismatch")
+	ErrUserInstallBase            = errors.New("users install base revision mismatch")
+	ErrUserInstallMissingInbound  = errors.New("runtime users inbound absent from active configuration")
+	ErrUserInstallMissingOutbound = errors.New("runtime users outbound absent from active configuration")
+	ErrUserInstallCapability      = errors.New("inbound does not support runtime users")
 )
 
 // UserInstallRequest is the body of POST /users/install.
@@ -86,6 +88,7 @@ type UserSnapshot struct {
 }
 
 type UsersStatus struct {
+	Outbounds      *[]string                    `json:"outbounds,omitempty"`
 	Authentication map[string]map[string]uint64 `json:"authentication,omitempty"`
 	UsersRevision  int64                        `json:"users_revision"`
 	UsersDigest    string                       `json:"users_digest"`
@@ -356,6 +359,17 @@ func (r *RuntimeUsers) Install(req UserInstallRequest) (UsersStatus, error) {
 
 func (r *RuntimeUsers) statusLocked() UsersStatus {
 	out := UsersStatus{BootID: r.bootID, PerInbound: map[string]string{}, Authentication: map[string]map[string]uint64{}}
+	if r.instance != nil {
+		tags := []string{}
+		for _, out := range r.instance.Outbound().Outbounds() {
+			tags = append(tags, out.Tag())
+		}
+		for _, ep := range r.instance.Endpoint().Endpoints() {
+			tags = append(tags, ep.Tag())
+		}
+		sort.Strings(tags)
+		out.Outbounds = &tags
+	}
 	if r.current != nil {
 		out.UsersRevision = r.current.Revision
 		out.UsersDigest = r.current.Digest
@@ -615,12 +629,12 @@ func (r *RuntimeUsers) publishLocked(snapshot *UserSnapshot) error {
 	for tag, entries := range byInbound {
 		if len(r.scope) > 0 {
 			if _, declared := r.scope[tag]; !declared {
-				return fmt.Errorf("%w: %s", ErrUserInstallCapability, tag)
+				return fmt.Errorf("%w: %s", ErrUserInstallMissingInbound, tag)
 			}
 		}
 		inbound, ok := r.instance.Inbound().Get(tag)
 		if !ok {
-			return fmt.Errorf("%w: %s", ErrUserInstallCapability, tag)
+			return fmt.Errorf("%w: %s", ErrUserInstallMissingInbound, tag)
 		}
 		runtimeInbound, ok := inbound.(runtimeuser.Inbound)
 		if !ok || runtimeInbound.RuntimeUsersCapability() == "" {
@@ -794,7 +808,7 @@ func (r *RuntimeUsers) validateSnapshot(snapshot *UserSnapshot) error {
 	counts := map[string]int{}
 	for _, tag := range snapshot.Scope {
 		if _, ok := r.scope[tag]; !ok {
-			return ErrUserInstallCapability
+			return fmt.Errorf("%w: %s", ErrUserInstallMissingInbound, tag)
 		}
 		if r.inboundCapability(tag) == "" {
 			return ErrUserInstallCapability
@@ -819,7 +833,7 @@ func (r *RuntimeUsers) validateSnapshot(snapshot *UserSnapshot) error {
 			}
 		}
 		if _, ok := r.instance.Outbound().Outbound(entry.RouteOutbound); !ok {
-			return ErrUserInstallIllegal
+			return fmt.Errorf("%w: %s", ErrUserInstallMissingOutbound, entry.RouteOutbound)
 		}
 		if r.inboundCapability(entry.InboundTag) == runtimeuser.CapabilitySnellPSK {
 			c := entry.Credential

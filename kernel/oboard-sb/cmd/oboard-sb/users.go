@@ -51,6 +51,12 @@ func writeUsersError(w http.ResponseWriter, err error) {
 		status = http.StatusAccepted
 	case errors.Is(err, minibox.ErrUserInstallDigest), errors.Is(err, minibox.ErrUserInstallBase):
 		status = http.StatusConflict
+	case errors.Is(err, minibox.ErrUserInstallMissingInbound):
+		w.Header().Set("X-OBoard-Users-Error", "missing_inbound")
+		status = http.StatusUnprocessableEntity
+	case errors.Is(err, minibox.ErrUserInstallMissingOutbound):
+		w.Header().Set("X-OBoard-Users-Error", "missing_outbound")
+		status = http.StatusUnprocessableEntity
 	case errors.Is(err, minibox.ErrUserInstallCapability):
 		status = http.StatusUnprocessableEntity
 	}

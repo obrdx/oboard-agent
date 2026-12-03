@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -2896,12 +2897,12 @@ func (r *Runner) applyCoreConfigTask(version int64, payload model.ApplyCoreConfi
 	if err != nil {
 		return map[string]any{"message": "managed asset sync failed", "version": version, "managed_assets_changed": false}, err
 	}
-	result, err := r.applyCoreConfigUnlocked(version, resolvedConfig, false)
+	result, err := r.applyCoreConfigWithSSH(version, resolvedConfig, false, payload.SSHInbounds)
 	if err != nil {
 		return result, err
 	}
 	result["managed_assets_changed"] = assetsChanged
-	if payload.SSHInbounds != nil {
+	if payload.SSHInbounds != nil && result["ssh_inbounds"] == nil {
 		sshResult, err := r.applySSHInbounds(*payload.SSHInbounds)
 		result["ssh_inbounds"] = sshResult
 		if err != nil {
@@ -2918,6 +2919,10 @@ func (r *Runner) applyCoreConfigTask(version int64, payload model.ApplyCoreConfi
 }
 
 func (r *Runner) applyCoreConfigUnlocked(version int64, config string, forceRestart bool) (map[string]any, error) {
+	return r.applyCoreConfigWithSSH(version, config, forceRestart, nil)
+}
+
+func (r *Runner) applyCoreConfigWithSSH(version int64, config string, forceRestart bool, plan *model.SSHInboundPlan) (out map[string]any, applyErr error) {
 	r.coreLifecycleMu.Lock()
 	defer r.coreLifecycleMu.Unlock()
 	// An operator running the shell update at the same moment is replacing the
@@ -2971,6 +2976,13 @@ func (r *Runner) applyCoreConfigUnlocked(version int64, config string, forceRest
 		previousConfig = b
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return result, err
+	}
+	var conflicts []*managedSSHInbound
+	if plan != nil {
+		r.sshInboundLifecycleMu.Lock()
+		defer r.sshInboundLifecycleMu.Unlock()
+		conflicts = r.conflictingSSHListeners(*plan, inboundListenEndpoints([]byte(config)))
+		forceRestart = forceRestart || len(conflicts) > 0
 	}
 	ctx := context.Background()
 	// A deployment is only converged when the process that serves traffic runs
@@ -3073,7 +3085,7 @@ func (r *Runner) applyCoreConfigUnlocked(version int64, config string, forceRest
 	forwardHandoff, err := r.suspendConflictingForwards([]byte(config))
 	if err != nil {
 		if len(previousConfig) > 0 {
-			if restoreErr := atomicWriteFile(current, previousConfig, 0o600); restoreErr != nil {
+			if restoreErr := r.restoreCoreConfigFile(current, previousConfig); restoreErr != nil {
 				result["rollback_error"] = restoreErr.Error()
 			}
 		} else if removeErr := os.Remove(current); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
@@ -3096,7 +3108,7 @@ func (r *Runner) applyCoreConfigUnlocked(version int64, config string, forceRest
 		}
 	}
 	commitForwards := func() error {
-		if forwardHandoff == nil {
+		if forwardHandoff == nil || len(conflicts) > 0 {
 			return nil
 		}
 		return r.commitForwardHandoff(forwardHandoff)
@@ -3108,11 +3120,51 @@ func (r *Runner) applyCoreConfigUnlocked(version int64, config string, forceRest
 			}
 			return
 		}
-		if restoreErr := atomicWriteFile(current, previousConfig, 0o600); restoreErr != nil {
+		if restoreErr := r.restoreCoreConfigFile(current, previousConfig); restoreErr != nil {
 			result["rollback_error"] = restoreErr.Error()
 			return
 		}
 		r.restoreCoreRuntime(ctx, previousConfig, result)
+	}
+	if len(conflicts) > 0 {
+		previousSSH, err := r.stateRead(sshInboundsCurrent)
+		if err == nil {
+			err = validateSSHInboundPlan(*plan)
+		}
+		if err == nil {
+			err = r.validateSSHInboundServerIDs(*plan)
+		}
+		if err != nil || len(previousConfig) == 0 {
+			rollbackForwards()
+			fileErr := r.restoreCoreConfigFile(current, previousConfig)
+			return result, errors.Join(errors.New("cannot stage SSH listener handoff"), err, fileErr)
+		}
+		restoreListeners := r.pauseSSHListeners(conflicts)
+		defer func() {
+			if applyErr == nil && result["runtime_verified"] != true {
+				applyErr = errors.New("kernel did not verify SSH listener handoff")
+			}
+			commitSSH := applyErr == nil
+			if commitSSH {
+				var sshResult sshInboundApplyResult
+				sshResult, applyErr = r.applySSHInboundsLocked(*plan)
+				result["ssh_inbounds"] = sshResult
+				if applyErr == nil {
+					applyErr = r.commitForwardHandoff(forwardHandoff)
+				}
+			}
+			if applyErr != nil {
+				if result["rollback_strategy"] == nil {
+					rollbackConfig()
+					rollbackForwards()
+				}
+				if commitSSH {
+					applyErr = errors.Join(applyErr, r.restoreSSHInboundPlanFile(r.statePath(sshInboundsCurrent), previousSSH), r.restoreSSHInboundPlanLocked(previousSSH))
+				} else {
+					applyErr = errors.Join(applyErr, restoreListeners())
+				}
+			}
+		}()
 	}
 	removedListenResources := removedInboundListenResources(previousConfig, []byte(config))
 	if len(removedListenResources) > 0 {
@@ -3526,6 +3578,7 @@ func (r *Runner) taskResultHealth() *model.HealthReport {
 	r.mu.Lock()
 	health := r.lastProbe
 	r.mu.Unlock()
+	health.RuntimeUserTopology = nil
 	if health.AgentID == "" {
 		return nil
 	}
@@ -3686,6 +3739,9 @@ func (r *Runner) Probe(force bool) model.HealthReport {
 			health.ProxyDSCP = r.proxyDSCPHealth()
 			break
 		}
+	}
+	if slices.Contains(kernelCapabilities, kernelCapabilityRuntimeUsers) {
+		health.RuntimeUserTopology = r.readRuntimeUserTopology()
 	}
 	health.AppliedAuthorization = r.appliedAuthorization()
 	health.AppliedUsers = r.appliedUsers()

@@ -1538,7 +1538,14 @@ func TCPFastOpenStateFromMask(mask int) string {
 	}
 }
 
+type RuntimeUserTopology struct {
+	BootID    string   `json:"boot_id"`
+	Inbounds  []string `json:"inbounds"`
+	Outbounds []string `json:"outbounds"`
+}
+
 type HealthReport struct {
+	RuntimeUserTopology       *RuntimeUserTopology          `json:"runtime_user_topology,omitempty"`
 	ProxyDSCP                 *ProxyDSCPReport              `json:"proxy_dscp,omitempty"`
 	RuntimeSecurity           *RuntimeSecurityReport        `json:"runtime_security,omitempty"`
 	VPNGatePools              []VPNGatePoolStatus           `json:"vpngate_pools,omitempty"`

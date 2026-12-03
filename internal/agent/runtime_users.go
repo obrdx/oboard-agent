@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -38,6 +39,7 @@ type persistedRuntimeUsers struct {
 }
 
 type kernelUsersStatus struct {
+	Outbounds     *[]string         `json:"outbounds,omitempty"`
 	UsersRevision int64             `json:"users_revision"`
 	UsersDigest   string            `json:"users_digest"`
 	BootID        string            `json:"boot_id"`
@@ -263,6 +265,10 @@ func (r *Runner) applyRuntimeUsers(ctx context.Context, req model.UsersInstallRe
 	}
 	if res.StatusCode != http.StatusOK {
 		outcome.runtimes["kernel"] = "rejected"
+		switch code := res.Header.Get("X-OBoard-Users-Error"); code {
+		case "missing_inbound", "missing_outbound":
+			outcome.runtimes["kernel"] = code
+		}
 		return outcome, fmt.Errorf("kernel users status %d: %s", res.StatusCode, strings.TrimSpace(string(payload)))
 	}
 	outcome.runtimes["kernel"] = "applied"
@@ -318,6 +324,23 @@ func (r *Runner) kernelSupportsUsersCapability(want string) bool {
 		}
 	}
 	return false
+}
+
+func (r *Runner) readRuntimeUserTopology() *model.RuntimeUserTopology {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	status, err := r.readKernelUsersStatus(ctx)
+	if err != nil || status.Outbounds == nil {
+		return nil
+	}
+	topology := &model.RuntimeUserTopology{BootID: status.BootID, Outbounds: *status.Outbounds}
+	for tag, capability := range status.PerInbound {
+		if capability != "" {
+			topology.Inbounds = append(topology.Inbounds, tag)
+		}
+	}
+	sort.Strings(topology.Inbounds)
+	return topology
 }
 
 func (r *Runner) readKernelUsersStatus(ctx context.Context) (kernelUsersStatus, error) {

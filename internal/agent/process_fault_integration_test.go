@@ -578,3 +578,47 @@ func TestRealKernelAuthorizationFaults(t *testing.T) {
 	}
 	t.Logf("runtime_pid=%d operational_digest=%s: revoke, stale grant, restart denial, offline expiry verified", status.PID, status.Digest)
 }
+
+func TestRealKernelSSHToSnellDeployment(t *testing.T) {
+	binary := os.Getenv("OBOARD_PROCESS_KERNEL")
+	if binary == "" {
+		t.Skip("set OBOARD_PROCESS_KERNEL to test with a real kernel")
+	}
+	state, err := os.MkdirTemp("", "snell-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(state) })
+	k := &faultKernel{binary: binary, state: state}
+	t.Cleanup(k.stop)
+	old := `{"outbounds":[{"type":"direct","tag":"direct"}]}`
+	writeCoreConfig(t, state, old)
+	if err := k.restart(); err != nil {
+		t.Fatal(err)
+	}
+	r := New(Config{StateDir: state, CoreBinary: binary, CoreSocket: filepath.Join(state, "k.sock"), ResourceProfile: "large", RestartCommand: "none", ReloadCommand: "none"})
+	r.coreRestartCommand = k.restart
+	sshPlan := authenticationTestPlan(t)
+	sshPlan.Inbounds[0].InboundID = 48
+	sshPlan.Inbounds[0].Users = nil
+	if _, err := r.applySSHInbounds(sshPlan); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = r.applySSHInbounds(model.SSHInboundPlan{}) })
+	port := sshPlan.Inbounds[0].Port
+	config := fmt.Sprintf(`{"inbounds":[{"type":"snell","version":6,"auth_mode":"multi_psk","tag":"in-48","listen":"127.0.0.1","listen_port":%d}],"outbounds":[{"type":"direct","tag":"direct"}],"_oboard":{"runtime_users":{"inbounds":["in-48"]}}}`, port)
+	status, raw := r.executeDeploymentTask(model.DeploymentTaskPayload{Version: 96, Config: model.ApplyCoreConfigTaskPayload{Config: config}, ConfigChanged: true, SSHInbounds: model.SSHInboundPlan{Version: 96}})
+	if status != "succeeded" {
+		t.Fatalf("deployment %s: %s", status, raw)
+	}
+	waitListening(t, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	topology := r.readRuntimeUserTopology()
+	if topology == nil || len(topology.Inbounds) != 1 || topology.Inbounds[0] != "in-48" {
+		t.Fatalf("kernel topology: %+v", topology)
+	}
+	digest := sha256.Sum256([]byte(`{"users_revision":97,"scope":["in-48"],"entries":null}`))
+	outcome, err := r.applyRuntimeUsers(context.Background(), model.UsersInstallRequest{Scope: []string{"in-48"}, UsersRevision: 97, UsersDigest: fmt.Sprintf("%x", digest), Mode: "full"})
+	if err != nil || !outcome.verified || outcome.revision != 97 {
+		t.Fatalf("users installation: %+v %v", outcome, err)
+	}
+}

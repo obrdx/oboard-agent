@@ -446,7 +446,71 @@ func (r *Runner) currentSSHDiagnostics() sshDiagnostics {
 func (r *Runner) applySSHInbounds(plan model.SSHInboundPlan) (result sshInboundApplyResult, applyErr error) {
 	r.sshInboundLifecycleMu.Lock()
 	defer r.sshInboundLifecycleMu.Unlock()
+	return r.applySSHInboundsLocked(plan)
+}
 
+func (r *Runner) conflictingSSHListeners(plan model.SSHInboundPlan, endpoints []inboundListenEndpoint) []*managedSSHInbound {
+	r.mu.Lock()
+	manager := r.sshInboundManager
+	r.mu.Unlock()
+	if manager == nil {
+		return nil
+	}
+	manager.mu.RLock()
+	defer manager.mu.RUnlock()
+	var conflicts []*managedSSHInbound
+listeners:
+	for _, inbound := range manager.listeners {
+		old := inbound.plan
+		for _, next := range plan.Inbounds {
+			if next.Enabled && next.Port == old.Port && forwardListenAddressesOverlap(next.ListenIP, old.ListenIP) {
+				continue listeners
+			}
+		}
+		for _, ep := range endpoints {
+			if ep.TCP && ep.Port == old.Port && forwardListenAddressesOverlap(ep.Address, old.ListenIP) {
+				conflicts = append(conflicts, inbound)
+				break
+			}
+		}
+	}
+	return conflicts
+}
+
+// The caller holds sshInboundLifecycleMu until commit or rollback. Keep existing
+// sessions and counters alive while the candidate kernel takes the listening socket.
+func (r *Runner) pauseSSHListeners(conflicts []*managedSSHInbound) func() error {
+	paused := make(map[*managedSSHInbound]string)
+	for _, inbound := range conflicts {
+		inbound.mu.Lock()
+		if inbound.listener != nil {
+			paused[inbound] = inbound.listener.Addr().String()
+			_ = inbound.listener.Close()
+			inbound.listener = nil
+		}
+		inbound.mu.Unlock()
+	}
+	return func() error {
+		var restoreErr error
+		r.mu.Lock()
+		manager := r.sshInboundManager
+		r.mu.Unlock()
+		for inbound, address := range paused {
+			listener, err := net.Listen("tcp", address)
+			if err != nil {
+				restoreErr = errors.Join(restoreErr, fmt.Errorf("restore SSH listener %s: %w", address, err))
+				continue
+			}
+			inbound.mu.Lock()
+			inbound.listener = listener
+			inbound.mu.Unlock()
+			go inbound.serve(listener, manager.signer)
+		}
+		return restoreErr
+	}
+}
+
+func (r *Runner) applySSHInboundsLocked(plan model.SSHInboundPlan) (result sshInboundApplyResult, applyErr error) {
 	result = sshInboundApplyResult{SSHAuthenticationVerification: model.SSHAuthenticationVerification{Version: plan.Version}}
 	previous, readErr := r.stateRead(sshInboundsCurrent)
 	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {

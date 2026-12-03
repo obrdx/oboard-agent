@@ -134,8 +134,10 @@ func TestRuntimeUsersRestoreAfterTopologyChange(t *testing.T) {
 			if len(scope) > 0 && restarted.tracker.stateForKey("user:alice") == nil {
 				t.Fatal("Snell user was not restored")
 			}
-			wantReplayError := ErrUserInstallCapability
-			if len(scope) == 2 {
+			wantReplayError := ErrUserInstallMissingInbound
+			if tc.removeRoute {
+				wantReplayError = ErrUserInstallMissingOutbound
+			} else if len(scope) == 2 {
 				wantReplayError = ErrUserInstallIllegal
 			}
 			if _, err := restarted.Install(req); !errors.Is(err, wantReplayError) {
