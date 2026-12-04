@@ -1318,10 +1318,9 @@ func (l *TCPLink) handleOpen(ctx context.Context, f frame) bool {
 	if !admitted {
 		go func() { _ = flow.HandshakeFailure(errors.New("OProto request denied")); _ = flow.Close() }()
 	} else {
-		go func() {
-			defer flowCancel()
-			l.handler(flowCtx, flow, r)
-		}()
+		// flowCtx is owned by the flow's lifetime (cancelled in discardLocked / removeIfDoneLocked / parent ctx)
+		// because callers such as sing-box RouteConnectionEx hand off the flow asynchronously and return immediately.
+		go l.handler(flowCtx, flow, r)
 	}
 	return true
 }
@@ -2351,6 +2350,10 @@ func (l *TCPLink) hasLiveFlowsLocked() bool {
 
 func (f *TCPFlow) removeIfDoneLocked() {
 	if f.localFinal && f.remoteFinal && f.chunkCountLocked() == 0 && len(f.packets) == 0 {
+		if cancel := f.flowCancel; cancel != nil {
+			f.flowCancel = nil
+			cancel()
+		}
 		delete(f.link.flows, f.id)
 		if len(f.link.flows) == 0 {
 			f.link.signalLocked()

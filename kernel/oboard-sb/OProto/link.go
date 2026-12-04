@@ -681,10 +681,6 @@ func serveLink(parent context.Context, conn *quic.Conn, allowed map[policyKey][]
 			return reject(p.flowID, 7)
 		}
 		go func() {
-			defer func() {
-				stopStreamCancel()
-				flowCancel()
-			}()
 			if activation {
 				_ = s.SetReadDeadline(time.Now().Add(timeout))
 				var mark [1]byte
@@ -696,6 +692,7 @@ func serveLink(parent context.Context, conn *quic.Conn, allowed map[policyKey][]
 					return
 				}
 			}
+			// flowCtx stays live until flow.Close() or QUIC stream cancellation (handler may return asynchronously).
 			handler(flowCtx, flow, p.request)
 		}()
 	}
@@ -757,10 +754,7 @@ func serveLink(parent context.Context, conn *quic.Conn, allowed map[policyKey][]
 					case <-flowCtx.Done():
 					}
 				}()
-				go func() {
-					defer flowCancel()
-					handleDatagram(flowCtx, packet, r)
-				}()
+				go handleDatagram(flowCtx, packet, r)
 				continue
 			}
 			if id <= lastStream {

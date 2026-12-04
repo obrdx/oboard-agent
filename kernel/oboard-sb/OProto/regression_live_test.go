@@ -484,3 +484,128 @@ func TestPreAuthZeroByteEOFClosesPromptly(t *testing.T) {
 		t.Fatalf("0-byte EOF healthcheck was delayed %v, expected immediate close", elapsed)
 	}
 }
+
+// TestMultiHopAsyncRouterHandlerNeverPrematurelyCancelsFlowCtx verifies that when an
+// intermediate OProto relay hands off a flow asynchronously (like sing-box RouteConnectionEx
+// returning immediately while CopyConn runs in a background goroutine), flowCtx stays live
+// until the flow closes so multi-hop ConnHandshakeSuccess delivers openOK and bulk streams complete.
+func TestMultiHopAsyncRouterHandlerNeverPrematurelyCancelsFlowCtx(t *testing.T) {
+	origDelay := antiProbeMaxDelay
+	antiProbeMaxDelay = 0
+	defer func() { antiProbeMaxDelay = origDelay }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	const totalSize = 2 << 20
+	want := make([]byte, totalSize)
+	for off := 0; off < totalSize; off += 8 {
+		binary.BigEndian.PutUint64(want[off:off+8], uint64(off))
+	}
+	wantHash := sha256.Sum256(want)
+
+	targetLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer targetLn.Close()
+	go func() {
+		for {
+			c, err := targetLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = conn.Write(want)
+			}(c)
+		}
+	}()
+
+	cred2 := PSKCredential{Handle: [8]byte{121}, Key: [16]byte{122}, ClientID: [16]byte{123}, ServerID: [16]byte{124}, Route: 2, Grant: 2}
+	peers2, err := ParseTCPPeers([]TCPPeerConfig{{Credential: EncodePSKCredential(cred2), Targets: []string{"*:*"}, AllowPrivate: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hop2Ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hop2Ln.Close()
+	hop2Done := make(chan struct{})
+	go func() {
+		defer close(hop2Done)
+		_ = ServeTCP(ctx, hop2Ln, peers2, func(fctx context.Context, flow *TCPFlow, r Request) {
+			// Return immediately like sing-box RouteConnectionEx while relay runs in a goroutine!
+			go func() {
+				defer flow.Close()
+				dst, err := (&net.Dialer{}).DialContext(fctx, "tcp", r.Target)
+				if err != nil {
+					_ = flow.HandshakeFailure(err)
+					return
+				}
+				defer dst.Close()
+				if err := flow.ConnHandshakeSuccess(dst); err != nil {
+					return
+				}
+				_ = bufio.CopyConn(fctx, flow, dst)
+			}()
+		})
+	}()
+	defer func() { cancel(); <-hop2Done }()
+
+	hop1Out := NewTCPClient(ctx, cred2, false, func(dctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(dctx, "tcp", hop2Ln.Addr().String())
+	})
+	defer hop1Out.Close()
+
+	cred1 := PSKCredential{Handle: [8]byte{131}, Key: [16]byte{132}, ClientID: [16]byte{133}, ServerID: [16]byte{134}, Route: 1, Grant: 1}
+	peers1, err := ParseTCPPeers([]TCPPeerConfig{{Credential: EncodePSKCredential(cred1), Targets: []string{"*:*"}, AllowPrivate: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hop1Ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hop1Ln.Close()
+	hop1Done := make(chan struct{})
+	go func() {
+		defer close(hop1Done)
+		_ = ServeTCP(ctx, hop1Ln, peers1, func(fctx context.Context, flow *TCPFlow, r Request) {
+			// Return immediately like sing-box RouteConnectionEx!
+			go func() {
+				defer flow.Close()
+				next, err := hop1Out.Open(fctx, Request{Route: cred2.Route, Grant: cred2.Grant, HopLimit: r.HopLimit - 1, Target: r.Target})
+				if err != nil {
+					_ = flow.HandshakeFailure(err)
+					return
+				}
+				defer next.Close()
+				if err := flow.ConnHandshakeSuccess(next); err != nil {
+					return
+				}
+				_ = bufio.CopyConn(fctx, flow, next)
+			}()
+		})
+	}()
+	defer func() { cancel(); <-hop1Done }()
+
+	client := NewTCPClient(ctx, cred1, false, func(dctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(dctx, "tcp", hop1Ln.Addr().String())
+	})
+	defer client.Close()
+
+	st, err := client.Open(ctx, Request{Route: cred1.Route, Grant: cred1.Grant, HopLimit: 8, Target: targetLn.Addr().String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	got, err := io.ReadAll(st)
+	if err != nil {
+		t.Fatalf("2-hop async handler read failed: %v", err)
+	}
+	if len(got) != totalSize || sha256.Sum256(got) != wantHash {
+		t.Fatalf("2-hop async handler payload mismatch: got %d want %d", len(got), totalSize)
+	}
+}
