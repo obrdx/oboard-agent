@@ -263,15 +263,20 @@ func icmpProbeSamplesContext(ctx context.Context, host string, _ int, count int,
 	if err != nil {
 		return nil, []string{latencyProbeResolveFailure(ctx, err)}
 	}
-	network, bind, protocol := "ip4:icmp", "0.0.0.0", 1
+	network, unprivNetwork, bind, protocol := "ip4:icmp", "udp4", "0.0.0.0", 1
 	var requestType, replyType icmp.Type = ipv4.ICMPTypeEcho, ipv4.ICMPTypeEchoReply
 	if target.Is6() {
-		network, bind, protocol = "ip6:ipv6-icmp", "::", 58
+		network, unprivNetwork, bind, protocol = "ip6:ipv6-icmp", "udp6", "::", 58
 		requestType, replyType = ipv6.ICMPTypeEchoRequest, ipv6.ICMPTypeEchoReply
 	}
+	unprivileged := false
 	conn, err := icmp.ListenPacket(network, bind)
 	if err != nil {
-		return nil, []string{"当前环境不允许执行 ICMP 延迟测试"}
+		conn, err = icmp.ListenPacket(unprivNetwork, bind)
+		if err != nil {
+			return nil, []string{"当前环境不允许执行 ICMP 延迟测试"}
+		}
+		unprivileged = true
 	}
 	defer conn.Close()
 	id := int((uint32(os.Getpid()) + latencyProbeSequence.Add(1)) & 0xffff)
@@ -298,7 +303,13 @@ func icmpProbeSamplesContext(ctx context.Context, host string, _ int, count int,
 			failures = append(failures, "无法设置 ICMP 测试超时")
 			continue
 		}
-		if _, err := conn.WriteTo(payload, &net.IPAddr{IP: net.IP(target.AsSlice()), Zone: target.Zone()}); err != nil {
+		var dstAddr net.Addr
+		if unprivileged {
+			dstAddr = &net.UDPAddr{IP: net.IP(target.AsSlice()), Zone: target.Zone()}
+		} else {
+			dstAddr = &net.IPAddr{IP: net.IP(target.AsSlice()), Zone: target.Zone()}
+		}
+		if _, err := conn.WriteTo(payload, dstAddr); err != nil {
 			if latencyProbeNoRoute(err) {
 				return latencies, append(failures, latencyProbeNoRouteFailure(target))
 			}
@@ -317,15 +328,23 @@ func icmpProbeSamplesContext(ctx context.Context, host string, _ int, count int,
 				}
 				break
 			}
-			if !icmpPeerMatches(peer, net.IP(target.AsSlice())) {
+			reply, parseErr := icmp.ParseMessage(protocol, buffer[:n])
+			if parseErr != nil {
 				continue
 			}
-			reply, parseErr := icmp.ParseMessage(protocol, buffer[:n])
-			if parseErr != nil || reply.Type != replyType {
+			if reply.Type == ipv4.ICMPTypeDestinationUnreachable || reply.Type == ipv6.ICMPTypeDestinationUnreachable {
+				failures = append(failures, "目标不可达（ICMP Destination Unreachable）")
+				break
+			}
+			if reply.Type == ipv4.ICMPTypeTimeExceeded || reply.Type == ipv6.ICMPTypeTimeExceeded {
+				failures = append(failures, "ICMP 探测超时（Time Exceeded）")
+				break
+			}
+			if !icmpPeerMatches(peer, net.IP(target.AsSlice())) || reply.Type != replyType {
 				continue
 			}
 			echo, ok := reply.Body.(*icmp.Echo)
-			if !ok || echo.ID != id || echo.Seq != sequence {
+			if !ok || echo.Seq != sequence || (!unprivileged && echo.ID != id) {
 				continue
 			}
 			latencies = append(latencies, time.Since(started).Milliseconds())

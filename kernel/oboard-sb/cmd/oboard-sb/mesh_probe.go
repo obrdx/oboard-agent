@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -121,7 +122,7 @@ func validateMeshProbeOutbound(outbound map[string]any, prefix netip.Prefix) err
 		return errInvalidMeshProbeRequest
 	}
 	switch outbound["type"] {
-	case "shadowsocks", "vless", "mieru", "socks", "hysteria2", "anytls":
+	case "shadowsocks", "vless", "mieru", "socks", "hysteria2", "anytls", "snell", "http", "trojan", "vmess", "tuic", "oproto":
 		if _, exists := outbound["peers"]; exists {
 			return errInvalidMeshProbeRequest
 		}
@@ -140,8 +141,13 @@ func validateMeshProbeOutbound(outbound map[string]any, prefix netip.Prefix) err
 	if !prefix.Contains(addr) || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsMulticast() || addr.IsUnspecified() {
 		return errInvalidMeshProbeAddress
 	}
-	port, ok := outbound["server_port"].(float64)
-	if !ok || port < 1 || port > 65535 || port != float64(int(port)) {
+	port, hasPort := outbound["server_port"].(float64)
+	portRange, _ := outbound["port_range"].(string)
+	if hasPort {
+		if port < 1 || port > 65535 || port != float64(int(port)) {
+			return errInvalidMeshProbeRequest
+		}
+	} else if outbound["type"] != "mieru" || strings.TrimSpace(portRange) == "" {
 		return errInvalidMeshProbeRequest
 	}
 	for _, key := range []string{"detour", "routing_mark", "domain_resolver", "netns"} {
@@ -217,7 +223,14 @@ func probeMeshOutbound(ctx context.Context, outbound map[string]any, sources []s
 	}
 	exitIP, err := probeOutboundEgressIP(ctx, dialer, sources, clock.Now)
 	if err != nil {
-		return "", errors.New("mesh protocol verification failed")
+		msg := strings.TrimSpace(err.Error())
+		if len(msg) > 160 {
+			msg = msg[:160]
+		}
+		if msg == "" {
+			return "", errors.New("mesh protocol verification failed")
+		}
+		return "", fmt.Errorf("mesh protocol verification failed: %s", msg)
 	}
 	return exitIP, nil
 }

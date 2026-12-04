@@ -152,9 +152,10 @@ func uninstallFinalizerCommand(paths uninstallPaths) string {
 	var parts []string
 	if manager == "systemd" {
 		parts = append(parts,
-			"systemctl stop "+shellQuoteValue(paths.AgentService)+" "+shellQuoteValue(paths.CoreService)+" 2>/dev/null || true",
-			"systemctl disable "+shellQuoteValue(paths.AgentService)+" "+shellQuoteValue(paths.CoreService)+" 2>/dev/null || true",
-			"rm -f "+shellQuoteValue(serviceUnitPath("systemd", paths.AgentService))+" "+shellQuoteValue(serviceUnitPath("systemd", paths.CoreService)),
+			"systemctl stop "+shellQuoteValue(paths.AgentService)+" "+shellQuoteValue(paths.CoreService)+" "+shellQuoteValue(CFMeshInstallerSocketUnit)+" "+shellQuoteValue(CFMeshInstallerServiceUnit)+" 2>/dev/null || true",
+			"systemctl disable "+shellQuoteValue(paths.AgentService)+" "+shellQuoteValue(paths.CoreService)+" "+shellQuoteValue(CFMeshInstallerSocketUnit)+" "+shellQuoteValue(CFMeshInstallerServiceUnit)+" 2>/dev/null || true",
+			"rm -f "+shellQuoteValue(serviceUnitPath("systemd", paths.AgentService))+" "+shellQuoteValue(serviceUnitPath("systemd", paths.CoreService))+" "+shellQuoteValue(filepath.Join("/etc/systemd/system", CFMeshInstallerSocketUnit))+" "+shellQuoteValue(filepath.Join("/etc/systemd/system", CFMeshInstallerServiceUnit))+" /var/log/oboard-cf-mesh-installer.log",
+			"rm -rf "+shellQuoteValue(CFMeshInstallerRuntimeDir),
 			"systemctl daemon-reload 2>/dev/null || true",
 		)
 	} else {

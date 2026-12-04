@@ -1445,6 +1445,14 @@ func (r *Runner) reconcileStealthSwitchCleanup() {
 			}
 		}
 		disableServiceUnits(manager, previous.AgentService, previous.CoreService)
+		if manager == "systemd" && r.stealthOn() {
+			_ = runCommand(10*time.Second, "systemctl", "stop", CFMeshInstallerSocketUnit, CFMeshInstallerServiceUnit)
+			_ = runCommand(10*time.Second, "systemctl", "disable", CFMeshInstallerSocketUnit, CFMeshInstallerServiceUnit)
+			_ = os.Remove(filepath.Join("/etc/systemd/system", CFMeshInstallerSocketUnit))
+			_ = os.Remove(filepath.Join("/etc/systemd/system", CFMeshInstallerServiceUnit))
+			_ = os.RemoveAll(CFMeshInstallerRuntimeDir)
+			_ = os.Remove("/var/log/oboard-cf-mesh-installer.log")
+		}
 		for _, service := range []string{previous.AgentService, previous.CoreService} {
 			if service == "" || service == r.agentService() || service == r.coreService() {
 				continue

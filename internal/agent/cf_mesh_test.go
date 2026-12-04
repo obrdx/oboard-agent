@@ -156,11 +156,11 @@ func TestCFMeshLifecycleAndDefaultRouteSafety(t *testing.T) {
 				return "default via 203.0.113.1 dev eth0\n", nil
 			case cmd == "ip -6 route show default":
 				return "", nil
-			case cmd == "ip -4 route get 1.1.1.1":
+			case cmd == "ip -4 route get 8.8.8.8":
 				if hijackDefault {
-					return "1.1.1.1 dev CloudflareWARP table 65743 src 100.96.12.34 uid 0\n", nil
+					return "8.8.8.8 dev CloudflareWARP table 65743 src 100.96.12.34 uid 0\n", nil
 				}
-				return "1.1.1.1 via 203.0.113.1 dev eth0 src 203.0.113.10 uid 0\n", nil
+				return "8.8.8.8 via 203.0.113.1 dev eth0 src 203.0.113.10 uid 0\n", nil
 			case cmd == "ip -4 route get 198.51.100.5":
 				if hijackDefault {
 					return "198.51.100.5 dev CloudflareWARP table 65743 src 100.96.12.34 uid 0\n", nil
@@ -648,21 +648,21 @@ func TestCFMeshConnectPolicyRouteAndControllerDialRollback(t *testing.T) {
 							return "3: CloudflareWARP    inet 100.96.12.34/32 scope global CloudflareWARP\n", nil
 						}
 						return "2: eth0    inet 203.0.113.10/24 scope global eth0\n", nil
-					case "ip -4 route get 1.1.1.1":
+					case "ip -4 route get 8.8.8.8":
 						if connected && tc.hijackPublicV4 {
-							return "1.1.1.1 dev CloudflareWARP table 65743 src 100.96.12.34 uid 0\n", nil
+							return "8.8.8.8 dev CloudflareWARP table 65743 src 100.96.12.34 uid 0\n", nil
 						}
-						return "1.1.1.1 via 203.0.113.1 dev eth0 src 203.0.113.10 uid 0\n", nil
+						return "8.8.8.8 via 203.0.113.1 dev eth0 src 203.0.113.10 uid 0\n", nil
 					case "ip -4 route get 198.51.100.5":
 						if connected && tc.hijackCtrlV4 {
 							return "198.51.100.5 dev CloudflareWARP table 65743 src 100.96.12.34 uid 0\n", nil
 						}
 						return "198.51.100.5 via 203.0.113.1 dev eth0 src 203.0.113.10 uid 0\n", nil
-					case "ip -6 route get 2606:4700:4700::1111":
+					case "ip -6 route get 2001:4860:4860::8888":
 						if connected && tc.hijackPublicV6 {
-							return "2606:4700:4700::1111 dev CloudflareWARP table 65743 src fd01::1 uid 0\n", nil
+							return "2001:4860:4860::8888 dev CloudflareWARP table 65743 src fd01::1 uid 0\n", nil
 						}
-						return "2606:4700:4700::1111 via fe80::1 dev eth0 src 2001:db8::10 uid 0\n", nil
+						return "2001:4860:4860::8888 via fe80::1 dev eth0 src 2001:db8::10 uid 0\n", nil
 					case "ip -6 route get 2001:db8::5":
 						return "2001:db8::5 via fe80::1 dev eth0 src 2001:db8::10 uid 0\n", nil
 					case "ip -4 route get 100.96.0.1":

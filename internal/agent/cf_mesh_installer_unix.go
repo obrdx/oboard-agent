@@ -66,8 +66,9 @@ func cfMeshVerifyKeyringReadableByAptOS(ctx context.Context, path string) error 
 					cmd := exec.CommandContext(ctx, testBin, "-r", path)
 					cmd.SysProcAttr = &syscall.SysProcAttr{
 						Credential: &syscall.Credential{
-							Uid: uint32(uid),
-							Gid: uint32(gid),
+							Uid:         uint32(uid),
+							Gid:         uint32(gid),
+							NoSetGroups: true,
 						},
 					}
 					if out, runErr := cmd.CombinedOutput(); runErr != nil {

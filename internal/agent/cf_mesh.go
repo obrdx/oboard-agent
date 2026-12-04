@@ -35,8 +35,8 @@ const (
 	cfMeshAPTKeyringPath    = "/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg"
 	cfMeshAPTSourcesPath    = "/etc/apt/sources.list.d/cloudflare-client.list"
 	cfMeshRPMRepoPath       = "/etc/yum.repos.d/cloudflare-warp.repo"
-	cfMeshPublicProbeIPv4   = "1.1.1.1"
-	cfMeshPublicProbeIPv6   = "2606:4700:4700::1111"
+	cfMeshPublicProbeIPv4   = "8.8.8.8"
+	cfMeshPublicProbeIPv6   = "2001:4860:4860::8888"
 	cfMeshMaxErrorLen       = 512
 )
 
@@ -104,6 +104,15 @@ type cfMeshLocalState struct {
 func (r *Runner) runCFMeshCommand(ctx context.Context, name string, args ...string) (string, error) {
 	if r.cfMeshExec != nil {
 		return r.cfMeshExec(ctx, name, args...)
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		timeout := 30 * time.Second
+		if name == "apt-get" || name == "dnf" || name == "yum" {
+			timeout = 180 * time.Second
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
 	}
 	cmd := exec.CommandContext(ctx, name, args...)
 	if name == "apt-get" {
@@ -282,22 +291,18 @@ func firstNonEmptyString(values ...string) string {
 	return ""
 }
 
-func (r *Runner) cachedCFMeshHealth() *model.CFMeshHealthReport {
-	st, managed := r.loadCFMeshLocalState()
-	if !managed {
+func (r *Runner) refreshCFMeshHealthSnapshot(st cfMeshLocalState) *model.CFMeshHealthReport {
+	if !r.cfMeshOpMu.TryLock() {
 		return nil
 	}
-	r.cfMeshMu.Lock()
-	if r.cfMeshCached != nil && time.Since(r.cfMeshCachedAt) < cfMeshHealthCacheTTL {
-		copied := *r.cfMeshCached
-		r.cfMeshMu.Unlock()
-		return &copied
-	}
-	r.cfMeshMu.Unlock()
+	defer r.cfMeshOpMu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	snap := r.inspectCFMeshState(ctx, st.Organization, st.MeshCIDR, &st)
+	if ctx.Err() != nil && !snap.Connected {
+		return nil
+	}
 	report := &model.CFMeshHealthReport{
 		Managed:           true,
 		Installed:         snap.Installed,
@@ -325,6 +330,59 @@ func (r *Runner) cachedCFMeshHealth() *model.CFMeshHealthReport {
 	r.cfMeshMu.Unlock()
 	copied := *report
 	return &copied
+}
+
+func (r *Runner) cachedCFMeshHealth() *model.CFMeshHealthReport {
+	st, managed := r.loadCFMeshLocalState()
+	if !managed {
+		return nil
+	}
+	r.cfMeshMu.Lock()
+	if r.cfMeshCached != nil {
+		copied := *r.cfMeshCached
+		stale := time.Since(r.cfMeshCachedAt) >= cfMeshHealthCacheTTL
+		if stale && !r.cfMeshRefreshing {
+			r.cfMeshRefreshing = true
+			r.cfMeshMu.Unlock()
+			go func() {
+				defer func() {
+					r.cfMeshMu.Lock()
+					r.cfMeshRefreshing = false
+					r.cfMeshMu.Unlock()
+				}()
+				_ = r.refreshCFMeshHealthSnapshot(st)
+			}()
+			return &copied
+		}
+		r.cfMeshMu.Unlock()
+		return &copied
+	}
+	r.cfMeshMu.Unlock()
+
+	return r.refreshCFMeshHealthSnapshot(st)
+}
+
+func (r *Runner) reconcileCFMeshOnStartup(ctx context.Context) {
+	st, managed := r.loadCFMeshLocalState()
+	if !managed {
+		return
+	}
+	r.cfMeshOpMu.Lock()
+	defer r.cfMeshOpMu.Unlock()
+
+	opCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	meshCIDR := strings.TrimSpace(st.MeshCIDR)
+	if meshCIDR == "" {
+		meshCIDR = cfMeshDefaultCIDR
+	}
+	_, _ = r.runCFMeshCommand(opCtx, "ip", "-4", "route", "replace", "unreachable", meshCIDR, "metric", cfMeshFailClosedMetric)
+	if st.DesiredDisabled {
+		if statusOut, err := r.runCFMeshCommand(opCtx, "warp-cli", "--accept-tos", "status"); err == nil && parseWarpConnected(statusOut) {
+			_, _ = r.runCFMeshCommand(opCtx, "warp-cli", "--accept-tos", "disconnect")
+		}
+	}
+	r.invalidateCFMeshHealthCache()
 }
 
 func (r *Runner) invalidateCFMeshHealthCache() {
@@ -433,6 +491,16 @@ func (r *Runner) cfMeshHostOSArch() (string, string) {
 }
 
 func (r *Runner) inspectCFMeshState(ctx context.Context, expectedOrg, meshCIDR string, local *cfMeshLocalState) model.CFMeshManageTaskResult {
+	return r.inspectCFMeshStateWithBaseline(ctx, expectedOrg, meshCIDR, local, nil, nil)
+}
+
+func (r *Runner) inspectCFMeshStateWithBaseline(
+	ctx context.Context,
+	expectedOrg, meshCIDR string,
+	local *cfMeshLocalState,
+	baseline *cfMeshRouteBaseline,
+	outRouteCheck *cfMeshRouteCheckResult,
+) model.CFMeshManageTaskResult {
 	osName, archName := r.cfMeshHostOSArch()
 	supported, unsupportedReason := checkCFMeshDistroSupport(
 		osName, archName, r.hostInfo.Distro.ID, r.hostInfo.Distro.Version, r.hostInfo.Distro.ServiceManager,
@@ -484,8 +552,12 @@ func (r *Runner) inspectCFMeshState(ctx context.Context, expectedOrg, meshCIDR s
 		if res.Connected {
 			meshIP, ifaceName := r.detectCFMeshInterfaceIP(ctx, prefix)
 			res.MeshIP = meshIP
+			res.MeshIPv6 = r.detectCFMeshInterfaceIPv6(ctx, ifaceName)
 			res.InterfaceName = ifaceName
-			routeCheck := r.verifyCFMeshActualRoutes(ctx, prefix, meshIP, ifaceName, routeOut, nil)
+			routeCheck := r.verifyCFMeshActualRoutes(ctx, prefix, meshIP, ifaceName, routeOut, baseline)
+			if outRouteCheck != nil {
+				*outRouteCheck = routeCheck
+			}
 			res.DefaultRouteIntact = routeCheck.defaultRouteIntact
 			res.ControllerRouteIntact = routeCheck.controllerRouteIntact
 			res.PublicIPv4RouteIntact = routeCheck.publicIPv4RouteIntact
@@ -852,11 +924,16 @@ func (r *Runner) installCloudflareAptPackage(ctx context.Context, codename strin
 	if err := os.MkdirAll(sourcesDir, 0o755); err != nil {
 		return "", err
 	}
+	_, prevSourcesErr := os.Stat(sourcesPath)
+	sourcesExisted := prevSourcesErr == nil
 	repoLine := fmt.Sprintf("deb [signed-by=%s] https://pkg.cloudflareclient.com/ %s main\n", cfMeshAPTKeyringPath, codename)
 	if err := writeRootUnitFileAtomic(sourcesPath, repoLine); err != nil {
 		return "", err
 	}
 	if out, err := r.runCFMeshCommand(ctx, "apt-get", "update", "-qq"); err != nil {
+		if !sourcesExisted {
+			_ = os.Remove(sourcesPath)
+		}
 		code, retryable := classifyAptCommandError(out, err)
 		return "", &cfMeshTypedError{
 			Code:      code,
@@ -1056,7 +1133,6 @@ func (r *Runner) connectCFMeshNode(ctx context.Context, payload model.CFMeshMana
 		return res, errors.New(res.Error)
 	}
 
-	prefix, _ := netip.ParsePrefix(meshCIDR)
 	// Capture pre-connect route baseline (enabled IPv4/IPv6 families and resolved
 	// Controller IPs) so post-connect checks verify policy routing against reality.
 	baseline := r.captureCFMeshRouteBaseline(ctx)
@@ -1092,14 +1168,7 @@ func (r *Runner) connectCFMeshNode(ctx context.Context, payload model.CFMeshMana
 	var routeCheck cfMeshRouteCheckResult
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		verified = r.inspectCFMeshState(ctx, payload.Organization, meshCIDR, local)
-		routeOut, _ := r.runCFMeshCommand(ctx, "ip", "-4", "route", "show")
-		routeCheck = r.verifyCFMeshActualRoutes(ctx, prefix, verified.MeshIP, verified.InterfaceName, routeOut, &baseline)
-		verified.DefaultRouteIntact = routeCheck.defaultRouteIntact
-		verified.ControllerRouteIntact = routeCheck.controllerRouteIntact
-		verified.PublicIPv4RouteIntact = routeCheck.publicIPv4RouteIntact
-		verified.PublicIPv6RouteIntact = routeCheck.publicIPv6RouteIntact
-		verified.RouteVerified = verified.MeshIP != "" && routeCheck.ok
+		verified = r.inspectCFMeshStateWithBaseline(ctx, payload.Organization, meshCIDR, local, &baseline, &routeCheck)
 		if verified.Connected && verified.MeshIP != "" && verified.RouteVerified && verified.DefaultRouteIntact {
 			break
 		}
@@ -1334,14 +1403,25 @@ func (r *Runner) runCFMeshLatencyProbe(ctx context.Context, payload model.ProbeM
 	if targetAddr.Is6() {
 		ipFamilyFlag = "-6"
 	}
-	if routeOut, routeErr := r.runCFMeshCommand(ctx, "ip", ipFamilyFlag, "route", "get", targetAddr.String()); routeErr == nil {
-		if dev := parseRouteGetDevice(routeOut); dev != "" && !isWarpInterface(dev, cfMeshDefaultInterface) {
-			result.Error = fmt.Sprintf("目标 Mesh 地址 %s 当前实际出接口为 %s（非 CloudflareWARP），已终止延迟测试", targetAddr.String(), dev)
-			return result, errors.New(result.Error)
-		}
+	meshCIDR := strings.TrimSpace(payload.MeshCIDR)
+	if meshCIDR == "" {
+		meshCIDR = cfMeshDefaultCIDR
+	}
+	meshPrefix, _ := netip.ParsePrefix(meshCIDR)
+	routeCtx, routeCancel := context.WithTimeout(ctx, 2*time.Second)
+	_, detectedIface := r.detectCFMeshInterfaceIP(routeCtx, meshPrefix)
+	routeOut, routeErr := r.runCFMeshCommand(routeCtx, "ip", ipFamilyFlag, "route", "get", targetAddr.String())
+	routeCancel()
+	if routeErr != nil {
+		result.Error = fmt.Sprintf("目标 Mesh 地址 %s 当前无有效路由（请检查 CloudflareWARP 连接状态）", targetAddr.String())
+		return result, errors.New(result.Error)
+	}
+	if dev := parseRouteGetDevice(routeOut); dev != "" && !isWarpInterface(dev, firstNonEmptyString(detectedIface, cfMeshDefaultInterface)) {
+		result.Error = fmt.Sprintf("目标 Mesh 地址 %s 当前实际出接口为 %s（非 CloudflareWARP），已终止延迟测试", targetAddr.String(), dev)
+		return result, errors.New(result.Error)
 	}
 
-	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 
 	var latencies []int64
@@ -1353,21 +1433,21 @@ func (r *Runner) runCFMeshLatencyProbe(ctx context.Context, payload model.ProbeM
 		if probeFn == nil {
 			probeFn = tcpProbeSamplesContext
 		}
-		latencies, failures = probeFn(probeCtx, targetAddr.String(), payload.TargetPort, samples, 150*time.Millisecond, 3*time.Second)
+		latencies, failures = probeFn(probeCtx, targetAddr.String(), payload.TargetPort, samples, 150*time.Millisecond, 1500*time.Millisecond)
 		result.TCPReachable = len(latencies) > 0
 	} else {
 		result.Mode = "icmp"
 		if r.cfMeshLatencyProbeFunc != nil {
-			latencies, failures = r.cfMeshLatencyProbeFunc(probeCtx, targetAddr.String(), 0, samples, 200*time.Millisecond, 3*time.Second)
+			latencies, failures = r.cfMeshLatencyProbeFunc(probeCtx, targetAddr.String(), 0, samples, 150*time.Millisecond, 1500*time.Millisecond)
 		} else {
-			latencies, failures = icmpProbeSamplesContext(probeCtx, targetAddr.String(), 0, samples, 200*time.Millisecond, 3*time.Second)
+			latencies, failures = icmpProbeSamplesContext(probeCtx, targetAddr.String(), 0, samples, 150*time.Millisecond, 1500*time.Millisecond)
 			if len(latencies) == 0 && len(failures) > 0 && strings.Contains(failures[0], "不允许执行 ICMP") {
-				if pingSamples, pingErr := r.pingCFMeshSamples(probeCtx, targetAddr, samples); pingErr == nil || len(pingSamples) > 0 {
+				pingSamples, pingErr := r.pingCFMeshSamples(probeCtx, targetAddr, samples)
+				if len(pingSamples) > 0 {
 					latencies = pingSamples
 					failures = nil
-					if pingErr != nil && len(pingSamples) == 0 {
-						failures = []string{pingErr.Error()}
-					}
+				} else if pingErr != nil {
+					failures = []string{pingErr.Error()}
 				}
 			}
 		}
@@ -1379,15 +1459,19 @@ func (r *Runner) runCFMeshLatencyProbe(ctx context.Context, payload model.ProbeM
 		return result, nil
 	}
 	if len(failures) > 0 {
-		result.Error = boundedCFMeshError(failures[0])
+		if failures[0] == "目标未响应" {
+			result.Error = fmt.Sprintf("经 CF Mesh 探测 %s 无响应（丢包 100%%；请确认 Cloudflare Zero Trust 已开启 ICMP Proxy 且两端节点在线）", targetAddr.String())
+		} else {
+			result.Error = boundedCFMeshError(failures[0])
+		}
 	} else {
-		result.Error = fmt.Sprintf("经 CF Mesh 探测 %s 无响应（丢包 100%%）", targetAddr.String())
+		result.Error = fmt.Sprintf("经 CF Mesh 探测 %s 无响应（丢包 100%%；请确认 Cloudflare Zero Trust 已开启 ICMP Proxy 且两端节点在线）", targetAddr.String())
 	}
 	return result, errors.New(result.Error)
 }
 
 func (r *Runner) pingCFMeshSamples(ctx context.Context, targetAddr netip.Addr, samples int) ([]int64, error) {
-	args := []string{"-n", "-c", strconv.Itoa(samples), "-W", "3", "-i", "0.2"}
+	args := []string{"-n", "-c", strconv.Itoa(samples), "-W", "2", "-i", "0.2"}
 	if targetAddr.Is6() {
 		args = append([]string{"-6"}, args...)
 	} else {
@@ -1480,6 +1564,30 @@ func (r *Runner) detectCFMeshInterfaceIP(ctx context.Context, prefix netip.Prefi
 		}
 	}
 	return "", ""
+}
+
+func (r *Runner) detectCFMeshInterfaceIPv6(ctx context.Context, ifaceName string) string {
+	targetIface := firstNonEmptyString(strings.TrimSpace(ifaceName), cfMeshDefaultInterface)
+	out, err := r.runCFMeshCommand(ctx, "ip", "-6", "-o", "addr", "show", "dev", targetIface)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(out, "\n") {
+		for _, f := range strings.Fields(line) {
+			if !strings.Contains(f, "/") {
+				continue
+			}
+			p, parseErr := netip.ParsePrefix(f)
+			if parseErr != nil {
+				continue
+			}
+			addr := p.Addr().Unmap()
+			if addr.Is6() && !addr.IsLinkLocalUnicast() && !addr.IsLoopback() && !addr.IsUnspecified() {
+				return addr.String()
+			}
+		}
+	}
+	return ""
 }
 
 func (r *Runner) detectExistingVPNInterfaces(ctx context.Context) []string {
@@ -1603,7 +1711,7 @@ func detectMeshCIDRRouteConflict(routeTable string, meshPrefix netip.Prefix) str
 			continue
 		}
 		p, err := netip.ParsePrefix(fields[0])
-		if err != nil || !p.IsValid() {
+		if err != nil || !p.IsValid() || p.Bits() == 0 {
 			continue
 		}
 		if p.Overlaps(meshPrefix) && !strings.Contains(strings.ToLower(line), "cloudflarewarp") {
@@ -1742,9 +1850,15 @@ func (r *Runner) resolveCFMeshHostIPs(ctx context.Context, host string) []netip.
 
 func (r *Runner) captureCFMeshRouteBaseline(ctx context.Context) cfMeshRouteBaseline {
 	v4Table, _ := r.runCFMeshCommand(ctx, "ip", "-4", "route", "show")
+	ipv6Active := r.hasIPFamilyDefaultRoute(ctx, 6, "")
+	if ipv6Active {
+		if out, err := r.runCFMeshCommand(ctx, "ip", "-6", "route", "get", cfMeshPublicProbeIPv6); err != nil || parseRouteGetDevice(out) == "" {
+			ipv6Active = false
+		}
+	}
 	b := cfMeshRouteBaseline{
 		ipv4Active: r.hasIPFamilyDefaultRoute(ctx, 4, v4Table),
-		ipv6Active: r.hasIPFamilyDefaultRoute(ctx, 6, ""),
+		ipv6Active: ipv6Active,
 	}
 	host, dialAddr := r.cfMeshControllerEndpoint()
 	b.controllerDialAddr = dialAddr

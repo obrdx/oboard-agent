@@ -120,6 +120,7 @@ type Runner struct {
 	cfMeshMu                    sync.Mutex
 	cfMeshCached                *model.CFMeshHealthReport
 	cfMeshCachedAt              time.Time
+	cfMeshRefreshing            bool
 	cfMeshExec                  cfMeshCommandRunner
 	cfMeshLookPath              func(string) bool
 	cfMeshFileExists            func(string) bool
@@ -1021,6 +1022,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err := r.restoreTrafficRuntimePolicies(ctx); err != nil {
 		logging.Errorf("restore traffic runtime policies: %v", err)
 	}
+	go r.reconcileCFMeshOnStartup(ctx)
 	r.startLogMaintenance(ctx)
 	r.startTrafficLoop(ctx)
 	r.startForwardTrafficLoop(ctx)
@@ -1911,7 +1913,13 @@ func (r *Runner) executeAgentTask(task model.AgentTask) (string, string) {
 		if err := json.Unmarshal([]byte(task.PayloadJSON), &payload); err != nil {
 			return "failed", jsonResult(err.Error())
 		}
-		result, err := r.runCFMeshManageTask(context.Background(), payload)
+		timeout := 90 * time.Second
+		if strings.EqualFold(strings.TrimSpace(payload.Action), model.CFMeshActionInstall) {
+			timeout = 6 * time.Minute
+		}
+		taskCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		result, err := r.runCFMeshManageTask(taskCtx, payload)
 		raw, marshalErr := json.Marshal(result)
 		if marshalErr != nil {
 			return "failed", jsonResult(marshalErr.Error())
@@ -1925,7 +1933,9 @@ func (r *Runner) executeAgentTask(task model.AgentTask) (string, string) {
 		if err := json.Unmarshal([]byte(task.PayloadJSON), &payload); err != nil {
 			return "failed", jsonResult(err.Error())
 		}
-		result, err := r.runProbeMeshLinkTask(context.Background(), payload)
+		taskCtx, cancel := context.WithTimeout(context.Background(), 18*time.Second)
+		defer cancel()
+		result, err := r.runProbeMeshLinkTask(taskCtx, payload)
 		raw, marshalErr := json.Marshal(result)
 		if marshalErr != nil {
 			return "failed", jsonResult(marshalErr.Error())
@@ -3604,6 +3614,7 @@ func (r *Runner) taskResultHealth() *model.HealthReport {
 	health := r.lastProbe
 	r.mu.Unlock()
 	health.RuntimeUserTopology = nil
+	health.CFMesh = nil
 	if health.AgentID == "" {
 		return nil
 	}
@@ -3877,7 +3888,8 @@ func (r *Runner) agentCapabilities(kernelCapabilities []string) []string {
 		model.AgentCapabilityStealth, model.RuntimeSecurityCapability, model.ProxyDSCPCapability,
 		model.AgentCapabilityLocalPolicyRemote,
 		model.AgentCapabilityPortForwardTraffic,
-		model.AgentCapabilityCFMesh)
+		model.AgentCapabilityCFMesh,
+		model.AgentCapabilityCFMeshLatency)
 	if r.checkCFMeshInstallerReady(context.Background()) {
 		capabilities = append(capabilities, model.AgentCapabilityCFMeshInstaller)
 	}

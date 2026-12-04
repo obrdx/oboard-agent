@@ -456,16 +456,30 @@ func (s *CFMeshInstallerServer) coalescedEnsure(ctx context.Context) CFMeshInsta
 	s.inflight = call
 	s.mu.Unlock()
 
-	resp := s.executeEnsureUnderHostLock(ctx)
-	call.resp = resp
-	close(call.done)
+	go func() {
+		execCtx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+		defer cancel()
+		call.resp = s.executeEnsureUnderHostLock(execCtx)
+		close(call.done)
+		s.mu.Lock()
+		if s.inflight == call {
+			s.inflight = nil
+		}
+		s.mu.Unlock()
+	}()
 
-	s.mu.Lock()
-	if s.inflight == call {
-		s.inflight = nil
+	select {
+	case <-call.done:
+		return call.resp
+	case <-ctx.Done():
+		return CFMeshInstallerEnsureResponse{
+			OK:          false,
+			APIVersion:  CFMeshInstallerAPIVersion,
+			FailureCode: model.CFMeshFailureAptBusy,
+			Retryable:   true,
+			Error:       "等待安装任务完成超时，后台安装仍在继续，请稍后重试",
+		}
 	}
-	s.mu.Unlock()
-	return resp
 }
 
 func (s *CFMeshInstallerServer) executeEnsureUnderHostLock(ctx context.Context) CFMeshInstallerEnsureResponse {
