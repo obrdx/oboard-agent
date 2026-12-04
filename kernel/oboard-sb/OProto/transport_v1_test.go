@@ -115,7 +115,7 @@ func TestQUICDatagramAndStreamSameLink(t *testing.T) {
 		if flow.PacketConnHandshakeSuccess(nil) != nil {
 			return
 		}
-		b := make([]byte, 1500)
+		b := make([]byte, 4096)
 		for {
 			n, addr, err := flow.ReadFrom(b)
 			if err != nil {
@@ -172,18 +172,18 @@ func TestQUICDatagramAndStreamSameLink(t *testing.T) {
 	if udp.conn != tcp.link {
 		t.Fatal("business streams and datagrams did not share the link")
 	}
-	for _, payload := range [][]byte{nil, []byte("one datagram"), bytes.Repeat([]byte{0xaa}, quicDatagramPayload)} {
+	for _, payload := range [][]byte{nil, []byte("one datagram"), bytes.Repeat([]byte{0xaa}, 1200), bytes.Repeat([]byte{0xbb}, quicDatagramPayload), bytes.Repeat([]byte{0xcc}, 2400)} {
 		if n, err := udp.Write(payload); err != nil || n != len(payload) {
-			t.Fatalf("datagram write: %d, %v", n, err)
+			t.Fatalf("datagram write len=%d: %d, %v", len(payload), n, err)
 		}
-		b := make([]byte, quicDatagramPayload)
+		b := make([]byte, 4096)
 		n, err := udp.Read(b)
 		if err != nil || !bytes.Equal(payload, b[:n]) {
-			t.Fatalf("datagram mismatch: %d, %v", n, err)
+			t.Fatalf("datagram mismatch len=%d: %d, %v", len(payload), n, err)
 		}
 	}
-	if _, err := udp.Write(make([]byte, quicDatagramPayload+1)); err == nil {
-		t.Fatal("oversize datagram accepted")
+	if _, err := udp.Write(make([]byte, quicDatagramFallbackMax+1)); err == nil {
+		t.Fatal("oversize datagram above 65507 accepted")
 	}
 	if _, err := udp.WriteTo([]byte("wrong"), &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 18081}); err == nil {
 		t.Fatal("different destination accepted")
@@ -293,8 +293,16 @@ func TestNativeTCPMuxAndUoT(t *testing.T) {
 			t.Fatalf("UoT datagram mismatch: %d %v", n, err)
 		}
 	}
-	if packet.link != two.link {
-		t.Fatal("UoT did not share native link")
+	if packet.link == two.link {
+		t.Fatal("UoT did not isolate onto a dedicated TCP carrier while a TCP stream was active")
+	}
+	packet2, err := client.OpenPacket(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer packet2.Close()
+	if packet2.link != packet.link {
+		t.Fatal("second UoT flow did not reuse the dedicated UoT carrier")
 	}
 	if _, err := two.Write([]byte("alive")); err != nil {
 		t.Fatal(err)

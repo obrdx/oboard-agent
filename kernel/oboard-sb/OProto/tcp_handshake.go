@@ -101,7 +101,7 @@ func makeEarlyOpen(req Request, initial []byte, nativeUDP ...bool) ([]byte, erro
 	if len(initial) > 4096 {
 		return nil, errProtocol
 	}
-	body, err := nativeOpen(req, false, false)
+	body, err := nativeOpen(req, false, false, false)
 	if err != nil {
 		return nil, err
 	}

@@ -24,10 +24,11 @@ const timeout = 10 * time.Second
 
 func config(incoming int64, datagrams bool) *quic.Config {
 	return &quic.Config{
-		EnableDatagrams: datagrams, HandshakeIdleTimeout: timeout, MaxIdleTimeout: time.Minute, KeepAlivePeriod: 20 * time.Second,
-		MaxIncomingStreams: incoming, MaxIncomingUniStreams: -1,
-		InitialStreamReceiveWindow: 16384, MaxStreamReceiveWindow: 1 << 20,
-		InitialConnectionReceiveWindow: 2 << 20, MaxConnectionReceiveWindow: 8 << 20,
+		EnableDatagrams: datagrams, MaxDatagramFrameSize: 1500,
+		HandshakeIdleTimeout: timeout, MaxIdleTimeout: time.Minute, KeepAlivePeriod: 20 * time.Second,
+		MaxIncomingStreams: incoming, MaxIncomingUniStreams: 4,
+		InitialStreamReceiveWindow: 512 << 10, MaxStreamReceiveWindow: 4 << 20,
+		InitialConnectionReceiveWindow: 2 << 20, MaxConnectionReceiveWindow: 16 << 20,
 	}
 }
 
@@ -99,14 +100,16 @@ func (s *Stream) ConnHandshakeSuccess(remote net.Conn) error {
 func (s *Stream) HandshakeFailure(error) error { return s.reportResult(false) }
 
 type Client struct {
-	muxOff           bool
-	disableDatagrams bool
-	tls              *tls.Config
-	dial             func(context.Context) (net.Conn, error)
-	mu               sync.Mutex
-	connect          chan struct{}
-	closed           bool
-	link             *clientLink
+	muxOff                  bool
+	disableDatagrams        bool
+	disableDatagramFallback bool
+	handshakeTimeout        time.Duration
+	tls                     *tls.Config
+	dial                    func(context.Context) (net.Conn, error)
+	mu                      sync.Mutex
+	connect                 chan struct{}
+	closed                  bool
+	link                    *clientLink
 }
 
 type clientLink struct {
@@ -124,8 +127,10 @@ type clientLink struct {
 }
 
 type ClientOptions struct {
-	MuxOff           bool
-	DisableDatagrams bool
+	MuxOff                  bool
+	DisableDatagrams        bool
+	DisableDatagramFallback bool
+	HandshakeTimeout        time.Duration
 }
 
 func NewClient(tlsConfig *tls.Config, dial func(context.Context) (net.Conn, error), options ...ClientOptions) (*Client, error) {
@@ -136,22 +141,32 @@ func NewClient(tlsConfig *tls.Config, dial func(context.Context) (net.Conn, erro
 	tlsConfig = tlsConfig.Clone()
 	tlsConfig.MinVersion = tls.VersionTLS13
 	tlsConfig.NextProtos = []string{ALPN}
-	client := &Client{tls: tlsConfig, dial: dial}
+	client := &Client{tls: tlsConfig, dial: dial, handshakeTimeout: timeout}
 	if len(options) != 0 {
 		client.muxOff = options[0].MuxOff
 		client.disableDatagrams = options[0].DisableDatagrams
+		client.disableDatagramFallback = options[0].DisableDatagramFallback
+		if options[0].HandshakeTimeout > 0 {
+			client.handshakeTimeout = options[0].HandshakeTimeout
+		}
 	}
 	return client, nil
 }
 
 func (c *Client) connectLink(ctx context.Context) (*clientLink, error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+	dialTimeout := c.handshakeTimeout
+	if dialTimeout <= 0 {
+		dialTimeout = timeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
 	socket, err := c.dial(ctx)
 	if err != nil {
 		return nil, err
 	}
-	conn, err := quic.DialConn(ctx, socket, c.tls, config(-1, !c.disableDatagrams))
+	qcfg := config(-1, !c.disableDatagrams)
+	qcfg.HandshakeIdleTimeout = dialTimeout
+	conn, err := quic.DialConn(ctx, socket, c.tls, qcfg)
 	if err != nil {
 		socket.Close()
 		return nil, err
@@ -159,7 +174,7 @@ func (c *Client) connectLink(ctx context.Context) (*clientLink, error) {
 	context.AfterFunc(conn.Context(), func() { socket.Close() })
 	control, err := conn.OpenStreamSync(ctx)
 	if err == nil {
-		control.SetDeadline(time.Now().Add(timeout))
+		control.SetDeadline(time.Now().Add(dialTimeout))
 		err = writeFrame(control, quicSettings(0, !c.disableDatagrams && conn.ConnectionState().SupportsDatagrams.Remote))
 	}
 	var capacity uint64
@@ -182,7 +197,9 @@ func (c *Client) connectLink(ctx context.Context) (*clientLink, error) {
 	link := &clientLink{streamActivation: activation, conn: conn, control: control, next: 1, capacity: int(capacity), pending: make(map[uint32]*Stream)}
 	if !c.disableDatagrams && conn.ConnectionState().SupportsDatagrams.Remote {
 		link.packetCapacity = packetCapacity
+		link.packets.allowFallback = !c.disableDatagramFallback
 		go link.packets.receive(conn.Context(), conn)
+		go link.packets.receiveUni(conn.Context(), conn)
 		go link.packets.reap(conn.Context())
 	}
 	go link.responses()
@@ -517,7 +534,9 @@ func serveLink(parent context.Context, conn *quic.Conn, allowed map[policyKey][]
 	}
 	var packets datagramSet
 	if enableDatagrams {
+		packets.allowFallback = true
 		go packets.receive(ctx, conn)
+		go packets.receiveUni(ctx, conn)
 		go packets.reap(ctx)
 	}
 	frames := make(chan frame)

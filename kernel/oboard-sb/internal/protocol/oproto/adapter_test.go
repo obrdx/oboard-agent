@@ -154,3 +154,23 @@ func TestMultiDestinationUDPOutboundSharesSingleMuxLink(t *testing.T) {
 		t.Fatalf("first target after promotion: %q from=%v err=%v", buf[:n], from, err)
 	}
 }
+
+func TestOutboundAdapterQuicModeRejectsUDP443OnUoT(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	p := protocol.PSKCredential{Handle: [8]byte{61}, Key: [16]byte{62}, ClientID: [16]byte{63}, ServerID: [16]byte{64}, Route: 1, Grant: 2}
+	client := protocol.NewTCPClient(ctx, p, false, func(ctx context.Context) (net.Conn, error) {
+		return nil, net.ErrClosed
+	})
+	defer client.Close()
+	if err := client.SetQuicMode(protocol.QuicModeRejectOnUoT); err != nil {
+		t.Fatal(err)
+	}
+	o := &out{tcp: client, quicMode: protocol.QuicModeRejectOnUoT, route: p.Route, grant: p.Grant}
+	if _, err := o.ListenPacket(ctx, M.ParseSocksaddr("1.1.1.1:443")); err == nil {
+		t.Fatal("expected UDP/443 rejection on UoT-only outbound under reject_on_uot")
+	}
+	if _, err := o.DialContext(ctx, "udp", M.ParseSocksaddr("1.1.1.1:443")); err == nil {
+		t.Fatal("expected DialContext UDP/443 rejection on UoT-only outbound under reject_on_uot")
+	}
+}

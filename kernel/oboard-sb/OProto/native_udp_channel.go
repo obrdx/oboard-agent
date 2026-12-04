@@ -19,8 +19,24 @@ const (
 	udpAck          = 2
 	udpClose        = 3
 	udpReady        = 4
-	udpBase         = 1232
+	udpBase         = 1232 // RFC-safe IPv6 minimum path MTU UDP payload (1280 - 40 - 8)
+	udpQUIC         = 1240 // Carries 1200-byte RFC 9000 QUIC Initial after 40-byte OProto UDP overhead
 	udpMaximum      = 1400
+
+	udpInitialFastWait    = 1200 * time.Millisecond
+	udpInitialProbeRetry  = 250 * time.Millisecond
+	udpActiveKeepalive    = 5 * time.Second
+	udpActiveProbeRetry   = 1500 * time.Millisecond
+	udpDegradedBackoffMin = 5 * time.Second
+	udpDegradedBackoffMax = 60 * time.Second
+)
+
+type udpHealthState uint8
+
+const (
+	udpHealthProbing udpHealthState = iota
+	udpHealthReady
+	udpHealthDegraded
 )
 
 var errNativeUDPUnavailable = errors.New("OProto native UDP path is unavailable")
@@ -150,6 +166,9 @@ type nativeUDPLink struct {
 	mu                   sync.Mutex
 	pending, active, old *udpGeneration
 	ref                  uint32
+	health               udpHealthState
+	failStreak           int
+	backoffUntil         time.Time
 	wait                 chan struct{}
 	wake                 chan struct{}
 	closed               bool
@@ -162,10 +181,12 @@ type udpGeneration struct {
 	tx, rx                *nativeUDPPacketKey
 	created               time.Time
 	retire                time.Time
+	lastRx                time.Time
 	addr                  netip.AddrPort
 	candidate             netip.AddrPort
 	budget                int
 	pathVerified          bool
+	quicMTUFallback       bool
 	localSize, remoteSize int
 	probeToken            [16]byte
 	probeSize             int
@@ -176,7 +197,16 @@ type udpGeneration struct {
 }
 
 func newNativeUDPLink(l *TCPLink, hub *NativeUDPHub, root [32]byte, expected netip.AddrPort, client bool) *nativeUDPLink {
-	return &nativeUDPLink{link: l, hub: hub, root: root, client: client, expected: expected, wait: make(chan struct{}), wake: make(chan struct{}, 1)}
+	return &nativeUDPLink{
+		link:     l,
+		hub:      hub,
+		root:     root,
+		client:   client,
+		expected: expected,
+		health:   udpHealthProbing,
+		wait:     make(chan struct{}),
+		wake:     make(chan struct{}, 1),
+	}
 }
 
 func (u *nativeUDPLink) signalLocked() { close(u.wait); u.wait = make(chan struct{}) }
@@ -186,6 +216,33 @@ func (u *nativeUDPLink) schedule() {
 	case u.wake <- struct{}{}:
 	default:
 	}
+}
+
+func (u *nativeUDPLink) markDegradedLocked(now time.Time) {
+	u.health = udpHealthDegraded
+	u.failStreak++
+	shift := min(u.failStreak-1, 4)
+	backoff := min(udpDegradedBackoffMin<<shift, udpDegradedBackoffMax)
+	u.backoffUntil = now.Add(backoff)
+	u.signalLocked()
+}
+
+func (u *nativeUDPLink) markReadyLocked() {
+	u.health = udpHealthReady
+	u.failStreak = 0
+	u.backoffUntil = time.Time{}
+	u.signalLocked()
+}
+
+// ReprobeNow clears degraded backoff so a strict caller or test can trigger immediate recovery probing.
+func (u *nativeUDPLink) reprobeNow() {
+	u.mu.Lock()
+	if !u.closed && u.health == udpHealthDegraded {
+		u.backoffUntil = time.Time{}
+		u.health = udpHealthProbing
+	}
+	u.mu.Unlock()
+	u.schedule()
 }
 
 func (u *nativeUDPLink) close() {
@@ -228,6 +285,7 @@ func (u *nativeUDPLink) control(f frame) bool {
 		u.mu.Unlock()
 		return false
 	}
+	now := time.Now()
 	var reply []byte
 	switch op {
 	case udpOffer, udpAck:
@@ -246,8 +304,8 @@ func (u *nativeUDPLink) control(f frame) bool {
 				u.mu.Unlock()
 				return false
 			}
-			g := &udpGeneration{owner: u, local: local, created: time.Now()}
-			if u.active != nil && u.active.pathVerified {
+			g := &udpGeneration{owner: u, local: local, created: now}
+			if u.active != nil && u.active.pathVerified && u.active.localSize >= udpBase {
 				g.addr, g.candidate, g.pathVerified = u.active.addr, u.active.addr, true
 			}
 			if g.installLocked(remote) != nil {
@@ -286,8 +344,20 @@ func (u *nativeUDPLink) control(f frame) bool {
 			return false
 		}
 		g.remoteSize = size
-		u.promoteLocked(g)
-		u.signalLocked()
+		if size == 0 {
+			if g == u.active {
+				u.markDegradedLocked(now)
+			} else {
+				u.signalLocked()
+			}
+		} else {
+			u.promoteLocked(g)
+			if u.limitLocked() > 0 {
+				u.markReadyLocked()
+			} else {
+				u.signalLocked()
+			}
+		}
 	case udpClose:
 		if len(f.body) != 7 {
 			u.mu.Unlock()
@@ -303,7 +373,7 @@ func (u *nativeUDPLink) control(f frame) bool {
 	limit := u.limitLocked()
 	u.mu.Unlock()
 	if op == udpReady && limit > 0 {
-		u.link.reduceNativeUDPLimit(limit)
+		u.link.updateNativeUDPLimit(limit)
 	}
 	if reply != nil && u.link.send(frame{udpChannelFrame, 0, reply}) != nil {
 		return false
@@ -346,7 +416,7 @@ func (u *nativeUDPLink) promoteLocked(g *udpGeneration) {
 		u.old.retire = time.Now().Add(30 * time.Second)
 	}
 	u.active, u.pending = g, nil
-	u.signalLocked()
+	u.markReadyLocked()
 }
 
 func (g *udpGeneration) receive(packet []byte, source netip.AddrPort) {
@@ -357,18 +427,20 @@ func (g *udpGeneration) receive(packet []byte, source netip.AddrPort) {
 	if err != nil {
 		return
 	}
+	now := time.Now()
 	u := g.owner
 	u.mu.Lock()
 	if u.closed || u.generationLocked(g.local.ref) != g {
 		u.mu.Unlock()
 		return
 	}
+	g.lastRx = now
 	var deliver, progress bool
 	switch f.kind {
 	case nativeUDPChallenge:
 		// A candidate cannot replace the return address until it answers our challenge.
 		if source != g.addr {
-			if g.candidate.IsValid() && source != g.candidate && time.Since(g.probeAt) < 3*time.Second {
+			if g.candidate.IsValid() && source != g.candidate && now.Sub(g.probeAt) < 3*time.Second {
 				break
 			}
 			if g.candidate != source {
@@ -388,17 +460,18 @@ func (g *udpGeneration) receive(packet []byte, source netip.AddrPort) {
 			_ = g.sendLocked(frame{nativeUDPResponse, 0, f.body[:16]}, source, 0)
 		}
 	case nativeUDPResponse:
-		if source == g.probeFrom && g.probeSize != 0 && [16]byte(f.body) == g.probeToken && time.Since(g.probeAt) <= 3*time.Second {
+		if source == g.probeFrom && g.probeSize != 0 && [16]byte(f.body) == g.probeToken && now.Sub(g.probeAt) <= 3*time.Second {
 			progress = true
 			g.probePassed = g.probeSize
 			g.probeSize, g.probeCount = 0, 0
 			if !g.pathVerified || source != g.addr {
 				g.addr, g.pathVerified = source, true
 				g.localSize = 0
+				g.quicMTUFallback = false
 			}
 		}
 	case datagramFrame:
-		deliver = (g == u.active || g == u.old && time.Now().Before(g.retire)) && g.pathVerified && source == g.addr && len(packet) <= g.remoteSize
+		deliver = (g == u.active || g == u.old && now.Before(g.retire)) && g.pathVerified && source == g.addr && len(packet) <= g.remoteSize
 	}
 	u.mu.Unlock()
 	if progress {
@@ -450,10 +523,22 @@ func (u *nativeUDPLink) send(f frame) error {
 	return g.sendLocked(f, addr, padBytes)
 }
 
-func (u *nativeUDPLink) await(ctx context.Context) error {
+// await waits for native UDP readiness. When autoFallback is true:
+//   - ready channels return immediately (0 ns);
+//   - degraded channels return errNativeUDPUnavailable immediately (0 ms) instead of blocking;
+//   - initial probing waits at most udpInitialFastWait (~1.2s) or wakes instantly on failure/success.
+func (u *nativeUDPLink) await(ctx context.Context, autoFallback bool) error {
+	if !autoFallback {
+		u.reprobeNow()
+	}
+	var cancel context.CancelFunc
+	if autoFallback {
+		ctx, cancel = context.WithTimeout(ctx, udpInitialFastWait)
+		defer cancel()
+	}
 	for {
 		u.mu.Lock()
-		limit, closed, wait := u.limitLocked(), u.closed, u.wait
+		limit, closed, health, wait := u.limitLocked(), u.closed, u.health, u.wait
 		u.mu.Unlock()
 		if closed {
 			return net.ErrClosed
@@ -461,16 +546,26 @@ func (u *nativeUDPLink) await(ctx context.Context) error {
 		if limit > 0 {
 			return nil
 		}
+		if autoFallback && health == udpHealthDegraded {
+			return errNativeUDPUnavailable
+		}
 		select {
 		case <-wait:
 		case <-ctx.Done():
+			if autoFallback {
+				u.mu.Lock()
+				if !u.closed && u.limitLocked() == 0 && u.health == udpHealthProbing {
+					u.markDegradedLocked(time.Now())
+				}
+				u.mu.Unlock()
+			}
 			return ctx.Err()
 		}
 	}
 }
 
 func (u *nativeUDPLink) run(ctx context.Context) {
-	tick := time.NewTicker(100 * time.Millisecond)
+	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
 	u.schedule()
 	for {
@@ -494,12 +589,17 @@ func (u *nativeUDPLink) run(ctx context.Context) {
 			ref := u.pending.local.ref
 			u.removeLocked(u.pending)
 			controls = append(controls, binary.BigEndian.AppendUint16(binary.BigEndian.AppendUint32([]byte{udpClose}, ref), 9))
+			if u.active == nil {
+				u.markDegradedLocked(now)
+			}
 		}
-		if u.client && u.pending == nil && (u.active == nil || u.active.rotateSoon(now)) && u.ref < ^uint32(0) {
+		// Only start a new offer when healthy/probing or once degraded backoff expires.
+		canOffer := u.health != udpHealthDegraded || !now.Before(u.backoffUntil)
+		if u.client && u.pending == nil && canOffer && (u.active == nil || u.active.localSize < udpBase || u.active.rotateSoon(now)) && u.ref < ^uint32(0) {
 			local, err := makeUDPOffer(u.ref + 1)
 			if err == nil {
 				g := &udpGeneration{owner: u, local: local, created: now, candidate: u.expected}
-				if u.active != nil && u.active.pathVerified {
+				if u.active != nil && u.active.pathVerified && u.active.localSize >= udpBase {
 					g.addr, g.pathVerified = u.active.addr, true
 				}
 				u.pending, u.ref = g, local.ref
@@ -510,15 +610,28 @@ func (u *nativeUDPLink) run(ctx context.Context) {
 			if g == nil || g.tx == nil {
 				continue
 			}
-			if size, changed := g.tickLocked(now); changed {
+			// Skip probing while degraded and inside backoff window (for pending/broken generations).
+			if g.localSize < udpBase && u.health == udpHealthDegraded && now.Before(u.backoffUntil) {
+				continue
+			}
+			if size, changed, failed := g.tickLocked(now); changed {
 				controls = append(controls, binary.BigEndian.AppendUint16(binary.BigEndian.AppendUint32([]byte{udpReady}, g.local.ref), uint16(size)))
-				u.promoteLocked(g)
+				if size == 0 {
+					u.markDegradedLocked(now)
+				} else {
+					u.promoteLocked(g)
+					if u.limitLocked() > 0 {
+						u.markReadyLocked()
+					}
+				}
+			} else if failed && u.limitLocked() == 0 {
+				u.markDegradedLocked(now)
 			}
 		}
 		limit := u.limitLocked()
 		u.mu.Unlock()
 		if limit > 0 {
-			u.link.reduceNativeUDPLimit(limit)
+			u.link.updateNativeUDPLimit(limit)
 		}
 		for _, body := range controls {
 			if u.link.send(frame{udpChannelFrame, 0, body}) != nil {
@@ -543,33 +656,48 @@ func (g *udpGeneration) rotateSoon(now time.Time) bool {
 	return false
 }
 
-func (g *udpGeneration) tickLocked(now time.Time) (int, bool) {
+// tickLocked drives path validation, QUIC-friendly MTU discovery (56 -> 1240 -> 1400, with 1232 IPv6 fallback),
+// and active keepalive/blackout detection. Returns (newSize, announceReady, initialProbeFailed).
+func (g *udpGeneration) tickLocked(now time.Time) (int, bool, bool) {
 	addr := g.candidate
 	if !addr.IsValid() {
-		return 0, false
+		return 0, false, false
 	}
-	if g.probeSize != 0 && now.Sub(g.probeAt) < 3*time.Second {
-		return 0, false
+	retryWindow := udpActiveProbeRetry
+	if g.localSize < udpBase {
+		retryWindow = udpInitialProbeRetry
+	}
+	if g.probeSize != 0 && now.Sub(g.probeAt) < retryWindow {
+		return 0, false, false
 	}
 	if g.probeCount >= 3 {
 		size := g.probeSize
 		g.probeSize, g.probeCount = 0, 0
-		if size == udpBase && g.localSize != 0 {
+		// Initial 1240-byte QUIC probe failed on a strict 1280-byte IPv6 path: fall back to 1232.
+		if size == udpQUIC && g.localSize < udpBase && !g.quicMTUFallback {
+			g.quicMTUFallback = true
+			g.probePassed = 0
+			// Immediately try udpBase (1232) on the next branch below.
+		} else if size <= udpQUIC && g.localSize != 0 {
+			// Active channel failed keepalive probes -> path blackholed.
 			g.localSize = 0
 			g.probePassed = 0
-			return 0, true
-		}
-		if size > udpBase && g.localSize > udpBase {
-			g.localSize = udpBase
+			return 0, true, true
+		} else if size > udpQUIC && g.localSize > udpQUIC {
+			g.localSize = udpQUIC
 			g.probePassed = 0
-			return g.localSize, true
-		}
-		if g.localSize >= udpBase {
+			return g.localSize, true, false
+		} else if size > udpBase && g.localSize >= udpBase {
+			// Raising MTU failed; keep current confirmed baseline and back off raise attempts.
 			g.probeAt = now
 			g.raiseAfter = now.Add(30 * time.Second)
-			return g.localSize, false
+			return g.localSize, false, false
+		} else {
+			// Path validation (56 B) or baseline (1232 B) failed 3 retries -> degraded.
+			g.probePassed = 0
+			g.probeAt = now
+			return 0, false, true
 		}
-		g.probePassed = 0
 	}
 	size := g.probeSize
 	if size == 0 {
@@ -577,34 +705,39 @@ func (g *udpGeneration) tickLocked(now time.Time) (int, bool) {
 		case !g.pathVerified || g.addr != addr:
 			size = 56
 		case g.probePassed < udpBase:
-			size = udpBase
+			// Probe 1240 B first so QUIC Initial (1200 B payload) is ready in 1 RTT without a 1s stall.
+			if !g.quicMTUFallback && int(g.remote.size) >= udpQUIC {
+				size = udpQUIC
+			} else {
+				size = udpBase
+			}
 		case g.localSize < g.probePassed:
 			g.localSize = g.probePassed
-			return g.localSize, true
-		case g.localSize < int(g.remote.size) && !now.Before(g.raiseAfter) && now.Sub(g.probeAt) >= time.Second:
+			return g.localSize, true, false
+		case g.localSize < int(g.remote.size) && !now.Before(g.raiseAfter) && now.Sub(g.probeAt) >= 100*time.Millisecond:
 			size = int(g.remote.size)
-			if g.localSize < 1240 {
-				size = min(size, 1240)
+			if g.localSize < udpQUIC && !g.quicMTUFallback {
+				size = min(size, udpQUIC)
 			}
-		case now.Sub(g.probeAt) >= 15*time.Second:
+		case now.Sub(g.probeAt) >= udpActiveKeepalive && (g.lastRx.IsZero() || now.Sub(g.lastRx) >= udpActiveKeepalive):
 			size = g.localSize
 		default:
-			return 0, false
+			return 0, false, false
 		}
 	}
 	if size > int(g.remote.size) {
-		return 0, false
+		return 0, false, false
 	}
 	needsBudget := !(g.owner.client && addr == g.owner.expected) && (!g.pathVerified || addr != g.addr)
 	if needsBudget && g.budget < size {
-		return 0, false
+		return 0, false, false
 	}
 	if _, err := rand.Read(g.probeToken[:]); err != nil {
-		return 0, false
+		return 0, false, false
 	}
 	probe, err := nativeUDPProbe(g.probeToken, size)
 	if err != nil {
-		return 0, false
+		return 0, false, false
 	}
 	if needsBudget {
 		g.budget -= size
@@ -612,7 +745,7 @@ func (g *udpGeneration) tickLocked(now time.Time) (int, bool) {
 	g.probeSize, g.probeFrom, g.probeAt = size, addr, now
 	g.probeCount++
 	if g.sendLocked(probe, addr, 0) != nil {
-		return 0, false
+		return 0, false, false
 	}
-	return 0, false
+	return 0, false, false
 }

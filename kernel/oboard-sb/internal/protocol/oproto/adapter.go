@@ -49,6 +49,7 @@ type OutboundOptions struct {
 	MaxLinks            int                                    `json:"max_links,omitempty"`
 	UDPMode             string                                 `json:"udp,omitempty"`
 	UDPPort             uint16                                 `json:"udp_port,omitempty"`
+	QuicMode            string                                 `json:"quic_mode,omitempty"`
 	ShareURI            string                                 `json:"share_uri,omitempty"`
 	CertificateProfiles map[string]protocol.CertificateProfile `json:"certificate_profiles,omitempty"`
 	Transport           string                                 `json:"transport,omitempty"`
@@ -125,6 +126,50 @@ func newInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			listener:  listener.New(listener.Options{Context: ctx, Logger: logger, Network: []string{N.NetworkTCP}, Listen: o.ListenOptions}),
 		}, nil
 	}
+	if o.Transport == "auto" {
+		if o.NativeUDP {
+			return nil, errors.New("OProto transport=auto uses QUIC on UDP and TCP+UoT on TCP; do not set native_udp")
+		}
+		if err := protocol.ValidateShapingConfig(o.Shaping); err != nil {
+			return nil, err
+		}
+		authority, err := protocol.NewManagedAuthority(o.Managed)
+		if err != nil {
+			return nil, err
+		}
+		peers, err := protocol.ParseTCPPeers(o.TCPPeers)
+		if err != nil {
+			return nil, err
+		}
+		tlsConfig, err := o.TLS.Load("")
+		if err != nil {
+			return nil, err
+		}
+		server, err := protocol.NewServer(tlsConfig, o.Peers, func(ctx context.Context, f *protocol.DatagramFlow, r protocol.Request) {
+			metadata := adapter.InboundContext{
+				Inbound: tag, InboundType: Type, InboundDetour: o.Detour,
+				User: r.RouteTag, Destination: M.ParseSocksaddr(r.Target),
+			}
+			router.RoutePacketConnectionEx(context.WithValue(ctx, hopLimitKey{}, r.HopLimit), &packetAdapter{packetFlow: f, PacketConn: bufio.NewPacketConn(f)}, metadata, func(error) { _ = f.Close() })
+		})
+		if err != nil {
+			return nil, err
+		}
+		ctx, cancel := context.WithCancel(ctx)
+		return &in{
+			authority: authority,
+			shaping:   o.Shaping,
+			Adapter:   inbound.NewAdapter(Type, tag),
+			ctx:       ctx,
+			cancel:    cancel,
+			router:    router,
+			logger:    logger,
+			tcpPeers:  peers,
+			server:    server,
+			detour:    o.Detour,
+			listener:  listener.New(listener.Options{Context: ctx, Logger: logger, Network: []string{N.NetworkTCP, N.NetworkUDP}, Listen: o.ListenOptions}),
+		}, nil
+	}
 	if o.Managed != nil || o.Shaping != nil || o.Transport != "" && o.Transport != "quic" {
 		return nil, errors.New("unsupported OProto transport")
 	}
@@ -157,6 +202,63 @@ func (h *in) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		return net.ErrClosed
 	}
 	if h.done != nil {
+		return nil
+	}
+	if h.tcpPeers != nil && h.server != nil {
+		tcpSocket, err := h.listener.ListenTCP()
+		if err != nil {
+			return err
+		}
+		udpSocket, err := h.listener.ListenUDP()
+		if err != nil {
+			_ = h.listener.Close()
+			return err
+		}
+		quicListener, err := h.server.Listen(udpSocket)
+		if err != nil {
+			_ = h.listener.Close()
+			return err
+		}
+		h.done = make(chan struct{})
+		go func() {
+			defer close(h.done)
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				err := protocol.ServeTCPWithOptions(h.ctx, tcpSocket, h.tcpPeers, func(ctx context.Context, s *protocol.TCPFlow, r protocol.Request) {
+					metadata := adapter.InboundContext{
+						Inbound: h.Tag(), InboundType: Type, InboundDetour: h.detour,
+						User:   r.RouteTag,
+						Source: M.SocksaddrFromNet(s.RemoteAddr()), Destination: M.ParseSocksaddr(r.Target),
+					}
+					ctx = context.WithValue(ctx, hopLimitKey{}, r.HopLimit)
+					if s.IsDatagram() {
+						h.router.RoutePacketConnectionEx(ctx, &packetAdapter{packetFlow: s, PacketConn: bufio.NewPacketConn(s)}, metadata, func(error) { _ = s.Close() })
+					} else {
+						h.router.RouteConnectionEx(ctx, s, metadata, func(error) { _ = s.Close() })
+					}
+				}, protocol.TCPServerOptions{Authority: h.authority, Shaping: h.shaping})
+				if h.ctx.Err() == nil {
+					h.logger.Error("OProto auto TCP fallback listener stopped: ", err)
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				err := h.server.Serve(h.ctx, quicListener, func(ctx context.Context, s *protocol.Stream, r protocol.Request) {
+					h.router.RouteConnectionEx(context.WithValue(ctx, hopLimitKey{}, r.HopLimit), s, adapter.InboundContext{
+						Inbound: h.Tag(), InboundType: Type, InboundDetour: h.detour,
+						User:   r.RouteTag,
+						Source: M.SocksaddrFromNet(s.RemoteAddr()), Destination: M.ParseSocksaddr(r.Target),
+					}, func(error) { _ = s.Close() })
+				})
+				if h.ctx.Err() == nil {
+					h.logger.Error("OProto auto QUIC listener stopped: ", err)
+				}
+			}()
+			wg.Wait()
+		}()
+		scope.Add(h.Close)
 		return nil
 	}
 	if h.tcpPeers != nil {
@@ -243,7 +345,9 @@ func (h *in) Close() error {
 
 type out struct {
 	udpDisabled bool
+	quicMode    string
 	tcp         *protocol.TCPClient
+	dual        *protocol.DualClient
 	outbound.Adapter
 	client       *protocol.Client
 	route, grant uint64
@@ -293,6 +397,9 @@ func newOutbound(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag
 	if err != nil {
 		return nil, err
 	}
+	if err := protocol.ValidateQuicMode(o.QuicMode); err != nil {
+		return nil, err
+	}
 	if o.Transport == "tcp" {
 		p, err := protocol.ParsePSKCredential(o.Credential)
 		if err != nil {
@@ -331,11 +438,72 @@ func newOutbound(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag
 			_ = client.Close()
 			return nil, err
 		}
+		if err := client.SetQuicMode(o.QuicMode); err != nil {
+			_ = client.Close()
+			return nil, err
+		}
 		if o.MaxLinks > 0 {
 			client.SetMaxLinks(o.MaxLinks)
 		}
 		client.SetManagedAuthority(authority)
-		return &out{Adapter: outbound.NewAdapterWithDialerOptions(Type, tag, networks, o.DialerOptions), tcp: client, udpDisabled: udpDisabled, route: p.Route, grant: p.Grant}, nil
+		return &out{Adapter: outbound.NewAdapterWithDialerOptions(Type, tag, networks, o.DialerOptions), tcp: client, udpDisabled: udpDisabled, quicMode: o.QuicMode, route: p.Route, grant: p.Grant}, nil
+	}
+	if o.Transport == "auto" {
+		p, err := protocol.ParsePSKCredential(o.Credential)
+		if err != nil {
+			return nil, err
+		}
+		if o.Route != 0 && o.Route != p.Route || o.Grant != 0 && o.Grant != p.Grant {
+			return nil, errors.New("OProto PSK route or grant mismatch")
+		}
+		if o.Mux != "" && o.Mux != "off" && o.Mux != "on" && o.Mux != "auto" {
+			return nil, errors.New("invalid OProto mux mode")
+		}
+		tlsConfig := imported
+		if tlsConfig == nil {
+			tlsConfig, err = o.TLS.Load(o.ServerName)
+			if err != nil {
+				return nil, err
+			}
+		}
+		udpTarget := o.ServerOptions.Build()
+		if o.UDPPort != 0 {
+			udpTarget.Port = o.UDPPort
+		}
+		quicClient, err := protocol.NewClient(tlsConfig, func(ctx context.Context) (net.Conn, error) {
+			return d.DialContext(ctx, N.NetworkUDP, udpTarget)
+		}, protocol.ClientOptions{MuxOff: o.Mux == "off", DisableDatagrams: udpDisabled, HandshakeTimeout: 2 * time.Second})
+		if err != nil {
+			return nil, err
+		}
+		authority, err := protocol.NewManagedAuthority(o.Managed)
+		if err != nil {
+			_ = quicClient.Close()
+			return nil, err
+		}
+		tcpClient := protocol.NewTCPClient(ctx, p, o.Mux == "off", func(ctx context.Context) (net.Conn, error) {
+			return d.DialContext(ctx, N.NetworkTCP, o.ServerOptions.Build())
+		})
+		if err := tcpClient.SetShaping(o.Shaping); err != nil {
+			_ = quicClient.Close()
+			_ = tcpClient.Close()
+			return nil, err
+		}
+		if o.MaxLinks > 0 {
+			tcpClient.SetMaxLinks(o.MaxLinks)
+		}
+		tcpClient.SetManagedAuthority(authority)
+		dual, err := protocol.NewDualClient(quicClient, tcpClient)
+		if err != nil {
+			_ = quicClient.Close()
+			_ = tcpClient.Close()
+			return nil, err
+		}
+		if err := dual.SetQuicMode(o.QuicMode); err != nil {
+			_ = dual.Close()
+			return nil, err
+		}
+		return &out{Adapter: outbound.NewAdapterWithDialerOptions(Type, tag, networks, o.DialerOptions), dual: dual, udpDisabled: udpDisabled, quicMode: o.QuicMode, route: p.Route, grant: p.Grant}, nil
 	}
 	if o.Managed != nil || o.Shaping != nil || o.Transport != "" && o.Transport != "quic" {
 		return nil, errors.New("unsupported OProto transport")
@@ -356,7 +524,7 @@ func newOutbound(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag
 	if err != nil {
 		return nil, err
 	}
-	return &out{Adapter: outbound.NewAdapterWithDialerOptions(Type, tag, networks, o.DialerOptions), client: client, udpDisabled: udpDisabled, route: o.Route, grant: o.Grant}, nil
+	return &out{Adapter: outbound.NewAdapterWithDialerOptions(Type, tag, networks, o.DialerOptions), client: client, udpDisabled: udpDisabled, quicMode: o.QuicMode, route: o.Route, grant: o.Grant}, nil
 }
 
 func (h *out) request(ctx context.Context, destination M.Socksaddr) (protocol.Request, error) {
@@ -371,9 +539,15 @@ func (h *out) request(ctx context.Context, destination M.Socksaddr) (protocol.Re
 }
 
 func (h *out) openPacketFlow(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	if h.quicMode == protocol.QuicModeReject && destination.Port == 443 {
+		return nil, errors.New("OProto QUIC over UDP/443 rejected by policy")
+	}
 	r, err := h.request(ctx, destination)
 	if err != nil {
 		return nil, err
+	}
+	if h.dual != nil {
+		return h.dual.OpenPacket(ctx, r)
 	}
 	if h.tcp != nil {
 		return h.tcp.OpenPacket(ctx, r)
@@ -388,6 +562,9 @@ func (h *out) DialContext(ctx context.Context, network string, destination M.Soc
 	}
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
+		if h.dual != nil {
+			return h.dual.Open(ctx, r)
+		}
 		if h.tcp != nil {
 			return h.tcp.Open(ctx, r)
 		}
@@ -395,6 +572,12 @@ func (h *out) DialContext(ctx context.Context, network string, destination M.Soc
 	case N.NetworkUDP:
 		if h.udpDisabled {
 			return nil, net.UnknownNetworkError(network)
+		}
+		if h.quicMode == protocol.QuicModeReject && destination.Port == 443 {
+			return nil, errors.New("OProto QUIC over UDP/443 rejected by policy")
+		}
+		if h.dual != nil {
+			return h.dual.OpenPacket(ctx, r)
 		}
 		if h.tcp != nil {
 			return h.tcp.OpenPacket(ctx, r)
@@ -740,13 +923,20 @@ func (p *packetAdapter) SetWriteDeadline(t time.Time) error {
 	return p.packetFlow.SetWriteDeadline(t)
 }
 func (h *out) Start(stage adapter.StartStage, _ *adapter.Scope) error {
-	if stage == adapter.StartStateStart && h.tcp != nil {
-		h.tcp.Start()
+	if stage == adapter.StartStateStart {
+		if h.dual != nil {
+			h.dual.Start()
+		} else if h.tcp != nil {
+			h.tcp.Start()
+		}
 	}
 	return nil
 }
 
 func (h *out) Close() error {
+	if h.dual != nil {
+		return h.dual.Close()
+	}
 	if h.tcp != nil {
 		return h.tcp.Close()
 	}

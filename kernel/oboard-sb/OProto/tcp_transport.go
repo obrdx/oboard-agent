@@ -14,6 +14,28 @@ import (
 	"time"
 )
 
+const (
+	QuicModeAllow       = "allow"
+	QuicModeRejectOnUoT = "reject_on_uot"
+	QuicModeReject      = "reject"
+)
+
+var errQUICRejected = errors.New("OProto QUIC over UDP/443 rejected by policy")
+
+func ValidateQuicMode(mode string) error {
+	switch mode {
+	case "", QuicModeAllow, QuicModeRejectOnUoT, QuicModeReject:
+		return nil
+	default:
+		return errors.New("invalid OProto quic_mode")
+	}
+}
+
+func isQUICTarget(target string) bool {
+	_, port, err := net.SplitHostPort(target)
+	return err == nil && port == "443"
+}
+
 type NativeUDPOptions struct {
 	Dial     func(context.Context) (net.Conn, error)
 	Required bool
@@ -23,6 +45,7 @@ type TCPClient struct {
 	authority  *ManagedAuthority
 	shaping    resolvedShaping
 	native     NativeUDPOptions
+	quicMode   string
 	dial       func(context.Context) (net.Conn, error)
 	credential PSKCredential
 	ctx        context.Context
@@ -69,6 +92,33 @@ func (c *TCPClient) SetMaxLinks(n int) {
 	}
 }
 
+// SetQuicMode configures how UDP/443 (QUIC) destinations are handled:
+//   - "" / "allow": allow over native UDP or UoT fallback (default);
+//   - "reject_on_uot": allow over healthy native UDP, reject when degraded to UoT so clients fall back to HTTP/2 over TCP;
+//   - "reject": always reject UDP/443.
+func (c *TCPClient) SetQuicMode(mode string) error {
+	if err := ValidateQuicMode(mode); err != nil {
+		return err
+	}
+	if mode == "" {
+		mode = QuicModeAllow
+	}
+	c.mu.Lock()
+	c.quicMode = mode
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *TCPClient) getQuicMode() string {
+	c.mu.Lock()
+	mode := c.quicMode
+	c.mu.Unlock()
+	if mode == "" {
+		return QuicModeAllow
+	}
+	return mode
+}
+
 func (c *TCPClient) Start() {
 	if c.authority != nil {
 		c.authority.start(c.ctx, c.credential.Handle)
@@ -100,12 +150,22 @@ func (c *TCPClient) OpenPacket(ctx context.Context, r Request) (*TCPFlow, error)
 }
 
 func (c *TCPClient) open(ctx context.Context, r Request, packet bool) (*TCPFlow, error) {
+	if packet {
+		mode := c.getQuicMode()
+		if mode == QuicModeReject && isQUICTarget(r.Target) {
+			return nil, errQUICRejected
+		}
+		if mode == QuicModeRejectOnUoT && c.native.Dial == nil && isQUICTarget(r.Target) {
+			return nil, errQUICRejected
+		}
+	}
 	for attempts := 0; attempts < 4; attempts++ {
 		var request *Request
+		preferUOT := packet && c.native.Dial == nil
 		if !packet {
 			request = &r
 		}
-		link, earlyFlow, err := c.getLink(ctx, request)
+		link, earlyFlow, err := c.getLink(ctx, request, preferUOT)
 		if err != nil {
 			return nil, err
 		}
@@ -114,17 +174,38 @@ func (c *TCPClient) open(ctx context.Context, r Request, packet bool) (*TCPFlow,
 		}
 		var flow *TCPFlow
 		if packet {
-			useNative := false
-			if link.nativeUDP != nil {
-				probe, cancel := context.WithTimeout(ctx, 4*time.Second)
-				err = link.nativeUDP.await(probe)
-				cancel()
-				useNative = err == nil
+			nativeReady := false
+			autoFallback := !c.native.Required
+			if link.nativeUDP != nil && !preferUOT {
+				if c.native.Required {
+					probe, cancel := context.WithTimeout(ctx, 4*time.Second)
+					err = link.nativeUDP.await(probe, false)
+					cancel()
+					nativeReady = err == nil
+				} else {
+					err = link.nativeUDP.await(ctx, true)
+					nativeReady = err == nil
+				}
 			}
-			if c.native.Required && !useNative {
+			if c.native.Required && !nativeReady {
 				return nil, errNativeUDPUnavailable
 			}
-			flow, err = link.openPacket(ctx, r, useNative)
+			if !nativeReady && c.getQuicMode() == QuicModeRejectOnUoT && isQUICTarget(r.Target) {
+				return nil, errQUICRejected
+			}
+			if nativeReady {
+				// Mode 1 (strict native) when Required, or mode 3 (native + seamless UoT fallback) when auto.
+				flow, err = link.openPacket(ctx, r, true, autoFallback)
+			} else {
+				// Isolate UoT onto a dedicated TCP carrier when existing links carry bulk TCP streams.
+				uotLink := link
+				if !c.muxOff && c.maxLinks >= 2 && linkHasActiveStreams(link) {
+					if isolated, _, isoErr := c.getLink(ctx, nil, true); isoErr == nil && isolated != nil {
+						uotLink = isolated
+					}
+				}
+				flow, err = uotLink.openPacket(ctx, r, false, false)
+			}
 		} else {
 			flow, err = link.Open(ctx, r)
 		}
@@ -136,7 +217,18 @@ func (c *TCPClient) open(ctx context.Context, r Request, packet bool) (*TCPFlow,
 	return nil, errTCPLinkCapacity
 }
 
-func (c *TCPClient) getLink(ctx context.Context, request *Request) (*TCPLink, *TCPFlow, error) {
+func linkHasActiveStreams(link *TCPLink) bool {
+	link.mu.Lock()
+	defer link.mu.Unlock()
+	for _, f := range link.flows {
+		if !f.packet && !f.aborted && !f.localFinal && !f.remoteFinal {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *TCPClient) getLink(ctx context.Context, request *Request, preferUOT bool) (*TCPLink, *TCPFlow, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.ctx.Err(); err != nil {
@@ -144,42 +236,104 @@ func (c *TCPClient) getLink(ctx context.Context, request *Request) (*TCPLink, *T
 	}
 	var selected *TCPLink
 	bestLoad := maxFlows + 1
+	bestHasUOT := false
+	bestHasStreams := false
+	var dedicatedUOT *TCPLink
+	dedicatedUOTLoad := maxFlows + 1
+	var fallbackAny *TCPLink
+	fallbackAnyLoad := maxFlows + 1
 	kept := c.links[:0]
 	for _, link := range c.links {
 		link.mu.Lock()
 		closed := link.closed
 		totalFlows := len(link.flows)
 		load := 0
+		streamLoad := 0
+		uotLoad := 0
 		for _, f := range link.flows {
 			if !f.aborted && !f.localFinal && !f.remoteFinal {
 				load++
+				if f.packet && !f.native {
+					uotLoad++
+				} else if !f.packet {
+					streamLoad++
+				}
 			}
 		}
+		isUOTDedicated := link.uotDedicated
 		available := !closed && !link.draining && totalFlows < link.capacity
 		link.mu.Unlock()
 		if closed {
 			continue
 		}
 		kept = append(kept, link)
-		// Prefer the link with the lowest active flow load when multiplexing across the pool.
-		if available && load < bestLoad {
-			selected = link
-			bestLoad = load
+		if !available {
+			continue
+		}
+		if load < fallbackAnyLoad {
+			fallbackAny = link
+			fallbackAnyLoad = load
+		}
+		if preferUOT {
+			if isUOTDedicated && load < dedicatedUOTLoad {
+				dedicatedUOT = link
+				dedicatedUOTLoad = load
+			}
+			if streamLoad == 0 && load < bestLoad {
+				selected = link
+				bestLoad = load
+				bestHasStreams = false
+			}
+		} else {
+			if isUOTDedicated {
+				continue
+			}
+			if load < bestLoad {
+				selected = link
+				bestLoad = load
+				bestHasUOT = uotLoad > 0
+				bestHasStreams = streamLoad > 0
+			}
 		}
 	}
 	clear(c.links[len(kept):])
 	c.links = kept
-	// In auto Mux mode, spread high-concurrency STREAM traffic across the bounded pool
-	// once existing links each carry multiple active flows, reducing head-of-line blocking
-	// and lock contention while keeping sequential and paired flows on a single warm link.
-	if selected != nil && (request == nil || c.muxOff || bestLoad < 2 || len(c.links) >= c.maxLinks) {
-		return selected, nil, nil
-	}
-	if len(c.links) >= c.maxLinks {
-		if selected != nil {
+
+	if preferUOT {
+		if dedicatedUOT != nil {
+			return dedicatedUOT, nil, nil
+		}
+		if selected != nil && !bestHasStreams {
+			if len(c.links) > 1 {
+				selected.mu.Lock()
+				selected.uotDedicated = true
+				selected.mu.Unlock()
+			}
 			return selected, nil, nil
 		}
-		return nil, nil, errors.New("OProto TCP link pool capacity exhausted")
+		if c.muxOff || c.maxLinks < 2 || len(c.links) >= c.maxLinks {
+			if fallbackAny != nil {
+				return fallbackAny, nil, nil
+			}
+		}
+		// Fall through to open a dedicated UoT link isolated from active bulk TCP streams.
+	} else {
+		// Keep bulk TCP streams off a link already carrying active UoT traffic when pool space exists.
+		avoidUOTOverlap := request != nil && bestHasUOT && !c.muxOff && len(c.links) < c.maxLinks
+		// In auto Mux mode, spread high-concurrency STREAM traffic across the bounded pool
+		// once existing links each carry multiple active flows.
+		if selected != nil && !avoidUOTOverlap && (request == nil || c.muxOff || bestLoad < 2 || len(c.links) >= c.maxLinks) {
+			return selected, nil, nil
+		}
+		if len(c.links) >= c.maxLinks {
+			if selected != nil {
+				return selected, nil, nil
+			}
+			if fallbackAny != nil {
+				return fallbackAny, nil, nil
+			}
+			return nil, nil, errors.New("OProto TCP link pool capacity exhausted")
+		}
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -190,7 +344,7 @@ func (c *TCPClient) getLink(ctx context.Context, request *Request) (*TCPLink, *T
 	stop := context.AfterFunc(dialCtx, func() { _ = socket.Close() })
 	var hub *NativeUDPHub
 	var expected netip.AddrPort
-	if c.native.Dial != nil {
+	if c.native.Dial != nil && !preferUOT {
 		udp, udpErr := c.native.Dial(dialCtx)
 		if udpErr == nil {
 			expected, udpErr = netip.ParseAddrPort(udp.RemoteAddr().String())
@@ -257,6 +411,11 @@ func (c *TCPClient) getLink(ctx context.Context, request *Request) (*TCPLink, *T
 	}
 	if err != nil {
 		return nil, nil, err
+	}
+	if preferUOT && !c.muxOff && c.maxLinks >= 2 {
+		link.mu.Lock()
+		link.uotDedicated = true
+		link.mu.Unlock()
 	}
 	c.links = append(c.links, link)
 	return link, flow, nil

@@ -18,12 +18,15 @@ import (
 )
 
 const (
-	datagramFrame       = 7
-	resetFrame          = 9
-	closeFrame          = 11
-	datagramLimitFrame  = 0x15
-	maxDatagramFlows    = 64
-	quicDatagramPayload = 1150
+	datagramFrame             = 7
+	resetFrame                = 9
+	closeFrame                = 11
+	datagramLimitFrame        = 0x15
+	maxDatagramFlows          = 64
+	quicDatagramPayload       = 1350 // Supports 1200-byte RFC 9000 QUIC Initial packets via PMTUD
+	quicDatagramMaxWire       = 1500
+	quicDatagramFallbackMax   = 65507
+	quicDatagramFallbackMagic = byte(datagramFrame)
 )
 
 type DatagramHandler func(context.Context, *DatagramFlow, Request)
@@ -48,18 +51,21 @@ type DatagramFlow struct {
 	readDeadline, writeDeadline pipe.Deadline
 	lastActive                  atomic.Int64
 	limit                       atomic.Uint32
+	allowStreamFallback         bool
 	ready                       atomic.Bool
 	closeOnce, reportOnce       sync.Once
 	reportErr                   error
 	send                        func(frame) error
+	sendFallback                func(frame) error
 	remove                      func()
 	server                      bool
 }
 
-func newDatagramFlow(conn *quic.Conn, id uint32, target string, send func(frame) error, remove func(), server bool) *DatagramFlow {
+func newDatagramFlow(conn *quic.Conn, id uint32, target string, send, sendFallback func(frame) error, allowFallback bool, remove func(), server bool) *DatagramFlow {
 	f := &DatagramFlow{
-		conn: conn, id: id, target: packetAddress(target), receive: make(chan queuedDatagram, 32), done: make(chan struct{}),
-		openResult: make(chan error, 1), readDeadline: pipe.MakeDeadline(), writeDeadline: pipe.MakeDeadline(), send: send, remove: remove, server: server,
+		conn: conn, id: id, target: packetAddress(target), receive: make(chan queuedDatagram, 64), done: make(chan struct{}),
+		openResult: make(chan error, 1), readDeadline: pipe.MakeDeadline(), writeDeadline: pipe.MakeDeadline(),
+		allowStreamFallback: allowFallback, send: send, sendFallback: sendFallback, remove: remove, server: server,
 	}
 	f.lastActive.Store(time.Now().UnixNano())
 	f.limit.Store(quicDatagramPayload)
@@ -84,7 +90,10 @@ func (f *DatagramFlow) ReadFrom(p []byte) (int, net.Addr, error) {
 		case <-f.readDeadline.Wait():
 			return 0, nil, os.ErrDeadlineExceeded
 		case packet := <-f.receive:
-			if time.Since(packet.queued) > 100*time.Millisecond || len(packet.body) > int(f.limit.Load()) {
+			if time.Since(packet.queued) > 250*time.Millisecond {
+				continue
+			}
+			if !f.allowStreamFallback && len(packet.body) > int(f.limit.Load()) {
 				continue
 			}
 			if len(p) < len(packet.body) {
@@ -114,8 +123,19 @@ func (f *DatagramFlow) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if !f.ready.Load() {
 		return 0, errors.New("OProto datagram flow is not ready")
 	}
-	if len(p) > int(f.limit.Load()) {
-		return 0, &quic.DatagramTooLargeError{MaxDatagramPayloadSize: int64(f.limit.Load())}
+	if len(p) > quicDatagramFallbackMax {
+		return 0, &quic.DatagramTooLargeError{MaxDatagramPayloadSize: quicDatagramFallbackMax}
+	}
+	limit := int(f.limit.Load())
+	if len(p) > limit {
+		if f.allowStreamFallback && f.sendFallback != nil {
+			if err := f.sendFallback(frame{datagramFrame, f.id, p}); err != nil {
+				return 0, err
+			}
+			f.lastActive.Store(time.Now().UnixNano())
+			return len(p), nil
+		}
+		return 0, &quic.DatagramTooLargeError{MaxDatagramPayloadSize: int64(limit)}
 	}
 	b := make([]byte, 8+len(p))
 	b[0] = datagramFrame
@@ -124,9 +144,20 @@ func (f *DatagramFlow) WriteTo(p []byte, addr net.Addr) (int, error) {
 	copy(b[8:], p)
 	if err := f.conn.SendDatagram(b); err != nil {
 		var tooLarge *quic.DatagramTooLargeError
-		if errors.As(err, &tooLarge) && tooLarge.MaxDatagramPayloadSize > 8 {
-			f.updateLimit(uint32(tooLarge.MaxDatagramPayloadSize - 8))
-			_ = f.send(frame{datagramLimitFrame, f.id, binary.BigEndian.AppendUint16(nil, uint16(f.limit.Load()))})
+		if errors.As(err, &tooLarge) {
+			if tooLarge.MaxDatagramPayloadSize > 8 {
+				f.updateLimit(uint32(tooLarge.MaxDatagramPayloadSize - 8))
+				_ = f.send(frame{datagramLimitFrame, f.id, binary.BigEndian.AppendUint16(nil, uint16(f.limit.Load()))})
+			}
+			// Seamlessly carry oversized packets (such as 1200-byte inner QUIC Initials before PMTUD)
+			// over the dedicated unidirectional fallback stream without blocking control frames.
+			if f.allowStreamFallback && f.sendFallback != nil {
+				if fbErr := f.sendFallback(frame{datagramFrame, f.id, p}); fbErr != nil {
+					return 0, fbErr
+				}
+				f.lastActive.Store(time.Now().UnixNano())
+				return len(p), nil
+			}
 		}
 		return 0, err
 	}
@@ -173,6 +204,16 @@ func (f *DatagramFlow) PacketConnHandshakeSuccess(downstream net.PacketConn) err
 	if next, ok := downstream.(*DatagramFlow); ok {
 		f.updateLimit(next.limit.Load())
 	}
+	if next, ok := downstream.(*TCPFlow); ok && next.packet {
+		next.link.mu.Lock()
+		nextLimit := uint32(next.packetLimit)
+		strict := next.native && !next.allowFallback
+		next.link.mu.Unlock()
+		if strict && nextLimit > 0 {
+			f.updateLimit(nextLimit)
+			f.allowStreamFallback = false
+		}
+	}
 	f.reportOnce.Do(func() {
 		f.ready.Store(true)
 		f.reportErr = f.send(frame{openOK, f.id, binary.BigEndian.AppendUint16(nil, uint16(f.limit.Load()))})
@@ -195,8 +236,39 @@ func (f *DatagramFlow) HandshakeFailure(error) error {
 }
 
 type datagramSet struct {
-	mu    sync.Mutex
-	flows map[uint32]*DatagramFlow
+	mu            sync.Mutex
+	flows         map[uint32]*DatagramFlow
+	allowFallback bool
+	fallbackMu    sync.Mutex
+	fallbackConn  *quic.Conn
+	fallbackTx    *quic.SendStream
+}
+
+func (d *datagramSet) sendFallbackFrame(conn *quic.Conn, f frame) error {
+	d.fallbackMu.Lock()
+	defer d.fallbackMu.Unlock()
+	if d.fallbackTx == nil || d.fallbackConn != conn {
+		stream, err := conn.OpenUniStream()
+		if err != nil {
+			return err
+		}
+		_ = stream.SetWriteDeadline(time.Now().Add(timeout))
+		if err := writeAll(stream, []byte{quicDatagramFallbackMagic}); err != nil {
+			stream.CancelWrite(1)
+			return err
+		}
+		_ = stream.SetWriteDeadline(time.Time{})
+		d.fallbackConn = conn
+		d.fallbackTx = stream
+	}
+	_ = d.fallbackTx.SetWriteDeadline(time.Now().Add(timeout))
+	err := writeFrame(d.fallbackTx, f)
+	_ = d.fallbackTx.SetWriteDeadline(time.Time{})
+	if err != nil {
+		d.fallbackTx.CancelWrite(1)
+		d.fallbackTx = nil
+	}
+	return err
 }
 
 func (d *datagramSet) add(conn *quic.Conn, id uint32, target string, send func(frame) error, server bool, capacity int) *DatagramFlow {
@@ -208,7 +280,11 @@ func (d *datagramSet) add(conn *quic.Conn, id uint32, target string, send func(f
 	if d.flows == nil {
 		d.flows = make(map[uint32]*DatagramFlow)
 	}
-	f := newDatagramFlow(conn, id, target, send, func() { d.mu.Lock(); delete(d.flows, id); d.mu.Unlock() }, server)
+	var fb func(frame) error
+	if d.allowFallback {
+		fb = func(f frame) error { return d.sendFallbackFrame(conn, f) }
+	}
+	f := newDatagramFlow(conn, id, target, send, fb, d.allowFallback, func() { d.mu.Lock(); delete(d.flows, id); d.mu.Unlock() }, server)
 	d.flows[id] = f
 	return f
 }
@@ -217,6 +293,26 @@ func (d *datagramSet) get(id uint32) *DatagramFlow {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.flows[id]
+}
+
+func (d *datagramSet) deliver(id uint32, body []byte, fromStream bool) {
+	f := d.get(id)
+	if f == nil || !f.ready.Load() {
+		return
+	}
+	if fromStream {
+		if !f.allowStreamFallback || len(body) > quicDatagramFallbackMax {
+			return
+		}
+	} else if len(body) > quicDatagramMaxWire {
+		return
+	}
+	select {
+	case <-f.done:
+	case f.receive <- queuedDatagram{body, time.Now()}:
+		f.lastActive.Store(time.Now().UnixNano())
+	default:
+	}
 }
 
 func (d *datagramSet) receive(ctx context.Context, conn *quic.Conn) {
@@ -228,16 +324,36 @@ func (d *datagramSet) receive(ctx context.Context, conn *quic.Conn) {
 		if len(b) < 8 || b[0] != datagramFrame || b[1] != 0 || int(binary.BigEndian.Uint16(b[6:])) != len(b)-8 {
 			continue
 		}
-		f := d.get(binary.BigEndian.Uint32(b[2:]))
-		if f == nil || !f.ready.Load() || len(b)-8 > int(f.limit.Load()) {
-			continue
+		d.deliver(binary.BigEndian.Uint32(b[2:]), b[8:], false)
+	}
+}
+
+// receiveUni accepts unidirectional fallback streams carrying oversized UDP datagrams that
+// exceed the active QUIC path MTU (for example 1200+ B inner QUIC Initial packets or large DNS replies).
+func (d *datagramSet) receiveUni(ctx context.Context, conn *quic.Conn) {
+	for {
+		stream, err := conn.AcceptUniStream(ctx)
+		if err != nil {
+			return
 		}
-		select {
-		case <-f.done:
-		case f.receive <- queuedDatagram{b[8:], time.Now()}:
-			f.lastActive.Store(time.Now().UnixNano())
-		default:
-		}
+		go func(s *quic.ReceiveStream) {
+			var magic [1]byte
+			if _, err := io.ReadFull(s, magic[:]); err != nil || magic[0] != quicDatagramFallbackMagic {
+				s.CancelRead(1)
+				return
+			}
+			for {
+				f, err := readFrame(s)
+				if err != nil {
+					return
+				}
+				if f.kind != datagramFrame || f.id == 0 {
+					s.CancelRead(1)
+					return
+				}
+				d.deliver(f.id, f.body, true)
+			}
+		}(stream)
 	}
 }
 
