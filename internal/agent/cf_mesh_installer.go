@@ -97,6 +97,7 @@ ProtectHome=true
 ProtectSystem=false
 RuntimeDirectory=oboard-cf-mesh-installer
 RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 TimeoutStartSec=300
 StandardOutput=append:/var/log/oboard-cf-mesh-installer.log
 StandardError=append:/var/log/oboard-cf-mesh-installer.log
@@ -173,10 +174,15 @@ func SetupCFMeshInstallerService(ctx context.Context, agentBinaryPath string) er
 	if out, err := exec.CommandContext(ctx, "systemctl", "daemon-reload").CombinedOutput(); err != nil {
 		return fmt.Errorf("systemctl daemon-reload: %v (%s)", err, boundedCFMeshError(string(out)))
 	}
-	// Stop any running idle installer instance so the next request spawns with the updated binary/unit.
+	// Stop any running idle installer instance so the next request spawns with the updated binary/unit,
+	// then enable and restart the socket unit so systemd always recreates /run/oboard-cf-mesh-installer/installer.sock
+	// even if a previous service exit removed the runtime directory while the socket remained active.
 	_ = exec.CommandContext(ctx, "systemctl", "stop", CFMeshInstallerServiceUnit).Run()
-	if out, err := exec.CommandContext(ctx, "systemctl", "enable", "--now", CFMeshInstallerSocketUnit).CombinedOutput(); err != nil {
-		return fmt.Errorf("systemctl enable --now %s: %v (%s)", CFMeshInstallerSocketUnit, err, boundedCFMeshError(string(out)))
+	if out, err := exec.CommandContext(ctx, "systemctl", "enable", CFMeshInstallerSocketUnit).CombinedOutput(); err != nil {
+		return fmt.Errorf("systemctl enable %s: %v (%s)", CFMeshInstallerSocketUnit, err, boundedCFMeshError(string(out)))
+	}
+	if out, err := exec.CommandContext(ctx, "systemctl", "restart", CFMeshInstallerSocketUnit).CombinedOutput(); err != nil {
+		return fmt.Errorf("systemctl restart %s: %v (%s)", CFMeshInstallerSocketUnit, err, boundedCFMeshError(string(out)))
 	}
 	// Verify interface version via the live socket.
 	var lastErr error
@@ -509,6 +515,11 @@ func ServeCFMeshInstaller(ctx context.Context, r *Runner, socketPath string, idl
 	ln, err := cfMeshSystemdSocketListener()
 	if err != nil {
 		return err
+	}
+	if ln != nil {
+		if ul, ok := ln.(*net.UnixListener); ok {
+			ul.SetUnlinkOnClose(false)
+		}
 	}
 	cleanupSocket := false
 	if ln == nil {

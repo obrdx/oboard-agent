@@ -1156,7 +1156,7 @@ func TestCFMeshInstallerContractCoalescingAndAptErrorClassification(t *testing.T
 			t.Fatalf("unexpected socket unit:\n%s", sockUnit)
 		}
 		svcUnit := RenderCFMeshInstallerServiceUnit("/usr/local/bin/oboard-agent")
-		if !strings.Contains(svcUnit, "UMask=0022") || !strings.Contains(svcUnit, "NoNewPrivileges=false") || !strings.Contains(svcUnit, "RestrictSUIDSGID=false") || !strings.Contains(svcUnit, "ExecStart=/usr/local/bin/oboard-agent -cf-mesh-installer-serve") {
+		if !strings.Contains(svcUnit, "UMask=0022") || !strings.Contains(svcUnit, "NoNewPrivileges=false") || !strings.Contains(svcUnit, "RestrictSUIDSGID=false") || !strings.Contains(svcUnit, "RuntimeDirectoryPreserve=yes") || !strings.Contains(svcUnit, "ExecStart=/usr/local/bin/oboard-agent -cf-mesh-installer-serve") {
 			t.Fatalf("unexpected service unit:\n%s", svcUnit)
 		}
 	})
