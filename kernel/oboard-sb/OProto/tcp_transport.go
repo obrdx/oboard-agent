@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -42,27 +43,29 @@ type NativeUDPOptions struct {
 }
 
 const (
-	defaultTCPMaxLinks = 8
-	maxTCPMaxLinks     = 32
-	maxServerTCPLinks  = 1024
+	defaultTCPMaxLinks                = 8
+	maxTCPMaxLinks                    = 32
+	maxServerTCPLinks                 = 1024
+	downstreamUDPUnsupportedCooldown  = 30 * time.Second
 )
 
 // OutboundSnapshot reports live OProto outbound transport, pool, UDP health, and shaping diagnostics.
 type OutboundSnapshot struct {
-	Tag            string    `json:"tag,omitempty"`
-	Transport      string    `json:"transport"`
-	ActiveTransport string   `json:"active_transport"`
-	UDPMode        string    `json:"udp_mode,omitempty"`
-	QuicMode       string    `json:"quic_mode,omitempty"`
-	MaxLinks       int       `json:"max_links"`
-	ActiveLinks    int       `json:"active_links"`
-	DrainingLinks  int       `json:"draining_links"`
-	DialingLinks   int       `json:"dialing_links"`
-	ActiveFlows    int       `json:"active_flows"`
-	ActiveUDPFlows int       `json:"active_udp_flows"`
-	NativeUDPState string    `json:"native_udp_state,omitempty"`
-	NativeUDPMTU   int       `json:"native_udp_mtu,omitempty"`
-	Stats          LinkStats `json:"stats"`
+	Tag                      string    `json:"tag,omitempty"`
+	Transport                string    `json:"transport"`
+	ActiveTransport          string    `json:"active_transport"`
+	UDPMode                  string    `json:"udp_mode,omitempty"`
+	QuicMode                 string    `json:"quic_mode,omitempty"`
+	MaxLinks                 int       `json:"max_links"`
+	ActiveLinks              int       `json:"active_links"`
+	DrainingLinks            int       `json:"draining_links"`
+	DialingLinks             int       `json:"dialing_links"`
+	ActiveFlows              int       `json:"active_flows"`
+	ActiveUDPFlows           int       `json:"active_udp_flows"`
+	NativeUDPState           string    `json:"native_udp_state,omitempty"`
+	NativeUDPMTU             int       `json:"native_udp_mtu,omitempty"`
+	DownstreamUDPUnsupported bool      `json:"downstream_udp_unsupported,omitempty"`
+	Stats                    LinkStats `json:"stats"`
 }
 
 // InboundSnapshot reports live OProto inbound peer and connection diagnostics.
@@ -89,8 +92,9 @@ type TCPClient struct {
 	links      []*TCPLink
 	dialing    int
 	dialDone   chan struct{}
-	muxOff     bool
-	maxLinks   int
+	muxOff                        bool
+	maxLinks                      int
+	downstreamUDPUnsupportedUntil atomic.Int64
 }
 
 func NewTCPClient(ctx context.Context, p PSKCredential, muxOff bool, dial func(context.Context) (net.Conn, error), native ...NativeUDPOptions) *TCPClient {
@@ -192,6 +196,9 @@ func (c *TCPClient) OpenPacket(ctx context.Context, r Request) (*TCPFlow, error)
 
 func (c *TCPClient) open(ctx context.Context, r Request, packet bool) (*TCPFlow, error) {
 	if packet {
+		if until := c.downstreamUDPUnsupportedUntil.Load(); until > 0 && time.Now().UnixNano() < until {
+			return nil, ErrDownstreamUDPUnsupported
+		}
 		mode := c.getQuicMode()
 		if mode == QuicModeReject && isQUICTarget(r.Target) {
 			return nil, errQUICRejected
@@ -221,7 +228,14 @@ func (c *TCPClient) open(ctx context.Context, r Request, packet bool) (*TCPFlow,
 					if ok {
 						return earlyFlow, nil
 					}
+					link.mu.Lock()
+					code := earlyFlow.openErrCode
+					link.mu.Unlock()
 					_ = earlyFlow.Close()
+					if code == openErrUDPUnsupported {
+						c.downstreamUDPUnsupportedUntil.Store(time.Now().Add(downstreamUDPUnsupportedCooldown).UnixNano())
+						return nil, ErrDownstreamUDPUnsupported
+					}
 					return nil, errors.New("OProto UoT open rejected")
 				case <-link.closeCh:
 					_ = earlyFlow.Close()
@@ -266,6 +280,9 @@ func (c *TCPClient) open(ctx context.Context, r Request, packet bool) (*TCPFlow,
 					}
 				}
 				flow, err = uotLink.openPacket(ctx, r, false, false)
+			}
+			if errors.Is(err, ErrDownstreamUDPUnsupported) {
+				c.downstreamUDPUnsupportedUntil.Store(time.Now().Add(downstreamUDPUnsupportedCooldown).UnixNano())
 			}
 		} else {
 			flow, err = link.Open(ctx, r)
@@ -597,6 +614,7 @@ func (c *TCPClient) CloseIdleConnections() {
 
 // Reset marks all active links draining and closes idle links (e.g. on network interface change).
 func (c *TCPClient) Reset() {
+	c.downstreamUDPUnsupportedUntil.Store(0)
 	var toDrain []*TCPLink
 	c.mu.Lock()
 	toDrain = append(toDrain, c.links...)
@@ -621,11 +639,12 @@ func (c *TCPClient) Snapshot() OutboundSnapshot {
 	c.mu.Lock()
 	links := append([]*TCPLink(nil), c.links...)
 	snap := OutboundSnapshot{
-		Transport:       "tcp",
-		ActiveTransport: "tcp",
-		QuicMode:        c.quicMode,
-		MaxLinks:        c.maxLinks,
-		DialingLinks:    c.dialing,
+		Transport:                "tcp",
+		ActiveTransport:          "tcp",
+		QuicMode:                 c.quicMode,
+		MaxLinks:                 c.maxLinks,
+		DialingLinks:             c.dialing,
+		DownstreamUDPUnsupported: time.Now().UnixNano() < c.downstreamUDPUnsupportedUntil.Load(),
 	}
 	if c.native.Dial == nil {
 		snap.UDPMode = "uot"

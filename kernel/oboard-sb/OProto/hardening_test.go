@@ -5,6 +5,7 @@ package oproto
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -704,4 +705,105 @@ func TestCold0RTTFullConeUDPPacketSession(t *testing.T) {
 	}
 	_ = l.Close()
 	wg.Wait()
+}
+
+func TestOProtoDownstreamUDPUnsupportedFastRejectKeepsTCPHealthy(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p := PSKCredential{
+		Handle:   [8]byte{9, 1, 9, 7},
+		Key:      [16]byte{1, 9, 7, 1, 9, 7},
+		ClientID: [16]byte{1},
+		ServerID: [16]byte{2},
+		Route:    197,
+		Grant:    197,
+	}
+	peers, err := ParseTCPPeers([]TCPPeerConfig{{
+		Credential:   EncodePSKCredential(p),
+		Targets:      []string{"*:*"},
+		AllowPrivate: true,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var serverUDPOpens atomic.Int32
+	go func() {
+		_ = ServeTCP(ctx, ln, peers, func(fctx context.Context, f *TCPFlow, r Request) {
+			defer f.Close()
+			if f.IsDatagram() {
+				serverUDPOpens.Add(1)
+				// Simulate APOL FxxkClient SOCKS5 rejecting UDP ASSOCIATE with code=7.
+				_ = f.HandshakeFailure(errors.New("socks5: request rejected, code=7"))
+				return
+			}
+			if f.ConnHandshakeSuccess(nil) != nil {
+				return
+			}
+			_, _ = io.Copy(f, f)
+		})
+	}()
+
+	client := NewTCPClient(ctx, p, false, func(dctx context.Context) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(dctx, "tcp", ln.Addr().String())
+	})
+	defer client.Close()
+
+	// Warm TCP stream stays open across UDP rejections.
+	stream, err := client.Open(ctx, Request{Route: p.Route, Grant: p.Grant, HopLimit: 8, Target: "1.1.1.1:443"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	if _, err := stream.Write([]byte("before")); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 6)
+	if _, err := io.ReadFull(stream, got); err != nil || string(got) != "before" {
+		t.Fatalf("tcp before = %q err=%v", got, err)
+	}
+
+	// First UDP open hits server once and receives openErrUDPUnsupported (code 8);
+	// subsequent 20 UDP/QUIC opens must fast-reject locally in 0 ms without hitting server again.
+	for i := 0; i < 20; i++ {
+		start := time.Now()
+		_, uerr := client.OpenPacket(ctx, Request{Route: p.Route, Grant: p.Grant, HopLimit: 8, Target: "1.1.1.1:443", PacketAddr: true})
+		if !errors.Is(uerr, ErrDownstreamUDPUnsupported) {
+			t.Fatalf("udp attempt %d: want ErrDownstreamUDPUnsupported, got %v", i, uerr)
+		}
+		if i > 0 && time.Since(start) > 10*time.Millisecond {
+			t.Fatalf("udp attempt %d was not fast-rejected: took %v", i, time.Since(start))
+		}
+	}
+	if n := serverUDPOpens.Load(); n != 1 {
+		t.Fatalf("server received %d UDP opens, want exactly 1", n)
+	}
+	if !client.Snapshot().DownstreamUDPUnsupported {
+		t.Fatal("expected Snapshot().DownstreamUDPUnsupported == true")
+	}
+
+	// Existing TCP stream AND a fresh TCP stream continue working normally.
+	if _, err := stream.Write([]byte("after!")); err != nil {
+		t.Fatalf("tcp write after UDP code=7 failed: %v", err)
+	}
+	if _, err := io.ReadFull(stream, got); err != nil || string(got) != "after!" {
+		t.Fatalf("tcp after = %q err=%v", got, err)
+	}
+	stream2, err := client.Open(ctx, Request{Route: p.Route, Grant: p.Grant, HopLimit: 8, Target: "1.1.1.1:80"})
+	if err != nil {
+		t.Fatalf("second tcp open failed: %v", err)
+	}
+	defer stream2.Close()
+	if _, err := stream2.Write([]byte("second")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(stream2, got); err != nil || string(got) != "second" {
+		t.Fatalf("tcp second = %q err=%v", got, err)
+	}
 }

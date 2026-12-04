@@ -134,6 +134,7 @@ type TCPFlow struct {
 	recvWindow                         uint64
 	localFinal, remoteFinal, aborted   bool
 	openResult                         chan bool
+	openErrCode                        uint16
 	reportOnce                         sync.Once
 	reportErr                          error
 }
@@ -905,7 +906,13 @@ func (l *TCPLink) openPacket(ctx context.Context, r Request, native, allowFallba
 		if ok {
 			return f, nil
 		}
+		l.mu.Lock()
+		code := f.openErrCode
+		l.mu.Unlock()
 		_ = f.Close()
+		if code == openErrUDPUnsupported {
+			return nil, ErrDownstreamUDPUnsupported
+		}
 		return nil, errors.New("OProto UoT open rejected")
 	case <-l.closeCh:
 		_ = f.Close()
@@ -1136,10 +1143,9 @@ func (l *TCPLink) handleDataBuffer(flowID uint32, b *buf.Buffer) bool {
 }
 
 func (l *TCPLink) handleOpen(ctx context.Context, f frame) bool {
-	if l.handler == nil || f.id <= l.last || f.id%2 != 1 {
+	if l.handler == nil || f.id%2 != 1 {
 		return false
 	}
-	l.last = f.id
 	r, initial, err := parseNativeOpen(f.body)
 	if err != nil {
 		return false
@@ -1148,6 +1154,11 @@ func (l *TCPLink) handleOpen(ctx context.Context, f frame) bool {
 	isNative := isPacket && (f.body[17] == 1 || f.body[17] == 3)
 	allowFallback := isPacket && f.body[17] == 3
 	l.mu.Lock()
+	if f.id <= l.last {
+		l.mu.Unlock()
+		return false
+	}
+	l.last = f.id
 	// Reserve bounded terminal state even for denied requests; optimistic DATA may already be in flight.
 	if len(l.flows) >= maxFlows*2 {
 		l.mu.Unlock()
@@ -1293,6 +1304,7 @@ func (l *TCPLink) handleFlowFrame(f frame) bool {
 					l.mu.Unlock()
 					return false
 				}
+				s.openErrCode = binary.BigEndian.Uint16(f.body[:2])
 				s.responded = true
 				close(s.resultDone)
 				select {
@@ -1303,7 +1315,7 @@ func (l *TCPLink) handleFlowFrame(f frame) bool {
 			s.discardLocked()
 			s.signalWriteLocked()
 			linkCredit = l.renewLinkLocked()
-			if f.kind == closeFrame {
+			if f.kind == closeFrame || s.packet {
 				go s.finish(closeFrame, 0)
 			} else {
 				go s.finish(resetFrame, 0xf)
@@ -2298,8 +2310,12 @@ func (f *TCPFlow) ConnHandshakeSuccess(remote net.Conn) error {
 	return f.reportErr
 }
 
-func (f *TCPFlow) HandshakeFailure(error) error {
-	f.reportOnce.Do(func() { f.reportErr = f.finish(openErr, 7) })
+func (f *TCPFlow) HandshakeFailure(err error) error {
+	code := openErrGeneric
+	if f.packet && isUDPUnsupportedError(err) {
+		code = openErrUDPUnsupported
+	}
+	f.reportOnce.Do(func() { f.reportErr = f.finish(openErr, code) })
 	return f.reportErr
 }
 

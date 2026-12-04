@@ -314,12 +314,16 @@ func (f *DatagramFlow) PacketConnHandshakeSuccess(downstream net.PacketConn) err
 	return f.reportErr
 }
 
-func (f *DatagramFlow) HandshakeFailure(error) error {
+func (f *DatagramFlow) HandshakeFailure(err error) error {
 	if !f.server {
 		return nil
 	}
+	code := openErrGeneric
+	if isUDPUnsupportedError(err) {
+		code = openErrUDPUnsupported
+	}
 	f.reportOnce.Do(func() {
-		f.reportErr = f.send(frame{openErr, f.id, binary.BigEndian.AppendUint64([]byte{0, 7}, 0)})
+		f.reportErr = f.send(frame{openErr, f.id, binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint16(nil, code), 0)})
 		_ = f.finish(false)
 	})
 	return f.reportErr

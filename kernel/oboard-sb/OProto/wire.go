@@ -22,9 +22,37 @@ const (
 	pongFrame          = 0x11
 	goAway             = 0x12
 	paddingFrame       = 0x14
-	maxFlows           = 256
-	openFlagPacketAddr = 0x01
+	maxFlows              = 256
+	openFlagPacketAddr    = 0x01
+	openErrGeneric        = uint16(7)
+	openErrUDPUnsupported = uint16(8)
 )
+
+// ErrDownstreamUDPUnsupported is returned when the OProto receiver's downstream
+// exit deterministically rejects UDP (for example a TCP-only SOCKS5 proxy
+// returning RFC 1928 code=7 or an HTTP CONNECT proxy).
+var ErrDownstreamUDPUnsupported = errors.New("OProto downstream does not support UDP")
+
+func isUDPUnsupportedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrDownstreamUDPUnsupported) || errors.Is(err, errors.ErrUnsupported) {
+		return true
+	}
+	var unk net.UnknownNetworkError
+	if errors.As(err, &unk) && strings.Contains(strings.ToLower(string(unk)), "udp") {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "code=7") ||
+		strings.Contains(msg, "command not supported") ||
+		strings.Contains(msg, "does not support udp") ||
+		strings.Contains(msg, "udp not supported") ||
+		strings.Contains(msg, "udp is not supported") ||
+		strings.Contains(msg, "udp disabled") ||
+		strings.Contains(msg, "unknown network udp")
+}
 
 func goAwayBody(code uint16, lastID uint32) []byte {
 	var b [6]byte

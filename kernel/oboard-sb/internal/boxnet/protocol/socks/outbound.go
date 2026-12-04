@@ -5,7 +5,12 @@ package socks
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
+	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/boxnet/common/dialer"
 	"github.com/sagernet/sing-box/adapter"
@@ -40,13 +45,23 @@ func RegisterOutbound(registry *outbound.Registry) {
 
 var _ adapter.Outbound = (*Outbound)(nil)
 
+// ErrUDPUnsupported indicates that the configured SOCKS outbound does not
+// support UDP (either restricted via network=tcp, SOCKS4/4a, or the upstream
+// proxy deterministically rejected UDP ASSOCIATE with RFC 1928 code=7).
+var ErrUDPUnsupported = errors.New("socks5: upstream does not support UDP ASSOCIATE")
+
+const socksUDPUnsupportedCooldown = 60 * time.Second
+
 type Outbound struct {
 	outbound.Adapter
-	dnsRouter adapter.DNSRouter
-	logger    logger.ContextLogger
-	client    *socks.Client
-	resolve   bool
-	uotClient *uot.Client
+	dnsRouter       adapter.DNSRouter
+	logger          logger.ContextLogger
+	client          *socks.Client
+	resolve         bool
+	uotClient       *uot.Client
+	udpEnabled      bool
+	udpBlockedUntil atomic.Int64
+	udpWarnedAt     atomic.Int64
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options OutboundOptions) (adapter.Outbound, error) {
@@ -73,12 +88,15 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err != nil {
 		return nil, err
 	}
+	networks := options.Network.Build()
+	udpEnabled := common.Contains(networks, N.NetworkUDP) && version == socks.Version5
 	outbound := &Outbound{
-		Adapter:   outbound.NewAdapterWithDialerOptions(C.TypeSOCKS, tag, options.Network.Build(), options.DialerOptions),
-		dnsRouter: service.FromContext[adapter.DNSRouter](ctx),
-		logger:    logger,
-		client:    socks.NewClient(outboundDialer, options.ServerOptions.Build(), version, options.Username, options.Password),
-		resolve:   resolve,
+		Adapter:    outbound.NewAdapterWithDialerOptions(C.TypeSOCKS, tag, networks, options.DialerOptions),
+		dnsRouter:  service.FromContext[adapter.DNSRouter](ctx),
+		logger:     logger,
+		client:     socks.NewClient(outboundDialer, options.ServerOptions.Build(), version, options.Username, options.Password),
+		resolve:    resolve,
+		udpEnabled: udpEnabled,
 	}
 	uotOptions := common.PtrValueOrDefault(options.UDPOverTCP)
 	if uotOptions.Enabled {
@@ -86,8 +104,41 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 			Dialer:  outbound.client,
 			Version: uotOptions.Version,
 		}
+		outbound.udpEnabled = common.Contains(networks, N.NetworkUDP)
 	}
 	return outbound, nil
+}
+
+func (h *Outbound) checkUDPAllowed() error {
+	if !h.udpEnabled {
+		return ErrUDPUnsupported
+	}
+	if h.uotClient == nil {
+		if until := h.udpBlockedUntil.Load(); until > 0 && time.Now().UnixNano() < until {
+			return ErrUDPUnsupported
+		}
+	}
+	return nil
+}
+
+func isSocks5CommandNotSupported(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "code=7") || strings.Contains(msg, "command not supported")
+}
+
+func (h *Outbound) noteUDPError(ctx context.Context, err error) error {
+	if err == nil || h.uotClient != nil || !isSocks5CommandNotSupported(err) {
+		return err
+	}
+	now := time.Now().UnixNano()
+	h.udpBlockedUntil.Store(now + int64(socksUDPUnsupportedCooldown))
+	if prev := h.udpWarnedAt.Load(); now-prev >= int64(socksUDPUnsupportedCooldown) && h.udpWarnedAt.CompareAndSwap(prev, now) {
+		h.logger.WarnContext(ctx, "socks5 upstream rejected UDP ASSOCIATE (code=7); fast-rejecting UDP for ", socksUDPUnsupportedCooldown)
+	}
+	return fmt.Errorf("%w: %v", ErrUDPUnsupported, err)
 }
 
 func (h *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -98,6 +149,9 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 	case N.NetworkTCP:
 		h.logger.InfoContext(ctx, "outbound connection to ", destination)
 	case N.NetworkUDP:
+		if err := h.checkUDPAllowed(); err != nil {
+			return nil, err
+		}
 		if h.uotClient != nil {
 			h.logger.InfoContext(ctx, "outbound UoT connect packet connection to ", destination)
 			if h.resolve && destination.IsDomain() {
@@ -118,15 +172,26 @@ func (h *Outbound) DialContext(ctx context.Context, network string, destination 
 		if err != nil {
 			return nil, err
 		}
-		return N.DialSerial(ctx, h.client, network, destination, destinationAddresses)
+		conn, err := N.DialSerial(ctx, h.client, network, destination, destinationAddresses)
+		if N.NetworkName(network) == N.NetworkUDP {
+			return conn, h.noteUDPError(ctx, err)
+		}
+		return conn, err
 	}
-	return h.client.DialContext(ctx, network, destination)
+	conn, err := h.client.DialContext(ctx, network, destination)
+	if N.NetworkName(network) == N.NetworkUDP {
+		return conn, h.noteUDPError(ctx, err)
+	}
+	return conn, err
 }
 
 func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
 	ctx, metadata := adapter.ExtendContext(ctx)
 	metadata.Outbound = h.Tag()
 	metadata.Destination = destination
+	if err := h.checkUDPAllowed(); err != nil {
+		return nil, err
+	}
 	if h.uotClient != nil {
 		h.logger.InfoContext(ctx, "outbound UoT packet connection to ", destination)
 		if h.resolve {
@@ -157,19 +222,23 @@ func (h *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 			}
 			packetConn, _, err := N.ListenSerial(ctx, h.client, destination, destinationAddresses)
 			if err != nil {
-				return nil, err
+				return nil, h.noteUDPError(ctx, err)
 			}
 			return newResolvePacketConn(ctx, h.dnsRouter, packetConn), nil
 		}
 		h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
 		packetConn, err := h.client.ListenPacket(ctx, destination)
 		if err != nil {
-			return nil, err
+			return nil, h.noteUDPError(ctx, err)
 		}
 		return newResolvePacketConn(ctx, h.dnsRouter, packetConn), nil
 	}
 	h.logger.InfoContext(ctx, "outbound packet connection to ", destination)
-	return h.client.ListenPacket(ctx, destination)
+	packetConn, err := h.client.ListenPacket(ctx, destination)
+	if err != nil {
+		return nil, h.noteUDPError(ctx, err)
+	}
+	return packetConn, nil
 }
 
 type resolvePacketConn struct {
