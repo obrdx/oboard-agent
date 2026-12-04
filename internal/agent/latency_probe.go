@@ -259,6 +259,13 @@ func validCustomProbeHostname(host string) bool {
 }
 
 func icmpProbeSamplesContext(ctx context.Context, host string, _ int, count int, interval, timeout time.Duration) ([]int64, []string) {
+	return icmpProbeSamplesWithWarmup(ctx, host, count, 0, interval, timeout)
+}
+
+func icmpProbeSamplesWithWarmup(ctx context.Context, host string, count, warmup int, interval, timeout time.Duration) ([]int64, []string) {
+	if warmup < 0 {
+		warmup = 0
+	}
 	target, err := resolveLatencyProbeIP(ctx, host)
 	if err != nil {
 		return nil, []string{latencyProbeResolveFailure(ctx, err)}
@@ -282,16 +289,22 @@ func icmpProbeSamplesContext(ctx context.Context, host string, _ int, count int,
 	id := int((uint32(os.Getpid()) + latencyProbeSequence.Add(1)) & 0xffff)
 	latencies := make([]int64, 0, count)
 	failures := make([]string, 0, count)
-	for i := 0; i < count; i++ {
+	totalAttempts := count + warmup
+	for i := 0; i < totalAttempts; i++ {
+		isWarmup := i < warmup
 		if ctx.Err() != nil {
-			failures = append(failures, "测试已取消")
+			if !isWarmup {
+				failures = append(failures, "测试已取消")
+			}
 			break
 		}
 		sequence := int(latencyProbeSequence.Add(1) & 0xffff)
 		message := icmp.Message{Type: requestType, Code: 0, Body: &icmp.Echo{ID: id, Seq: sequence, Data: []byte("oboard-latency")}}
 		payload, marshalErr := message.Marshal(nil)
 		if marshalErr != nil {
-			failures = append(failures, "无法创建 ICMP 测试请求")
+			if !isWarmup {
+				failures = append(failures, "无法创建 ICMP 测试请求")
+			}
 			continue
 		}
 		started := time.Now()
@@ -300,7 +313,9 @@ func icmpProbeSamplesContext(ctx context.Context, host string, _ int, count int,
 			deadline = contextDeadline
 		}
 		if err := conn.SetDeadline(deadline); err != nil {
-			failures = append(failures, "无法设置 ICMP 测试超时")
+			if !isWarmup {
+				failures = append(failures, "无法设置 ICMP 测试超时")
+			}
 			continue
 		}
 		var dstAddr net.Addr
@@ -313,7 +328,9 @@ func icmpProbeSamplesContext(ctx context.Context, host string, _ int, count int,
 			if latencyProbeNoRoute(err) {
 				return latencies, append(failures, latencyProbeNoRouteFailure(target))
 			}
-			failures = append(failures, "无法发送 ICMP 测试请求")
+			if !isWarmup {
+				failures = append(failures, "无法发送 ICMP 测试请求")
+			}
 			continue
 		}
 		buffer := make([]byte, 1500)
@@ -321,10 +338,12 @@ func icmpProbeSamplesContext(ctx context.Context, host string, _ int, count int,
 		for !matched {
 			n, peer, readErr := conn.ReadFrom(buffer)
 			if readErr != nil {
-				if ctx.Err() != nil {
-					failures = append(failures, "测试已取消")
-				} else {
-					failures = append(failures, "目标未响应")
+				if !isWarmup {
+					if ctx.Err() != nil {
+						failures = append(failures, "测试已取消")
+					} else {
+						failures = append(failures, "目标未响应")
+					}
 				}
 				break
 			}
@@ -333,10 +352,16 @@ func icmpProbeSamplesContext(ctx context.Context, host string, _ int, count int,
 				continue
 			}
 			if reply.Type == ipv4.ICMPTypeDestinationUnreachable || reply.Type == ipv6.ICMPTypeDestinationUnreachable {
+				if isWarmup {
+					return latencies, append(failures, "目标不可达（ICMP Destination Unreachable）")
+				}
 				failures = append(failures, "目标不可达（ICMP Destination Unreachable）")
 				break
 			}
 			if reply.Type == ipv4.ICMPTypeTimeExceeded || reply.Type == ipv6.ICMPTypeTimeExceeded {
+				if isWarmup {
+					return latencies, append(failures, "ICMP 探测超时（Time Exceeded）")
+				}
 				failures = append(failures, "ICMP 探测超时（Time Exceeded）")
 				break
 			}
@@ -347,10 +372,12 @@ func icmpProbeSamplesContext(ctx context.Context, host string, _ int, count int,
 			if !ok || echo.Seq != sequence || (!unprivileged && echo.ID != id) {
 				continue
 			}
-			latencies = append(latencies, time.Since(started).Milliseconds())
+			if !isWarmup {
+				latencies = append(latencies, time.Since(started).Milliseconds())
+			}
 			matched = true
 		}
-		if i+1 < count {
+		if i+1 < totalAttempts {
 			timer := time.NewTimer(interval)
 			select {
 			case <-timer.C:

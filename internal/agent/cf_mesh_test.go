@@ -1253,18 +1253,27 @@ func TestProbeMeshLinkLatencyMode(t *testing.T) {
 		}
 	})
 
-	t.Run("parses ping fallback output cleanly", func(t *testing.T) {
+	t.Run("parses ping fallback output cleanly and discards warmup seq=1", func(t *testing.T) {
+		var gotArgs []string
 		r := &Runner{
-			cfMeshExec: func(_ context.Context, name string, _ ...string) (string, error) {
+			cfMeshExec: func(_ context.Context, name string, args ...string) (string, error) {
 				if name == "ping" {
-					return "64 bytes from 100.96.0.20: icmp_seq=1 ttl=64 time=18.2 ms\n64 bytes from 100.96.0.20: icmp_seq=2 ttl=64 time=21.7 ms\n", nil
+					gotArgs = append([]string(nil), args...)
+					return strings.Join([]string{
+						"64 bytes from 100.96.0.20: icmp_seq=1 ttl=64 time=212.4 ms",
+						"64 bytes from 100.96.0.20: icmp_seq=2 ttl=64 time=74.2 ms",
+						"64 bytes from 100.96.0.20: icmp_seq=3 ttl=64 time=76.8 ms",
+					}, "\n") + "\n", nil
 				}
 				return "", nil
 			},
 		}
 		samples, err := r.pingCFMeshSamples(context.Background(), netip.MustParseAddr("100.96.0.20"), 2)
-		if err != nil || len(samples) != 2 || samples[0] != 18 || samples[1] != 22 {
+		if err != nil || len(samples) != 2 || samples[0] != 74 || samples[1] != 77 {
 			t.Fatalf("unexpected ping fallback samples=%v err=%v", samples, err)
+		}
+		if !strings.Contains(strings.Join(gotArgs, " "), "-c 3") {
+			t.Fatalf("expected ping to send samples+1 (3) packets for warmup, got args=%v", gotArgs)
 		}
 	})
 }

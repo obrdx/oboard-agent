@@ -1388,7 +1388,10 @@ func (r *Runner) runProbeMeshLinkTask(ctx context.Context, payload model.ProbeMe
 	return result, nil
 }
 
-var cfMeshPingTimePattern = regexp.MustCompile(`time=([0-9]+(?:\.[0-9]+)?)\s*ms`)
+var (
+	cfMeshPingTimePattern = regexp.MustCompile(`time=([0-9]+(?:\.[0-9]+)?)\s*ms`)
+	cfMeshPingSeqPattern  = regexp.MustCompile(`(?:icmp_)?seq=([0-9]+)`)
+)
 
 func (r *Runner) runCFMeshLatencyProbe(ctx context.Context, payload model.ProbeMeshLinkTaskPayload, targetAddr netip.Addr, result model.ProbeMeshLinkTaskResult) (model.ProbeMeshLinkTaskResult, error) {
 	samples := payload.SampleCount
@@ -1421,7 +1424,7 @@ func (r *Runner) runCFMeshLatencyProbe(ctx context.Context, payload model.ProbeM
 		return result, errors.New(result.Error)
 	}
 
-	probeCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, 14*time.Second)
 	defer cancel()
 
 	var latencies []int64
@@ -1440,7 +1443,9 @@ func (r *Runner) runCFMeshLatencyProbe(ctx context.Context, payload model.ProbeM
 		if r.cfMeshLatencyProbeFunc != nil {
 			latencies, failures = r.cfMeshLatencyProbeFunc(probeCtx, targetAddr.String(), 0, samples, 150*time.Millisecond, 1500*time.Millisecond)
 		} else {
-			latencies, failures = icmpProbeSamplesContext(probeCtx, targetAddr.String(), 0, samples, 150*time.Millisecond, 1500*time.Millisecond)
+			// Send 1 warm-up ICMP echo on the same ICMP ID so Cloudflare Gateway's
+			// stateful flow/policy cache is primed before formal steady-state sampling.
+			latencies, failures = icmpProbeSamplesWithWarmup(probeCtx, targetAddr.String(), samples, 1, 150*time.Millisecond, 1500*time.Millisecond)
 			if len(latencies) == 0 && len(failures) > 0 && strings.Contains(failures[0], "不允许执行 ICMP") {
 				pingSamples, pingErr := r.pingCFMeshSamples(probeCtx, targetAddr, samples)
 				if len(pingSamples) > 0 {
@@ -1471,7 +1476,10 @@ func (r *Runner) runCFMeshLatencyProbe(ctx context.Context, payload model.ProbeM
 }
 
 func (r *Runner) pingCFMeshSamples(ctx context.Context, targetAddr netip.Addr, samples int) ([]int64, error) {
-	args := []string{"-n", "-c", strconv.Itoa(samples), "-W", "2", "-i", "0.2"}
+	// Send samples+1 packets on the same ping PID/ICMP ID and discard icmp_seq=1
+	// (the cold-start flow-setup warm-up packet) so stats reflect steady-state RTT.
+	totalCount := samples + 1
+	args := []string{"-n", "-c", strconv.Itoa(totalCount), "-W", "2", "-i", "0.2"}
 	if targetAddr.Is6() {
 		args = append([]string{"-6"}, args...)
 	} else {
@@ -1479,19 +1487,21 @@ func (r *Runner) pingCFMeshSamples(ctx context.Context, targetAddr netip.Addr, s
 	}
 	args = append(args, targetAddr.String())
 	out, err := r.runCFMeshCommand(ctx, "ping", args...)
-	matches := cfMeshPingTimePattern.FindAllStringSubmatch(out, -1)
-	if len(matches) == 0 {
-		if err != nil {
-			return nil, fmt.Errorf("经 CF Mesh ping %s 失败: %s", targetAddr.String(), boundedCFMeshError(out))
-		}
-		return nil, fmt.Errorf("经 CF Mesh ping %s 无响应", targetAddr.String())
-	}
-	latencies := make([]int64, 0, len(matches))
-	for _, m := range matches {
-		if len(m) < 2 {
+	latencies := make([]int64, 0, samples)
+	sawSeq := false
+	for _, line := range strings.Split(out, "\n") {
+		tm := cfMeshPingTimePattern.FindStringSubmatch(line)
+		if len(tm) < 2 {
 			continue
 		}
-		v, parseErr := strconv.ParseFloat(m[1], 64)
+		if sm := cfMeshPingSeqPattern.FindStringSubmatch(line); len(sm) >= 2 {
+			sawSeq = true
+			if sm[1] == "1" {
+				// Discard the warm-up packet.
+				continue
+			}
+		}
+		v, parseErr := strconv.ParseFloat(tm[1], 64)
 		if parseErr != nil {
 			continue
 		}
@@ -1500,6 +1510,18 @@ func (r *Runner) pingCFMeshSamples(ctx context.Context, targetAddr netip.Addr, s
 			ms = 1
 		}
 		latencies = append(latencies, ms)
+	}
+	if !sawSeq && len(latencies) > samples {
+		latencies = latencies[1:]
+	}
+	if len(latencies) > samples {
+		latencies = latencies[:samples]
+	}
+	if len(latencies) == 0 {
+		if err != nil {
+			return nil, fmt.Errorf("经 CF Mesh ping %s 失败: %s", targetAddr.String(), boundedCFMeshError(out))
+		}
+		return nil, fmt.Errorf("经 CF Mesh ping %s 无响应", targetAddr.String())
 	}
 	return latencies, nil
 }
