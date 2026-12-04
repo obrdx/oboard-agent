@@ -20,7 +20,7 @@ const (
 	udpClose        = 3
 	udpReady        = 4
 	udpBase         = 1232 // RFC-safe IPv6 minimum path MTU UDP payload (1280 - 40 - 8)
-	udpQUIC         = 1240 // Carries 1200-byte RFC 9000 QUIC Initial after 40-byte OProto UDP overhead
+	udpQUIC         = 1260 // Carries 1200-byte RFC 9000 QUIC Initial + IPv4/IPv6 PacketAddr after 40-byte OProto UDP overhead
 	udpMaximum      = 1400
 
 	udpInitialFastWait    = 1200 * time.Millisecond

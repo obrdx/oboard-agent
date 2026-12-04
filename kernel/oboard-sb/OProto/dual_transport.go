@@ -173,6 +173,7 @@ func (d *DualClient) OpenPacket(ctx context.Context, r Request) (PacketConn, err
 			cancel()
 		}
 		if err == nil {
+			flow.SetQuicMode(mode)
 			d.recordQUICSuccess()
 			return flow, nil
 		}

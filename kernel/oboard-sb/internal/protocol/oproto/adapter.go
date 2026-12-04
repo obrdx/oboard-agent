@@ -22,7 +22,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/protocol/direct"
-	"github.com/sagernet/sing/common/bufio"
+	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/common/pipe"
@@ -149,8 +149,9 @@ func newInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			metadata := adapter.InboundContext{
 				Inbound: tag, InboundType: Type, InboundDetour: o.Detour,
 				User: r.RouteTag, Destination: M.ParseSocksaddr(r.Target),
+				UDPConnect: !f.HasPacketAddr(),
 			}
-			router.RoutePacketConnectionEx(context.WithValue(ctx, hopLimitKey{}, r.HopLimit), &packetAdapter{packetFlow: f, PacketConn: bufio.NewPacketConn(f)}, metadata, func(error) { _ = f.Close() })
+			router.RoutePacketConnectionEx(context.WithValue(ctx, hopLimitKey{}, r.HopLimit), &packetAdapter{packetFlow: f, PacketConn: newOProtoPacketConn(f)}, metadata, func(error) { _ = f.Close() })
 		})
 		if err != nil {
 			return nil, err
@@ -181,8 +182,9 @@ func newInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		metadata := adapter.InboundContext{
 			Inbound: tag, InboundType: Type, InboundDetour: o.Detour,
 			User: r.RouteTag, Destination: M.ParseSocksaddr(r.Target),
+			UDPConnect: !f.HasPacketAddr(),
 		}
-		router.RoutePacketConnectionEx(context.WithValue(ctx, hopLimitKey{}, r.HopLimit), &packetAdapter{packetFlow: f, PacketConn: bufio.NewPacketConn(f)}, metadata, func(error) { _ = f.Close() })
+		router.RoutePacketConnectionEx(context.WithValue(ctx, hopLimitKey{}, r.HopLimit), &packetAdapter{packetFlow: f, PacketConn: newOProtoPacketConn(f)}, metadata, func(error) { _ = f.Close() })
 	})
 	if err != nil {
 		return nil, err
@@ -234,7 +236,8 @@ func (h *in) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 					}
 					ctx = context.WithValue(ctx, hopLimitKey{}, r.HopLimit)
 					if s.IsDatagram() {
-						h.router.RoutePacketConnectionEx(ctx, &packetAdapter{packetFlow: s, PacketConn: bufio.NewPacketConn(s)}, metadata, func(error) { _ = s.Close() })
+						metadata.UDPConnect = !s.HasPacketAddr()
+						h.router.RoutePacketConnectionEx(ctx, &packetAdapter{packetFlow: s, PacketConn: newOProtoPacketConn(s)}, metadata, func(error) { _ = s.Close() })
 					} else {
 						h.router.RouteConnectionEx(ctx, s, metadata, func(error) { _ = s.Close() })
 					}
@@ -289,7 +292,8 @@ func (h *in) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				}
 				ctx = context.WithValue(ctx, hopLimitKey{}, r.HopLimit)
 				if s.IsDatagram() {
-					h.router.RoutePacketConnectionEx(ctx, &packetAdapter{packetFlow: s, PacketConn: bufio.NewPacketConn(s)}, metadata, func(error) { _ = s.Close() })
+					metadata.UDPConnect = !s.HasPacketAddr()
+					h.router.RoutePacketConnectionEx(ctx, &packetAdapter{packetFlow: s, PacketConn: newOProtoPacketConn(s)}, metadata, func(error) { _ = s.Close() })
 				} else {
 					h.router.RouteConnectionEx(ctx, s, metadata, func(error) { _ = s.Close() })
 				}
@@ -538,7 +542,7 @@ func (h *out) request(ctx context.Context, destination M.Socksaddr) (protocol.Re
 	return protocol.Request{Route: h.route, Grant: h.grant, HopLimit: hops, Target: destination.String()}, nil
 }
 
-func (h *out) openPacketFlow(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+func (h *out) openPacketFlow(ctx context.Context, destination M.Socksaddr, packetAddr bool) (protocol.PacketConn, error) {
 	if h.quicMode == protocol.QuicModeReject && destination.Port == 443 {
 		return nil, errors.New("OProto QUIC over UDP/443 rejected by policy")
 	}
@@ -546,22 +550,30 @@ func (h *out) openPacketFlow(ctx context.Context, destination M.Socksaddr) (net.
 	if err != nil {
 		return nil, err
 	}
+	r.PacketAddr = packetAddr
 	if h.dual != nil {
 		return h.dual.OpenPacket(ctx, r)
 	}
 	if h.tcp != nil {
 		return h.tcp.OpenPacket(ctx, r)
 	}
-	return h.client.OpenDatagram(ctx, r)
-}
-
-func (h *out) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
-	r, err := h.request(ctx, destination)
+	flow, err := h.client.OpenDatagram(ctx, r)
 	if err != nil {
 		return nil, err
 	}
+	if h.quicMode != "" {
+		flow.SetQuicMode(h.quicMode)
+	}
+	return flow, nil
+}
+
+func (h *out) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	switch N.NetworkName(network) {
 	case N.NetworkTCP:
+		r, err := h.request(ctx, destination)
+		if err != nil {
+			return nil, err
+		}
 		if h.dual != nil {
 			return h.dual.Open(ctx, r)
 		}
@@ -573,16 +585,7 @@ func (h *out) DialContext(ctx context.Context, network string, destination M.Soc
 		if h.udpDisabled {
 			return nil, net.UnknownNetworkError(network)
 		}
-		if h.quicMode == protocol.QuicModeReject && destination.Port == 443 {
-			return nil, errors.New("OProto QUIC over UDP/443 rejected by policy")
-		}
-		if h.dual != nil {
-			return h.dual.OpenPacket(ctx, r)
-		}
-		if h.tcp != nil {
-			return h.tcp.OpenPacket(ctx, r)
-		}
-		return h.client.OpenDatagram(ctx, r)
+		return h.openPacketFlow(ctx, destination, false)
 	default:
 		return nil, net.UnknownNetworkError(network)
 	}
@@ -592,317 +595,269 @@ func (h *out) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.Pa
 	if h.udpDisabled {
 		return nil, net.UnknownNetworkError(N.NetworkUDP)
 	}
-	// When an explicit destination is provided, open it eagerly so handshake/authorization
-	// errors fail immediately and single-target UDP retains direct zero-overhead forwarding.
+	// Open a single Full Cone (PacketAddr) OProto UDP session per client association so the
+	// exit node preserves one unconnected UDP socket (Endpoint-Independent Mapping + Filtering).
 	if destination.IsValid() && destination.Port > 0 {
-		initial, err := h.openPacketFlow(ctx, destination)
+		flow, err := h.openPacketFlow(ctx, destination, true)
 		if err != nil {
 			return nil, err
 		}
-		canonical, err := protocol.CanonicalTarget(destination.String())
-		if err != nil {
-			_ = initial.Close()
-			return nil, err
-		}
-		return newMultiPacketConn(ctx, h, initial, canonical), nil
+		return newOProtoPacketConn(flow), nil
 	}
-	return newMultiPacketConn(ctx, h, nil, ""), nil
+	return newLazyFullConePacketConn(ctx, h), nil
 }
 
-type receivedUDPPacket struct {
-	payload []byte
-	addr    net.Addr
+// oprotoPacketConn implements N.NetPacketConn directly so M.Socksaddr (both IP and FQDN)
+// passes through without bufio.ExtendedPacketConn converting FQDNs via .UDPAddr().
+type oprotoPacketConn struct {
+	net.PacketConn
 }
 
-type subPacketEntry struct {
-	conn     net.PacketConn
-	lastUsed time.Time
+var _ N.NetPacketConn = (*oprotoPacketConn)(nil)
+
+func newOProtoPacketConn(conn net.PacketConn) *oprotoPacketConn {
+	return &oprotoPacketConn{PacketConn: conn}
 }
 
-// multiPacketConn preserves direct single-flow performance when all packets go to the initial
-// destination, and transparently multiplexes per-destination OProto Datagram flows over the
-// same Mux link whenever a UDP association sends to additional targets.
-type multiPacketConn struct {
-	parentCtx          context.Context
-	out                *out
-	mu                 sync.Mutex
-	closed             bool
-	multiplexed        bool
-	directReaderActive bool
-	needInitialPump    bool
-	initialConn        net.PacketConn
-	initialKey         string
-	flows              map[string]*subPacketEntry
-	incoming           chan receivedUDPPacket
-	done               chan struct{}
-	readDeadline       pipe.Deadline
-	writeDead          pipe.Deadline
-	userReadDeadline   time.Time
+func (c *oprotoPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
+	n, addr, err := c.PacketConn.ReadFrom(buffer.FreeBytes())
+	if err != nil {
+		return M.Socksaddr{}, err
+	}
+	buffer.Truncate(n)
+	return M.SocksaddrFromNet(addr).Unwrap(), nil
 }
 
-func newMultiPacketConn(ctx context.Context, o *out, initial net.PacketConn, initialKey string) *multiPacketConn {
-	m := &multiPacketConn{
+func (c *oprotoPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	defer buffer.Release()
+	var addr net.Addr
+	if destination.IsIP() {
+		addr = destination.UDPAddr()
+	} else if destination.IsValid() {
+		addr = destination
+	}
+	_, err := c.PacketConn.WriteTo(buffer.Bytes(), addr)
+	return err
+}
+
+func (c *oprotoPacketConn) Upstream() any {
+	return c.PacketConn
+}
+
+// lazyFullConePacketConn defers opening the single Full Cone OProto UDP session until the
+// first WriteTo/WritePacket when ListenPacket was invoked with an unspecified destination.
+type lazyFullConePacketConn struct {
+	parentCtx    context.Context
+	out          *out
+	mu           sync.Mutex
+	openMu       sync.Mutex
+	closed       bool
+	flow         protocol.PacketConn
+	ready        chan struct{}
+	done         chan struct{}
+	readDeadline pipe.Deadline
+	readDead     time.Time
+	writeDead    time.Time
+}
+
+var _ N.NetPacketConn = (*lazyFullConePacketConn)(nil)
+
+func newLazyFullConePacketConn(ctx context.Context, o *out) *lazyFullConePacketConn {
+	return &lazyFullConePacketConn{
 		parentCtx:    ctx,
 		out:          o,
-		initialConn:  initial,
-		initialKey:   initialKey,
+		ready:        make(chan struct{}),
 		done:         make(chan struct{}),
 		readDeadline: pipe.MakeDeadline(),
-		writeDead:    pipe.MakeDeadline(),
-	}
-	if initial == nil {
-		m.multiplexed = true
-		m.flows = make(map[string]*subPacketEntry)
-		m.incoming = make(chan receivedUDPPacket, 128)
-		go m.reapIdle()
-	}
-	return m
-}
-
-// Upstream exposes the initial underlying OProto flow to sing-box/OProto handshake helpers
-// (such as PacketConnHandshakeSuccess MTU limit propagation).
-func (m *multiPacketConn) Upstream() any {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.initialConn
-}
-
-func (m *multiPacketConn) promoteLocked() {
-	if m.multiplexed {
-		return
-	}
-	m.multiplexed = true
-	m.flows = make(map[string]*subPacketEntry)
-	m.incoming = make(chan receivedUDPPacket, 128)
-	if m.initialConn != nil {
-		m.flows[m.initialKey] = &subPacketEntry{conn: m.initialConn, lastUsed: time.Now()}
-		if m.directReaderActive {
-			m.needInitialPump = true
-			// Interrupt the active direct ReadFrom so it hands off cleanly to pump().
-			_ = m.initialConn.SetReadDeadline(time.Now())
-		} else {
-			_ = m.initialConn.SetReadDeadline(time.Time{})
-			go m.pump(m.initialKey, m.initialConn)
-		}
-	}
-	go m.reapIdle()
-}
-
-func (m *multiPacketConn) pump(key string, conn net.PacketConn) {
-	buf := make([]byte, 65535)
-	for {
-		n, addr, err := conn.ReadFrom(buf)
-		if err != nil {
-			m.mu.Lock()
-			if cur := m.flows[key]; cur != nil && cur.conn == conn {
-				delete(m.flows, key)
-			}
-			m.mu.Unlock()
-			_ = conn.Close()
-			return
-		}
-		payload := make([]byte, n)
-		copy(payload, buf[:n])
-		select {
-		case m.incoming <- receivedUDPPacket{payload: payload, addr: addr}:
-		case <-m.done:
-			return
-		default:
-			// Drop under receive backpressure per UDP datagram semantics.
-		}
 	}
 }
 
-func (m *multiPacketConn) reapIdle() {
-	tick := time.NewTicker(15 * time.Second)
-	defer tick.Stop()
-	for {
-		select {
-		case <-m.done:
-			return
-		case now := <-tick.C:
-			var stale []net.PacketConn
-			m.mu.Lock()
-			for key, entry := range m.flows {
-				if key != m.initialKey && now.Sub(entry.lastUsed) >= 60*time.Second {
-					stale = append(stale, entry.conn)
-					delete(m.flows, key)
-				}
-			}
-			m.mu.Unlock()
-			for _, c := range stale {
-				_ = c.Close()
-			}
+func (l *lazyFullConePacketConn) ensureFlow(destination M.Socksaddr) (protocol.PacketConn, error) {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	if l.flow != nil {
+		f := l.flow
+		l.mu.Unlock()
+		return f, nil
+	}
+	l.mu.Unlock()
+
+	l.openMu.Lock()
+	defer l.openMu.Unlock()
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	if l.flow != nil {
+		f := l.flow
+		l.mu.Unlock()
+		return f, nil
+	}
+	l.mu.Unlock()
+
+	if !destination.IsValid() || destination.Port == 0 {
+		return nil, errors.New("OProto packet session requires a valid destination")
+	}
+	flow, err := l.out.openPacketFlow(l.parentCtx, destination, true)
+	if err != nil {
+		return nil, err
+	}
+
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		_ = flow.Close()
+		return nil, net.ErrClosed
+	}
+	if !l.readDead.IsZero() {
+		_ = flow.SetReadDeadline(l.readDead)
+	}
+	if !l.writeDead.IsZero() {
+		_ = flow.SetWriteDeadline(l.writeDead)
+	}
+	l.flow = flow
+	close(l.ready)
+	l.mu.Unlock()
+	return flow, nil
+}
+
+func (l *lazyFullConePacketConn) waitFlow() (protocol.PacketConn, error) {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	if l.flow != nil {
+		f := l.flow
+		l.mu.Unlock()
+		return f, nil
+	}
+	l.mu.Unlock()
+
+	select {
+	case <-l.ready:
+		l.mu.Lock()
+		f := l.flow
+		closed := l.closed
+		l.mu.Unlock()
+		if closed || f == nil {
+			return nil, net.ErrClosed
 		}
+		return f, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	case <-l.readDeadline.Wait():
+		return nil, os.ErrDeadlineExceeded
 	}
 }
 
-func (m *multiPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
-	for {
-		m.mu.Lock()
-		if m.closed {
-			m.mu.Unlock()
-			return 0, nil, net.ErrClosed
-		}
-		if !m.multiplexed && m.initialConn != nil {
-			conn := m.initialConn
-			m.directReaderActive = true
-			m.mu.Unlock()
-			n, addr, err := conn.ReadFrom(p)
-			m.mu.Lock()
-			m.directReaderActive = false
-			promoted := m.needInitialPump
-			if promoted {
-				m.needInitialPump = false
-				_ = conn.SetReadDeadline(time.Time{})
-				if !m.closed {
-					go m.pump(m.initialKey, conn)
-				}
-			}
-			userDeadline := m.userReadDeadline
-			m.mu.Unlock()
-			if promoted && errors.Is(err, os.ErrDeadlineExceeded) && (userDeadline.IsZero() || time.Now().Before(userDeadline)) {
-				continue
-			}
-			return n, addr, err
-		}
-		incoming := m.incoming
-		m.mu.Unlock()
-		select {
-		case pkt := <-incoming:
-			return copy(p, pkt.payload), pkt.addr, nil
-		case <-m.done:
-			return 0, nil, net.ErrClosed
-		case <-m.readDeadline.Wait():
-			return 0, nil, os.ErrDeadlineExceeded
-		}
+func (l *lazyFullConePacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	flow, err := l.waitFlow()
+	if err != nil {
+		return 0, nil, err
 	}
+	return flow.ReadFrom(p)
 }
 
-func (m *multiPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	if addr == nil {
-		m.mu.Lock()
-		conn := m.initialConn
-		closed := m.closed
-		m.mu.Unlock()
-		if closed || conn == nil {
-			return 0, net.ErrClosed
-		}
-		return conn.WriteTo(p, nil)
+func (l *lazyFullConePacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
+	n, addr, err := l.ReadFrom(buffer.FreeBytes())
+	if err != nil {
+		return M.Socksaddr{}, err
 	}
-	canonical, err := protocol.CanonicalTarget(addr.String())
+	buffer.Truncate(n)
+	return M.SocksaddrFromNet(addr).Unwrap(), nil
+}
+
+func (l *lazyFullConePacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	var dest M.Socksaddr
+	if addr != nil {
+		dest = M.SocksaddrFromNet(addr).Unwrap()
+	}
+	flow, err := l.ensureFlow(dest)
 	if err != nil {
 		return 0, err
 	}
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return 0, net.ErrClosed
-	}
-	if !m.multiplexed && m.initialConn != nil && canonical == m.initialKey {
-		conn := m.initialConn
-		m.mu.Unlock()
-		return conn.WriteTo(p, addr)
-	}
-	m.promoteLocked()
-	if entry := m.flows[canonical]; entry != nil {
-		entry.lastUsed = time.Now()
-		conn := entry.conn
-		m.mu.Unlock()
-		return conn.WriteTo(p, addr)
-	}
-	if len(m.flows) >= 64 {
-		m.mu.Unlock()
-		return 0, errors.New("OProto multi-target UDP flow limit reached")
-	}
-	m.mu.Unlock()
-
-	flow, err := m.out.openPacketFlow(m.parentCtx, M.ParseSocksaddr(canonical))
-	if err != nil {
-		return 0, err
-	}
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		_ = flow.Close()
-		return 0, net.ErrClosed
-	}
-	if existing := m.flows[canonical]; existing != nil {
-		existing.lastUsed = time.Now()
-		conn := existing.conn
-		m.mu.Unlock()
-		_ = flow.Close()
-		return conn.WriteTo(p, addr)
-	}
-	m.flows[canonical] = &subPacketEntry{conn: flow, lastUsed: time.Now()}
-	go m.pump(canonical, flow)
-	m.mu.Unlock()
 	return flow.WriteTo(p, addr)
 }
 
-func (m *multiPacketConn) Close() error {
-	m.mu.Lock()
-	if m.closed {
-		m.mu.Unlock()
-		return nil
+func (l *lazyFullConePacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	defer buffer.Release()
+	flow, err := l.ensureFlow(destination)
+	if err != nil {
+		return err
 	}
-	m.closed = true
-	close(m.done)
-	var closers []net.PacketConn
-	if m.multiplexed {
-		for _, entry := range m.flows {
-			closers = append(closers, entry.conn)
-		}
-		m.flows = nil
-	} else if m.initialConn != nil {
-		closers = append(closers, m.initialConn)
+	var addr net.Addr
+	if destination.IsIP() {
+		addr = destination.UDPAddr()
+	} else if destination.IsValid() {
+		addr = destination
 	}
-	m.mu.Unlock()
-	var result error
-	for _, c := range closers {
-		result = errors.Join(result, c.Close())
-	}
-	return result
+	_, err = flow.WriteTo(buffer.Bytes(), addr)
+	return err
 }
 
-func (m *multiPacketConn) LocalAddr() net.Addr {
-	m.mu.Lock()
-	conn := m.initialConn
-	m.mu.Unlock()
-	if conn != nil {
-		return conn.LocalAddr()
+func (l *lazyFullConePacketConn) Close() error {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil
+	}
+	l.closed = true
+	close(l.done)
+	f := l.flow
+	l.mu.Unlock()
+	if f != nil {
+		return f.Close()
+	}
+	return nil
+}
+
+func (l *lazyFullConePacketConn) LocalAddr() net.Addr {
+	l.mu.Lock()
+	f := l.flow
+	l.mu.Unlock()
+	if f != nil {
+		return f.LocalAddr()
 	}
 	return &net.UDPAddr{}
 }
 
-func (m *multiPacketConn) SetDeadline(t time.Time) error {
-	_ = m.SetReadDeadline(t)
-	return m.SetWriteDeadline(t)
+func (l *lazyFullConePacketConn) SetDeadline(t time.Time) error {
+	_ = l.SetReadDeadline(t)
+	return l.SetWriteDeadline(t)
 }
 
-func (m *multiPacketConn) SetReadDeadline(t time.Time) error {
-	m.readDeadline.Set(t)
-	m.mu.Lock()
-	m.userReadDeadline = t
-	if !m.multiplexed && m.initialConn != nil {
-		conn := m.initialConn
-		m.mu.Unlock()
-		return conn.SetReadDeadline(t)
+func (l *lazyFullConePacketConn) SetReadDeadline(t time.Time) error {
+	l.readDeadline.Set(t)
+	l.mu.Lock()
+	l.readDead = t
+	f := l.flow
+	l.mu.Unlock()
+	if f != nil {
+		return f.SetReadDeadline(t)
 	}
-	m.mu.Unlock()
 	return nil
 }
 
-func (m *multiPacketConn) SetWriteDeadline(t time.Time) error {
-	m.writeDead.Set(t)
-	m.mu.Lock()
-	if !m.multiplexed && m.initialConn != nil {
-		conn := m.initialConn
-		m.mu.Unlock()
-		return conn.SetWriteDeadline(t)
+func (l *lazyFullConePacketConn) SetWriteDeadline(t time.Time) error {
+	l.mu.Lock()
+	l.writeDead = t
+	f := l.flow
+	l.mu.Unlock()
+	if f != nil {
+		return f.SetWriteDeadline(t)
 	}
-	m.mu.Unlock()
 	return nil
+}
+
+func (l *lazyFullConePacketConn) Upstream() any {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.flow
 }
 
 type packetFlow interface {

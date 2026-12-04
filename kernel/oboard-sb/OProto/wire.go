@@ -14,13 +14,14 @@ import (
 )
 
 const (
-	settings     = 1
-	open         = 3
-	openOK       = 4
-	openErr      = 5
-	goAway       = 0x12
-	paddingFrame = 0x14
-	maxFlows     = 64
+	settings           = 1
+	open               = 3
+	openOK             = 4
+	openErr            = 5
+	goAway             = 0x12
+	paddingFrame       = 0x14
+	maxFlows           = 64
+	openFlagPacketAddr = 0x01
 )
 
 var errProtocol = errors.New("invalid OProto control frame")
@@ -129,6 +130,7 @@ type Request struct {
 	HopLimit     byte
 	Target       string
 	RouteTag     string
+	PacketAddr   bool
 }
 
 func targetBytes(target string) ([]byte, error) {
@@ -211,6 +213,9 @@ func openBody(r Request, streamID uint64) ([]byte, error) {
 	if r.Route == 0 || r.Grant == 0 || r.HopLimit == 0 {
 		return nil, errors.New("OProto requires route, grant and nonzero hop limit")
 	}
+	if streamID != 0 && r.PacketAddr {
+		return nil, errors.New("OProto packet address mode is only valid for datagram flows")
+	}
 	target, err := targetBytes(r.Target)
 	if err != nil {
 		return nil, err
@@ -220,25 +225,30 @@ func openBody(r Request, streamID uint64) ([]byte, error) {
 	b = append(b, 1, 0, r.HopLimit, 0)
 	if streamID == 0 {
 		b[16], b[17] = 2, 3
+		if r.PacketAddr {
+			b[19] = openFlagPacketAddr
+		}
 		return append(b, target...), nil
 	}
 	return append(binary.BigEndian.AppendUint64(b, streamID), target...), nil
 }
 
 func parseOpen(b []byte) (Request, uint64, []byte, error) {
-	if len(b) < 20 || b[18] == 0 || b[19] != 0 || binary.BigEndian.Uint64(b) == 0 || binary.BigEndian.Uint64(b[8:]) == 0 {
+	if len(b) < 20 || b[18] == 0 || binary.BigEndian.Uint64(b) == 0 || binary.BigEndian.Uint64(b[8:]) == 0 {
 		return Request{}, 0, nil, errProtocol
 	}
 	var id uint64
+	var packetAddr bool
 	offset := 20
 	switch {
-	case b[16] == 1 && b[17] == 0 && len(b) >= 28:
+	case b[16] == 1 && b[17] == 0 && b[19] == 0 && len(b) >= 28:
 		id = binary.BigEndian.Uint64(b[20:])
 		if id == 0 || id >= 1<<62 || id%4 != 0 {
 			return Request{}, 0, nil, errProtocol
 		}
 		offset = 28
-	case b[16] == 2 && b[17] == 3:
+	case b[16] == 2 && b[17] == 3 && (b[19] == 0 || b[19] == openFlagPacketAddr):
+		packetAddr = b[19] == openFlagPacketAddr
 	default:
 		return Request{}, 0, nil, errProtocol
 	}
@@ -250,5 +260,123 @@ func parseOpen(b []byte) (Request, uint64, []byte, error) {
 	if err != nil {
 		return Request{}, 0, nil, fmt.Errorf("%w: destination", errProtocol)
 	}
-	return Request{Route: binary.BigEndian.Uint64(b), Grant: binary.BigEndian.Uint64(b[8:]), HopLimit: b[18], Target: target}, id, initial, nil
+	return Request{Route: binary.BigEndian.Uint64(b), Grant: binary.BigEndian.Uint64(b[8:]), HopLimit: b[18], Target: target, PacketAddr: packetAddr}, id, initial, nil
+}
+
+// encodePacketBody prefixes p with the canonical OProto wire address (ATYP+ADDR+PORT).
+func encodePacketBody(addr net.Addr, fallback packetAddress, p []byte) ([]byte, error) {
+	if addr == nil {
+		if fallback == "" {
+			return nil, errors.New("OProto packet session requires a destination address")
+		}
+		addr = fallback
+	}
+	if udp, ok := addr.(*net.UDPAddr); ok && udp != nil && len(udp.IP) > 0 && udp.Port > 0 && udp.Port <= 65535 {
+		if ip, ok := netip.AddrFromSlice(udp.IP); ok && ip.Zone() == "" {
+			ip = ip.Unmap()
+			if ip.Is4() {
+				a4 := ip.As4()
+				out := make([]byte, 7+len(p))
+				out[0] = 1
+				copy(out[1:5], a4[:])
+				binary.BigEndian.PutUint16(out[5:7], uint16(udp.Port))
+				copy(out[7:], p)
+				return out, nil
+			}
+			a16 := ip.As16()
+			out := make([]byte, 19+len(p))
+			out[0] = 4
+			copy(out[1:17], a16[:])
+			binary.BigEndian.PutUint16(out[17:19], uint16(udp.Port))
+			copy(out[19:], p)
+			return out, nil
+		}
+	}
+	rawAddr, err := targetBytes(addr.String())
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, len(rawAddr)+len(p))
+	copy(out, rawAddr)
+	copy(out[len(rawAddr):], p)
+	return out, nil
+}
+
+// decodePacketBody extracts the packet address, optional canonical target string, and payload
+// from a PacketAddr datagram body.
+func decodePacketBody(body []byte, needCanonical bool) (net.Addr, string, []byte, error) {
+	if len(body) < 1 {
+		return nil, "", nil, errProtocol
+	}
+	switch body[0] {
+	case 1:
+		if len(body) < 7 {
+			return nil, "", nil, errProtocol
+		}
+		port := binary.BigEndian.Uint16(body[5:7])
+		if port == 0 {
+			return nil, "", nil, errProtocol
+		}
+		ipBytes := [4]byte{body[1], body[2], body[3], body[4]}
+		addr := &net.UDPAddr{IP: net.IP(ipBytes[:]), Port: int(port)}
+		var canonical string
+		if needCanonical {
+			canonical = netip.AddrPortFrom(netip.AddrFrom4(ipBytes), port).String()
+		}
+		return addr, canonical, body[7:], nil
+	case 4:
+		if len(body) < 19 {
+			return nil, "", nil, errProtocol
+		}
+		port := binary.BigEndian.Uint16(body[17:19])
+		if port == 0 {
+			return nil, "", nil, errProtocol
+		}
+		var ipBytes [16]byte
+		copy(ipBytes[:], body[1:17])
+		ip := netip.AddrFrom16(ipBytes).Unmap()
+		addr := &net.UDPAddr{IP: ip.AsSlice(), Port: int(port)}
+		var canonical string
+		if needCanonical {
+			canonical = netip.AddrPortFrom(ip, port).String()
+		}
+		return addr, canonical, body[19:], nil
+	case 3:
+		target, payload, err := parseTarget(body)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		canonical, err := CanonicalTarget(target)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		return packetAddress(canonical), canonical, payload, nil
+	default:
+		return nil, "", nil, errProtocol
+	}
+}
+
+func isAddrPort443(addr net.Addr, fallback packetAddress) bool {
+	if addr == nil {
+		return isQUICTarget(string(fallback))
+	}
+	if udp, ok := addr.(*net.UDPAddr); ok && udp != nil {
+		return udp.Port == 443
+	}
+	return isQUICTarget(addr.String())
+}
+
+func unwrapPacketConn(downstream net.PacketConn) net.PacketConn {
+	for i := 0; i < 8 && downstream != nil; i++ {
+		u, ok := downstream.(interface{ Upstream() any })
+		if !ok {
+			break
+		}
+		inner, ok := u.Upstream().(net.PacketConn)
+		if !ok || inner == nil || inner == downstream {
+			break
+		}
+		downstream = inner
+	}
+	return downstream
 }

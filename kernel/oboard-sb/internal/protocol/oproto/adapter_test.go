@@ -5,19 +5,35 @@ package oproto
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"io"
 	"net"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	protocol "github.com/OboardProject/oboard-agent/kernel/oboard-sb/OProto"
+	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/boxnet/protocol/direct"
+	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/boxnet/protocol/socks"
+	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter/certificate"
+	"github.com/sagernet/sing-box/adapter/endpoint"
+	"github.com/sagernet/sing-box/adapter/inbound"
+	"github.com/sagernet/sing-box/adapter/outbound"
+	boxService "github.com/sagernet/sing-box/adapter/service"
+	"github.com/sagernet/sing-box/dns"
+	dnsLocal "github.com/sagernet/sing-box/dns/transport/local"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/json"
 	M "github.com/sagernet/sing/common/metadata"
 )
 
-func TestMultiDestinationUDPOutboundSharesSingleMuxLink(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+func TestFullConeUDPOutboundSingleSessionAndLazyOpen(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	// Spin up two distinct UDP echo targets.
+	// Spin up two distinct UDP responder endpoints (S1 and S2) to verify EIM + EIF (Full Cone / NAT 1).
 	t1, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -28,18 +44,24 @@ func TestMultiDestinationUDPOutboundSharesSingleMuxLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer t2.Close()
-	serveEcho := func(sock net.PacketConn, tag string) {
+
+	serveResponder := func(sock net.PacketConn, tag string) {
 		var b [2048]byte
 		for {
 			n, addr, err := sock.ReadFrom(b[:])
 			if err != nil {
 				return
 			}
-			_, _ = sock.WriteTo(append([]byte(tag+":"), b[:n]...), addr)
+			msg := string(b[:n])
+			if msg == "CHANGE_PORT" && tag == "t1" {
+				_, _ = t2.WriteTo([]byte("t2:unsolicited:"+addr.String()), addr)
+				continue
+			}
+			_, _ = sock.WriteTo([]byte(tag+":"+msg+":"+addr.String()), addr)
 		}
 	}
-	go serveEcho(t1, "t1")
-	go serveEcho(t2, "t2")
+	go serveResponder(t1, "t1")
+	go serveResponder(t2, "t2")
 
 	p := protocol.PSKCredential{Handle: [8]byte{31}, Key: [16]byte{32}, ClientID: [16]byte{33}, ServerID: [16]byte{34}, Route: 1, Grant: 2}
 	peers, err := protocol.ParseTCPPeers([]protocol.TCPPeerConfig{{
@@ -63,43 +85,45 @@ func TestMultiDestinationUDPOutboundSharesSingleMuxLink(t *testing.T) {
 	hub := protocol.NewNativeUDPHub(udpSock)
 	defer hub.Close()
 
+	var openedFlows atomic.Int32
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		_ = protocol.ServeTCP(ctx, ln, peers, func(ctx context.Context, flow *protocol.TCPFlow, r protocol.Request) {
 			defer flow.Close()
-			if !flow.IsDatagram() {
+			if !flow.IsDatagram() || !flow.HasPacketAddr() {
 				return
 			}
-			upstream, err := (&net.Dialer{}).DialContext(ctx, "udp", r.Target)
+			openedFlows.Add(1)
+			exitSock, err := net.ListenPacket("udp", "127.0.0.1:0")
 			if err != nil {
 				_ = flow.HandshakeFailure(err)
 				return
 			}
-			defer upstream.Close()
-			if flow.PacketConnHandshakeSuccess(nil) != nil {
+			defer exitSock.Close()
+			if flow.PacketConnHandshakeSuccess(exitSock) != nil {
 				return
 			}
 			go func() {
 				var buf [2048]byte
 				for {
-					n, err := upstream.Read(buf[:])
+					n, src, err := exitSock.ReadFrom(buf[:])
 					if err != nil {
 						_ = flow.Close()
 						return
 					}
-					if _, err := flow.Write(buf[:n]); err != nil {
+					if _, err := flow.WriteTo(buf[:n], src); err != nil {
 						return
 					}
 				}
 			}()
 			var buf [2048]byte
 			for {
-				n, err := flow.Read(buf[:])
+				n, dst, err := flow.ReadFrom(buf[:])
 				if err != nil {
 					return
 				}
-				if _, err := upstream.Write(buf[:n]); err != nil {
+				if _, err := exitSock.WriteTo(buf[:n], dst); err != nil {
 					return
 				}
 			}
@@ -119,39 +143,69 @@ func TestMultiDestinationUDPOutboundSharesSingleMuxLink(t *testing.T) {
 	defer client.Close()
 
 	o := &out{tcp: client, route: p.Route, grant: p.Grant}
-	pc, err := o.ListenPacket(ctx, M.ParseSocksaddr(t1.LocalAddr().String()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pc.Close()
-	_ = pc.SetDeadline(time.Now().Add(5 * time.Second))
 
-	// First target (direct single-flow fast path).
-	if _, err := pc.WriteTo([]byte("one"), t1.LocalAddr()); err != nil {
-		t.Fatal(err)
-	}
-	buf := make([]byte, 256)
-	n, from, err := pc.ReadFrom(buf)
-	if err != nil || string(buf[:n]) != "t1:one" || from.String() != t1.LocalAddr().String() {
-		t.Fatalf("first target reply: %q from=%v err=%v", buf[:n], from, err)
-	}
+	for _, tc := range []struct {
+		name string
+		init M.Socksaddr
+	}{
+		{name: "eager_initial_destination", init: M.ParseSocksaddr(t1.LocalAddr().String())},
+		{name: "lazy_unspecified_destination", init: M.Socksaddr{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := openedFlows.Load()
+			pc, err := o.ListenPacket(ctx, tc.init)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer pc.Close()
+			_ = pc.SetDeadline(time.Now().Add(5 * time.Second))
 
-	// Second target on the SAME PacketConn transparently promotes to multi-flow mux!
-	if _, err := pc.WriteTo([]byte("two"), t2.LocalAddr()); err != nil {
-		t.Fatal(err)
-	}
-	n, from, err = pc.ReadFrom(buf)
-	if err != nil || string(buf[:n]) != "t2:two" || from.String() != t2.LocalAddr().String() {
-		t.Fatalf("second target reply: %q from=%v err=%v", buf[:n], from, err)
-	}
+			buf := make([]byte, 256)
+			// 1. Send to t1 and observe exit mapped port.
+			if _, err := pc.WriteTo([]byte("one"), t1.LocalAddr()); err != nil {
+				t.Fatal(err)
+			}
+			n, from1, err := pc.ReadFrom(buf)
+			if err != nil || from1.String() != t1.LocalAddr().String() || !strings.HasPrefix(string(buf[:n]), "t1:one:") {
+				t.Fatalf("first target reply: %q from=%v err=%v", buf[:n], from1, err)
+			}
+			obs1 := strings.TrimPrefix(string(buf[:n]), "t1:one:")
 
-	// First target continues working after promotion.
-	if _, err := pc.WriteTo([]byte("again"), t1.LocalAddr()); err != nil {
-		t.Fatal(err)
-	}
-	n, from, err = pc.ReadFrom(buf)
-	if err != nil || !bytes.Equal(buf[:n], []byte("t1:again")) || from.String() != t1.LocalAddr().String() {
-		t.Fatalf("first target after promotion: %q from=%v err=%v", buf[:n], from, err)
+			// 2. Send to t2 on SAME PacketConn -> must share the exact same exit port (EIM) and flow count!
+			if _, err := pc.WriteTo([]byte("two"), t2.LocalAddr()); err != nil {
+				t.Fatal(err)
+			}
+			n, from2, err := pc.ReadFrom(buf)
+			if err != nil || from2.String() != t2.LocalAddr().String() || !strings.HasPrefix(string(buf[:n]), "t2:two:") {
+				t.Fatalf("second target reply: %q from=%v err=%v", buf[:n], from2, err)
+			}
+			obs2 := strings.TrimPrefix(string(buf[:n]), "t2:two:")
+			if obs1 != obs2 {
+				t.Fatalf("expected EIM (same exit port), got t1=%s t2=%s", obs1, obs2)
+			}
+
+			// 3. Unsolicited reply from t2 after sending CHANGE_PORT to t1 (EIF / Full Cone).
+			if _, err := pc.WriteTo([]byte("CHANGE_PORT"), t1.LocalAddr()); err != nil {
+				t.Fatal(err)
+			}
+			n, fromUnsol, err := pc.ReadFrom(buf)
+			if err != nil || fromUnsol.String() != t2.LocalAddr().String() || string(buf[:n]) != "t2:unsolicited:"+obs1 {
+				t.Fatalf("unsolicited Full Cone reply mismatch: %q from=%v err=%v", buf[:n], fromUnsol, err)
+			}
+
+			// 4. Original t1 destination remains healthy on the exact same mapped port.
+			if _, err := pc.WriteTo([]byte("again"), t1.LocalAddr()); err != nil {
+				t.Fatal(err)
+			}
+			n, fromAgain, err := pc.ReadFrom(buf)
+			if err != nil || !bytes.Equal(buf[:n], []byte("t1:again:"+obs1)) || fromAgain.String() != t1.LocalAddr().String() {
+				t.Fatalf("post-unsolicited reply mismatch: %q from=%v err=%v", buf[:n], fromAgain, err)
+			}
+
+			if delta := openedFlows.Load() - before; delta != 1 {
+				t.Fatalf("expected exactly 1 OProto flow opened, got %d", delta)
+			}
+		})
 	}
 }
 
@@ -172,5 +226,274 @@ func TestOutboundAdapterQuicModeRejectsUDP443OnUoT(t *testing.T) {
 	}
 	if _, err := o.DialContext(ctx, "udp", M.ParseSocksaddr("1.1.1.1:443")); err == nil {
 		t.Fatal("expected DialContext UDP/443 rejection on UoT-only outbound under reject_on_uot")
+	}
+}
+
+func newTestBox(t *testing.T, ctx context.Context, rawConfig map[string]any) *box.Box {
+	t.Helper()
+	inbounds := inbound.NewRegistry()
+	socks.RegisterInbound(inbounds)
+	RegisterInbound(inbounds)
+	outbounds := outbound.NewRegistry()
+	direct.RegisterOutbound(outbounds)
+	RegisterOutbound(outbounds)
+
+	dnsTransports := dns.NewTransportRegistry()
+	dnsLocal.RegisterTransport(dnsTransports)
+	bctx := box.Context(ctx, inbounds, outbounds, endpoint.NewRegistry(), dnsTransports, boxService.NewRegistry(), certificate.NewRegistry())
+	encoded, err := json.Marshal(rawConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var opts option.Options
+	if err := opts.UnmarshalJSONContext(bctx, encoded); err != nil {
+		t.Fatalf("unmarshal test box config: %v", err)
+	}
+	instance, err := box.New(box.Options{Context: bctx, Options: opts})
+	if err != nil {
+		t.Fatalf("create test box: %v", err)
+	}
+	if err := instance.Start(); err != nil {
+		_ = instance.Close()
+		t.Fatalf("start test box: %v", err)
+	}
+	t.Cleanup(func() { _ = instance.Close() })
+	return instance
+}
+
+func reserveTCPPort(t *testing.T) uint16 {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := uint16(ln.Addr().(*net.TCPAddr).Port)
+	_ = ln.Close()
+	return port
+}
+
+func encodeSocks5UDP(addr *net.UDPAddr, payload []byte) []byte {
+	ip4 := addr.IP.To4()
+	out := make([]byte, 10+len(payload))
+	out[3] = 1
+	copy(out[4:8], ip4)
+	binary.BigEndian.PutUint16(out[8:10], uint16(addr.Port))
+	copy(out[10:], payload)
+	return out
+}
+
+func decodeSocks5UDP(data []byte) (*net.UDPAddr, []byte, bool) {
+	if len(data) < 10 || data[3] != 1 {
+		return nil, nil, false
+	}
+	ip := net.IPv4(data[4], data[5], data[6], data[7])
+	port := int(binary.BigEndian.Uint16(data[8:10]))
+	return &net.UDPAddr{IP: ip, Port: port}, data[10:], true
+}
+
+// TestMultiHopOProtoChainPreservesFullConeNAT1 builds a real 3-node sing-box chain:
+// Client (SOCKS5 UDP) -> Node A (OProto Native UDP) -> Node B (OProto UoT) -> Node C (direct) -> S1/S2
+// and proves end-to-end Full Cone NAT (NAT 1: EIM + EIF) across mixed multi-hop OProto links.
+func TestMultiHopOProtoChainPreservesFullConeNAT1(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+
+	s1, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s1.Close()
+	s2, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+
+	serveStun := func(sock net.PacketConn, tag string) {
+		buf := make([]byte, 4096)
+		for {
+			n, addr, err := sock.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			msg := string(buf[:n])
+			if msg == "CHANGE_PORT" && tag == "S1" {
+				_, _ = s2.WriteTo([]byte("S2_UNSOLICITED|"+addr.String()), addr)
+				continue
+			}
+			_, _ = sock.WriteTo([]byte(tag+"|"+addr.String()), addr)
+		}
+	}
+	go serveStun(s1, "S1")
+	go serveStun(s2, "S2")
+
+	credAB := protocol.EncodePSKCredential(protocol.PSKCredential{
+		Handle: [8]byte{81}, Key: [16]byte{82}, ClientID: [16]byte{83}, ServerID: [16]byte{84}, Route: 101, Grant: 201,
+	})
+	credBC := protocol.EncodePSKCredential(protocol.PSKCredential{
+		Handle: [8]byte{91}, Key: [16]byte{92}, ClientID: [16]byte{93}, ServerID: [16]byte{94}, Route: 102, Grant: 202,
+	})
+
+	portC := reserveTCPPort(t)
+	portB := reserveTCPPort(t)
+	socksPort := reserveTCPPort(t)
+
+	// Node C (Exit): OProto TCP+UoT inbound -> direct outbound
+	newTestBox(t, ctx, map[string]any{
+		"log": map[string]any{"level": "error"},
+		"inbounds": []any{map[string]any{
+			"type":        "oproto",
+			"tag":         "in-c",
+			"transport":   "tcp",
+			"listen":      "127.0.0.1",
+			"listen_port": portC,
+			"native_udp":  false,
+			"tcp_peers": []any{map[string]any{
+				"credential":    credBC,
+				"targets":       []string{"*:*"},
+				"allow_private": true,
+				"route_tag":     "hop-bc",
+			}},
+		}},
+		"outbounds": []any{map[string]any{"type": "direct", "tag": "direct"}},
+	})
+
+	// Node B (Relay): OProto TCP+NativeUDP inbound -> OProto UoT outbound to Node C
+	newTestBox(t, ctx, map[string]any{
+		"log": map[string]any{"level": "error"},
+		"inbounds": []any{map[string]any{
+			"type":        "oproto",
+			"tag":         "in-b",
+			"transport":   "tcp",
+			"listen":      "127.0.0.1",
+			"listen_port": portB,
+			"native_udp":  true,
+			"tcp_peers": []any{map[string]any{
+				"credential":    credAB,
+				"targets":       []string{"*:*"},
+				"allow_private": true,
+				"route_tag":     "hop-ab",
+			}},
+		}},
+		"outbounds": []any{map[string]any{
+			"type":        "oproto",
+			"tag":         "out-bc",
+			"transport":   "tcp",
+			"server":      "127.0.0.1",
+			"server_port": portC,
+			"credential":  credBC,
+			"udp":         "uot",
+		}},
+	})
+
+	// Node A (Entry): SOCKS5 inbound -> OProto NativeUDP outbound to Node B
+	newTestBox(t, ctx, map[string]any{
+		"log": map[string]any{"level": "error"},
+		"inbounds": []any{map[string]any{
+			"type":        "socks",
+			"tag":         "socks-a",
+			"listen":      "127.0.0.1",
+			"listen_port": socksPort,
+		}},
+		"outbounds": []any{map[string]any{
+			"type":        "oproto",
+			"tag":         "out-ab",
+			"transport":   "tcp",
+			"server":      "127.0.0.1",
+			"server_port": portB,
+			"credential":  credAB,
+			"udp":         "native",
+		}},
+	})
+
+	// SOCKS5 UDP ASSOCIATE handshake against Node A.
+	ctrl, err := net.DialTimeout("tcp", M.SocksaddrFrom(M.ParseAddr("127.0.0.1"), socksPort).String(), 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrl.Close()
+	_ = ctrl.SetDeadline(time.Now().Add(8 * time.Second))
+	if _, err := ctrl.Write([]byte{5, 1, 0}); err != nil {
+		t.Fatal(err)
+	}
+	var greet [2]byte
+	if _, err := io.ReadFull(ctrl, greet[:]); err != nil || greet != [2]byte{5, 0} {
+		t.Fatalf("socks5 greeting failed: %v %v", greet, err)
+	}
+	if _, err := ctrl.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	var assoc [10]byte
+	if _, err := io.ReadFull(ctrl, assoc[:]); err != nil || assoc[1] != 0 {
+		t.Fatalf("socks5 udp associate failed: %v %v", assoc, err)
+	}
+	relayPort := int(binary.BigEndian.Uint16(assoc[8:10]))
+	relayAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: relayPort}
+
+	udpClient, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpClient.Close()
+	_ = udpClient.SetDeadline(time.Now().Add(8 * time.Second))
+
+	s1Addr := s1.LocalAddr().(*net.UDPAddr)
+	s2Addr := s2.LocalAddr().(*net.UDPAddr)
+	buf := make([]byte, 4096)
+
+	// 1. EIM check across 2 OProto hops: S1 and S2 must see the exact same exit port on Node C.
+	if _, err := udpClient.WriteToUDP(encodeSocks5UDP(s1Addr, []byte("MAP")), relayAddr); err != nil {
+		t.Fatal(err)
+	}
+	n, _, err := udpClient.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("S1 read: %v", err)
+	}
+	src1, body1, ok := decodeSocks5UDP(buf[:n])
+	if !ok || src1.String() != s1Addr.String() || !strings.HasPrefix(string(body1), "S1|") {
+		t.Fatalf("unexpected S1 reply: src=%v body=%q", src1, body1)
+	}
+	obs1 := strings.TrimPrefix(string(body1), "S1|")
+
+	if _, err := udpClient.WriteToUDP(encodeSocks5UDP(s2Addr, []byte("MAP")), relayAddr); err != nil {
+		t.Fatal(err)
+	}
+	n, _, err = udpClient.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("S2 read: %v", err)
+	}
+	src2, body2, ok := decodeSocks5UDP(buf[:n])
+	if !ok || src2.String() != s2Addr.String() || !strings.HasPrefix(string(body2), "S2|") {
+		t.Fatalf("unexpected S2 reply: src=%v body=%q", src2, body2)
+	}
+	obs2 := strings.TrimPrefix(string(body2), "S2|")
+	if obs1 != obs2 {
+		t.Fatalf("multi-hop chain broke EIM: S1 saw %s, S2 saw %s", obs1, obs2)
+	}
+
+	// 2. EIF / Full Cone check across 2 OProto hops: unsolicited packet from S2 arrives with exact src=S2.
+	if _, err := udpClient.WriteToUDP(encodeSocks5UDP(s1Addr, []byte("CHANGE_PORT")), relayAddr); err != nil {
+		t.Fatal(err)
+	}
+	n, _, err = udpClient.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("multi-hop unsolicited read failed: %v", err)
+	}
+	srcUnsol, bodyUnsol, ok := decodeSocks5UDP(buf[:n])
+	if !ok || srcUnsol.String() != s2Addr.String() || string(bodyUnsol) != "S2_UNSOLICITED|"+obs1 {
+		t.Fatalf("multi-hop unsolicited reply mismatch: src=%v body=%q (want src=%s obs=%s)", srcUnsol, bodyUnsol, s2Addr, obs1)
+	}
+
+	// 3. Flow stays alive on the exact same exit port after unsolicited cross-port packet.
+	if _, err := udpClient.WriteToUDP(encodeSocks5UDP(s1Addr, []byte("MAP")), relayAddr); err != nil {
+		t.Fatal(err)
+	}
+	n, _, err = udpClient.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("post-unsolicited multi-hop read failed: %v", err)
+	}
+	srcAfter, bodyAfter, ok := decodeSocks5UDP(buf[:n])
+	if !ok || srcAfter.String() != s1Addr.String() || string(bodyAfter) != "S1|"+obs1 {
+		t.Fatalf("post-unsolicited multi-hop reply mismatch: src=%v body=%q", srcAfter, bodyAfter)
 	}
 }

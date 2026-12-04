@@ -645,7 +645,15 @@ func serveLink(parent context.Context, conn *quic.Conn, allowed map[policyKey][]
 					continue
 				}
 				r.RouteTag = routeTag
-				packet := packets.add(conn, f.id, r.Target, reply, true, maxDatagramFlows)
+				var packetAllow func(string) bool
+				if r.PacketAddr {
+					routeID, grantRef, hopLimit := r.Route, r.Grant, r.HopLimit
+					packetAllow = func(dst string) bool {
+						_, allowedPacket := authorizeQUIC(allowed, peer, Request{Route: routeID, Grant: grantRef, HopLimit: hopLimit, Target: dst}, true)
+						return allowedPacket
+					}
+				}
+				packet := packets.add(conn, f.id, r.Target, r.PacketAddr, packetAllow, reply, true, maxDatagramFlows)
 				if packet == nil {
 					_ = reject(f.id, 0xa)
 					continue

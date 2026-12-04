@@ -211,6 +211,9 @@ func (c *TCPClient) open(ctx context.Context, r Request, packet bool) (*TCPFlow,
 		}
 		// Capacity rejection precedes OPEN. Never replay requests that reached the link.
 		if !errors.Is(err, errTCPLinkCapacity) {
+			if err == nil && packet && flow != nil {
+				flow.quicMode = c.getQuicMode()
+			}
 			return flow, err
 		}
 	}

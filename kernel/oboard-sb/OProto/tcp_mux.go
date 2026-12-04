@@ -88,6 +88,10 @@ type TCPFlow struct {
 	resultDone                         chan struct{}
 	resultOK                           bool
 	packet                             bool
+	packetAddr                         bool
+	packetAllow                        func(string) bool
+	quicMode                           string
+	server                             bool
 	packets                            []queuedTCPPacket
 	packetBytes                        int
 	nativePacketBytes                  int
@@ -620,6 +624,9 @@ func (l *TCPLink) sendCredits(flowID uint32, flowCredit, linkCredit uint64) {
 }
 
 func nativeOpen(r Request, packet, native, allowFallback bool) ([]byte, error) {
+	if !packet && r.PacketAddr {
+		return nil, errors.New("OProto packet address mode is only valid for datagram flows")
+	}
 	b, err := openBody(r, 0)
 	if err == nil {
 		if packet {
@@ -631,15 +638,28 @@ func nativeOpen(r Request, packet, native, allowFallback bool) ([]byte, error) {
 					b[17] = 1
 				}
 			}
+			if r.PacketAddr {
+				b[19] = openFlagPacketAddr
+			} else {
+				b[19] = 0
+			}
 		} else {
-			b[16], b[17] = 1, 0
+			b[16], b[17], b[19] = 1, 0, 0
 		}
 	}
 	return b, err
 }
 
 func parseNativeOpen(b []byte) (Request, []byte, error) {
-	if len(b) < 20 || !(b[16] == 1 && b[17] == 0 || b[16] == 2 && (b[17] == 1 || b[17] == 2 || b[17] == 3)) || b[18] == 0 || b[19] != 0 {
+	if len(b) < 20 || b[18] == 0 {
+		return Request{}, nil, errProtocol
+	}
+	var packetAddr bool
+	switch {
+	case b[16] == 1 && b[17] == 0 && b[19] == 0:
+	case b[16] == 2 && (b[17] == 1 || b[17] == 2 || b[17] == 3) && (b[19] == 0 || b[19] == openFlagPacketAddr):
+		packetAddr = b[19] == openFlagPacketAddr
+	default:
 		return Request{}, nil, errProtocol
 	}
 	target, initial, err := parseTarget(b[20:])
@@ -650,7 +670,7 @@ func parseNativeOpen(b []byte) (Request, []byte, error) {
 	if err != nil {
 		return Request{}, nil, errProtocol
 	}
-	return Request{Route: binary.BigEndian.Uint64(b), Grant: binary.BigEndian.Uint64(b[8:]), HopLimit: b[18], Target: target}, initial, nil
+	return Request{Route: binary.BigEndian.Uint64(b), Grant: binary.BigEndian.Uint64(b[8:]), HopLimit: b[18], Target: target, PacketAddr: packetAddr}, initial, nil
 }
 
 func (l *TCPLink) Open(ctx context.Context, r Request) (*TCPFlow, error) {
@@ -699,6 +719,7 @@ func (l *TCPLink) openFlow(ctx context.Context, r Request, packet, native, allow
 	l.next += 2
 	flow := l.newFlow(id)
 	flow.packet, flow.native, flow.allowFallback = packet, native, allowFallback
+	flow.packetAddr = packet && r.PacketAddr
 	if packet {
 		flow.packetWake = make(chan struct{}, 1)
 		target, _ := CanonicalTarget(r.Target)
@@ -900,13 +921,22 @@ func (l *TCPLink) handleOpen(ctx context.Context, f frame) bool {
 	admitted := !l.draining && len(l.flows) < maxFlows && allowed
 	r.RouteTag = routeTag
 	flow := l.newFlow(f.id)
+	flow.server = true
 	flow.packet = isPacket
+	flow.packetAddr = isPacket && r.PacketAddr
 	flow.native = isNative
 	flow.allowFallback = allowFallback
 	if flow.packet {
 		flow.packetWake = make(chan struct{}, 1)
 		flow.target = packetAddress(r.Target)
 		flow.packetLimit = uint16(min(65507, l.flowCredit, l.sendLimit))
+		if flow.packetAddr {
+			routeID, grantRef, hopLimit := r.Route, r.Grant, r.HopLimit
+			flow.packetAllow = func(dst string) bool {
+				_, ok := l.allow(Request{Route: routeID, Grant: grantRef, HopLimit: hopLimit, Target: dst}, true)
+				return ok
+			}
+		}
 	}
 	if flow.native && !flow.allowFallback {
 		size := 0
@@ -1140,7 +1170,8 @@ func (f *TCPFlow) signalPacketLocked() {
 	}
 }
 
-func (f *TCPFlow) IsDatagram() bool { return f.packet }
+func (f *TCPFlow) IsDatagram() bool    { return f.packet }
+func (f *TCPFlow) HasPacketAddr() bool { return f.packetAddr }
 
 func (f *TCPFlow) FrontHeadroom() int { return recordFrontHeadroom }
 func (f *TCPFlow) RearHeadroom() int  { return recordRearHeadroom }
@@ -1335,14 +1366,6 @@ func (f *TCPFlow) ReadCached() *buf.Buffer {
 }
 
 func (f *TCPFlow) ReadBuffer(buffer *buf.Buffer) error {
-	if f.packet {
-		n, err := f.readPacket(buffer.FreeBytes())
-		if err != nil {
-			return err
-		}
-		buffer.Truncate(n)
-		return nil
-	}
 	n, err := f.Read(buffer.FreeBytes())
 	if err != nil {
 		return err
@@ -1352,23 +1375,66 @@ func (f *TCPFlow) ReadBuffer(buffer *buf.Buffer) error {
 }
 
 func (f *TCPFlow) ReadFrom(p []byte) (int, net.Addr, error) {
-	n, err := f.readPacket(p)
-	return n, f.target, err
+	if !f.packetAddr {
+		b, err := f.popPacket()
+		if err != nil {
+			return 0, nil, err
+		}
+		if len(b) > len(p) {
+			return 0, nil, io.ErrShortBuffer
+		}
+		return copy(p, b), f.target, nil
+	}
+	for {
+		b, err := f.popPacket()
+		if err != nil {
+			return 0, nil, err
+		}
+		addr, canonical, payload, err := decodePacketBody(b, f.packetAllow != nil)
+		if err != nil {
+			continue
+		}
+		if f.packetAllow != nil && !f.packetAllow(canonical) {
+			continue
+		}
+		if len(payload) > len(p) {
+			return 0, nil, io.ErrShortBuffer
+		}
+		return copy(p, payload), addr, nil
+	}
 }
 
 func (f *TCPFlow) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if f.packetAddr {
+		if !f.server && f.quicMode == QuicModeReject && isAddrPort443(addr, f.target) {
+			return len(p), nil
+		}
+		dropOnUoT := !f.server && f.quicMode == QuicModeRejectOnUoT && isAddrPort443(addr, f.target)
+		wire, err := encodePacketBody(addr, f.target, p)
+		if err != nil {
+			return 0, err
+		}
+		if err := f.writeWirePacket(wire, dropOnUoT); err != nil {
+			return 0, err
+		}
+		return len(p), nil
+	}
 	if addr != nil {
 		target, err := CanonicalTarget(addr.String())
 		if err != nil || target != string(f.target) {
 			return 0, errors.New("OProto UoT cannot change the authorized destination")
 		}
 	}
-	return f.writePacket(p)
+	if err := f.writeWirePacket(p, false); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }
 
 func (f *TCPFlow) Read(p []byte) (int, error) {
 	if f.packet {
-		return f.readPacket(p)
+		n, _, err := f.ReadFrom(p)
+		return n, err
 	}
 	if len(p) == 0 {
 		return 0, nil
@@ -1613,7 +1679,7 @@ func (f *TCPFlow) WriteVectorised(buffers []*buf.Buffer) error {
 func (f *TCPFlow) WriteBuffer(buffer *buf.Buffer) error {
 	defer buffer.Release()
 	if f.packet {
-		_, err := f.writePacket(buffer.Bytes())
+		_, err := f.WriteTo(buffer.Bytes(), nil)
 		return err
 	}
 	if buffer.IsEmpty() {
@@ -1723,7 +1789,7 @@ func (f *TCPFlow) sendDataBufferLocked(buffer *buf.Buffer, payloadLen int, now t
 
 func (f *TCPFlow) Write(p []byte) (int, error) {
 	if f.packet {
-		return f.writePacket(p)
+		return f.WriteTo(p, nil)
 	}
 	if len(p) == 0 {
 		return 0, nil
@@ -1951,16 +2017,16 @@ func (f *TCPFlow) HandshakeFailure(error) error {
 	return f.reportErr
 }
 
-func (f *TCPFlow) readPacket(p []byte) (int, error) {
+func (f *TCPFlow) popPacket() ([]byte, error) {
 	if !f.packet {
-		return 0, errProtocol
+		return nil, errProtocol
 	}
 	l := f.link
 	for {
 		l.mu.Lock()
 		if f.aborted || l.closed {
 			l.mu.Unlock()
-			return 0, net.ErrClosed
+			return nil, net.ErrClosed
 		}
 		if len(f.packets) > 0 {
 			pkt := f.packets[0]
@@ -1979,10 +2045,7 @@ func (f *TCPFlow) readPacket(p []byte) (int, error) {
 				}
 				f.removeIfDoneLocked()
 				l.mu.Unlock()
-				if len(b) > len(p) {
-					return 0, io.ErrShortBuffer
-				}
-				return copy(p, b), nil
+				return b, nil
 			}
 			f.tcpPacketBytes -= len(b)
 			f.recvConsumed += uint64(len(b))
@@ -1995,29 +2058,26 @@ func (f *TCPFlow) readPacket(p []byte) (int, error) {
 			f.removeIfDoneLocked()
 			l.mu.Unlock()
 			l.sendCredits(f.id, flowCredit, linkCredit)
-			if len(b) > len(p) {
-				return 0, io.ErrShortBuffer
-			}
-			return copy(p, b), nil
+			return b, nil
 		}
 		if f.remoteFinal {
 			l.mu.Unlock()
-			return 0, io.EOF
+			return nil, io.EOF
 		}
 		l.mu.Unlock()
 		select {
 		case <-f.packetWake:
 		case <-l.closeCh:
-			return 0, net.ErrClosed
+			return nil, net.ErrClosed
 		case <-f.readDeadline.Wait():
-			return 0, os.ErrDeadlineExceeded
+			return nil, os.ErrDeadlineExceeded
 		}
 	}
 }
 
-func (f *TCPFlow) writePacket(p []byte) (int, error) {
+func (f *TCPFlow) writeWirePacket(p []byte, dropOnUoT bool) error {
 	if !f.packet {
-		return 0, errProtocol
+		return errProtocol
 	}
 	f.sendMu.Lock()
 	defer f.sendMu.Unlock()
@@ -2026,12 +2086,12 @@ func (f *TCPFlow) writePacket(p []byte) (int, error) {
 		l.mu.Lock()
 		if l.closed || f.aborted || f.localFinal || !f.packetReady {
 			l.mu.Unlock()
-			return 0, net.ErrClosed
+			return net.ErrClosed
 		}
 		size := uint64(len(p))
 		if size > uint64(f.packetLimit) {
 			l.mu.Unlock()
-			return 0, errors.New("OProto UoT packet exceeds negotiated size")
+			return errors.New("OProto UoT packet exceeds negotiated size")
 		}
 		if f.native {
 			nativeUDP := l.nativeUDP
@@ -2041,37 +2101,43 @@ func (f *TCPFlow) writePacket(p []byte) (int, error) {
 			if !preferTCP && nativeUDP != nil {
 				err := nativeUDP.send(frame{datagramFrame, f.id, p})
 				if err == nil {
-					return len(p), nil
+					return nil
 				}
 				if !allowFallback {
-					return 0, err
+					return err
 				}
 			} else if !allowFallback {
-				return 0, errNativeUDPUnavailable
+				return errNativeUDPUnavailable
+			}
+			if dropOnUoT {
+				return nil
 			}
 			// Auto-mode seamless fallback: send via encrypted TCP UoT when native UDP is degraded or packet exceeds native MTU.
 			l.mu.Lock()
 			if l.closed || f.aborted || f.localFinal || !f.packetReady {
 				l.mu.Unlock()
-				return 0, net.ErrClosed
+				return net.ErrClosed
 			}
+		} else if dropOnUoT {
+			l.mu.Unlock()
+			return nil
 		}
 		if size <= min(f.sendLimit-f.sendBytes, l.sendLimit-l.sendBytes) {
 			f.sendBytes += size
 			l.sendBytes += size
 			l.mu.Unlock()
 			if err := l.sendDatagramOverTCP(f.id, p); err != nil {
-				return 0, err
+				return err
 			}
-			return len(p), nil
+			return nil
 		}
 		l.mu.Unlock()
 		select {
 		case <-f.writeWake:
 		case <-l.closeCh:
-			return 0, net.ErrClosed
+			return net.ErrClosed
 		case <-f.writeDeadline.Wait():
-			return 0, os.ErrDeadlineExceeded
+			return os.ErrDeadlineExceeded
 		}
 	}
 }
@@ -2101,11 +2167,7 @@ func (l *TCPLink) sendDatagramOverTCP(flowID uint32, p []byte) error {
 }
 
 func (f *TCPFlow) PacketConnHandshakeSuccess(downstream net.PacketConn) error {
-	if u, ok := downstream.(interface{ Upstream() any }); ok {
-		if inner, ok := u.Upstream().(net.PacketConn); ok && inner != nil {
-			downstream = inner
-		}
-	}
+	downstream = unwrapPacketConn(downstream)
 	downstreamLimit := uint16(65507)
 	if next, ok := downstream.(*TCPFlow); ok && next.packet {
 		next.link.mu.Lock()
