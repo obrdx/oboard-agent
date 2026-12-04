@@ -59,7 +59,7 @@ func TestTCPHandshakeDirectionalRecordsAndRekey(t *testing.T) {
 	}
 	result := make(chan outcome, 1)
 	go func() {
-		keys, _, err := serverTCPHandshake(server, func(handle [8]byte) (PSKCredential, bool) { return p, handle == p.Handle })
+		keys, _, err := serverTCPHandshake(server, matchSinglePeer(p))
 		result <- outcome{keys, err}
 	}()
 	c, err := clientTCPHandshake(client, p)
@@ -325,13 +325,13 @@ func (c *recordingHandshakeConn) Write(p []byte) (int, error) {
 
 func TestNativeChallengeBindsFINISHToServerHello(t *testing.T) {
 	p := PSKCredential{Handle: [8]byte{1}, Key: [16]byte{2}, ClientID: [16]byte{3}, ServerID: [16]byte{4}}
-	lookup := func(handle [8]byte) (PSKCredential, bool) { return p, handle == p.Handle }
+	match := matchSinglePeer(p)
 	client, server := net.Pipe()
 	defer client.Close()
 	defer server.Close()
 	recorded := &recordingHandshakeConn{Conn: client}
 	done := make(chan error, 1)
-	go func() { _, _, err := serverTCPHandshake(server, lookup); done <- err }()
+	go func() { _, _, err := serverTCPHandshake(server, match); done <- err }()
 	if _, err := clientTCPHandshake(recorded, p); err != nil {
 		t.Fatal(err)
 	}
@@ -343,7 +343,7 @@ func TestNativeChallengeBindsFINISHToServerHello(t *testing.T) {
 	defer client.Close()
 	defer server.Close()
 	_ = client.SetDeadline(time.Now().Add(2 * time.Second))
-	go func() { _, _, err := serverTCPHandshake(server, lookup); done <- err }()
+	go func() { _, _, err := serverTCPHandshake(server, match); done <- err }()
 	b := recorded.wire.Bytes()
 	if _, err := client.Write(b[:clientHelloSize]); err != nil {
 		t.Fatal(err)

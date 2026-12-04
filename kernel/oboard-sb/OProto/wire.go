@@ -18,11 +18,20 @@ const (
 	open               = 3
 	openOK             = 4
 	openErr            = 5
+	pingFrame          = 0x10
+	pongFrame          = 0x11
 	goAway             = 0x12
 	paddingFrame       = 0x14
-	maxFlows           = 64
+	maxFlows           = 256
 	openFlagPacketAddr = 0x01
 )
+
+func goAwayBody(code uint16, lastID uint32) []byte {
+	var b [6]byte
+	binary.BigEndian.PutUint16(b[:2], code)
+	binary.BigEndian.PutUint32(b[2:6], lastID)
+	return b[:]
+}
 
 var errProtocol = errors.New("invalid OProto control frame")
 

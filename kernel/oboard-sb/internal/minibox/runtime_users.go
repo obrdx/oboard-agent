@@ -254,7 +254,7 @@ func (r *RuntimeUsers) canRestoreUser(entry UserInstallEntry) bool {
 		return c.PSK != "" && c.Password == "" && c.UUID == "" && c.UserKey == "" && c.Flow == ""
 	case runtimeuser.CapabilityVLESS:
 		return c.UUID != "" && c.Password == "" && c.PSK == "" && c.UserKey == ""
-	case runtimeuser.CapabilityHysteria2, runtimeuser.CapabilityShadowsocksMulti:
+	case runtimeuser.CapabilityHysteria2, runtimeuser.CapabilityShadowsocksMulti, runtimeuser.CapabilityOProto:
 		return c.Password != "" && c.UUID == "" && c.PSK == "" && c.UserKey == "" && c.Flow == ""
 	default:
 		return false
@@ -834,6 +834,25 @@ func (r *RuntimeUsers) validateSnapshot(snapshot *UserSnapshot) error {
 		}
 		if _, ok := r.instance.Outbound().Outbound(entry.RouteOutbound); !ok {
 			return fmt.Errorf("%w: %s", ErrUserInstallMissingOutbound, entry.RouteOutbound)
+		}
+		if r.inboundCapability(entry.InboundTag) == runtimeuser.CapabilityOProto {
+			c := entry.Credential
+			if c.Password == "" || c.UserKey != "" || c.PSK != "" || c.UUID != "" || c.Flow != "" {
+				return ErrUserInstallIllegal
+			}
+			in, _ := r.instance.Inbound().Get(entry.InboundTag)
+			if validator, ok := in.(interface{ ValidateCredential(string) error }); ok {
+				if err := validator.ValidateCredential(c.Password); err != nil {
+					return err
+				}
+			}
+			if keys[entry.InboundTag] == nil {
+				keys[entry.InboundTag] = map[string]bool{}
+			}
+			if keys[entry.InboundTag][c.Password] {
+				return ErrUserInstallIllegal
+			}
+			keys[entry.InboundTag][c.Password] = true
 		}
 		if r.inboundCapability(entry.InboundTag) == runtimeuser.CapabilitySnellPSK {
 			c := entry.Credential

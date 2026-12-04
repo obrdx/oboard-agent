@@ -14,6 +14,7 @@ const (
 	CapabilityHysteria2        = "hysteria2"
 	CapabilityShadowsocksMulti = "shadowsocks-multi"
 	CapabilitySnellPSK         = "snell-psk"
+	CapabilityOProto           = "oproto"
 )
 
 // Spec is one inbound authentication identity. Exactly one of UUID, Password,

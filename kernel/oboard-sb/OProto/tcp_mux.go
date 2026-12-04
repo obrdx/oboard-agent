@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -27,17 +28,26 @@ const (
 	maxDataFrame         = 10
 	initialFlowCredit    = 1 << 20
 	maxFlowCredit        = 4 << 20
-	initialLinkCredit    = 16 << 20
-	maxLinkCredit        = 32 << 20
+	initialLinkCredit    = 32 << 20
+	maxLinkCredit        = 64 << 20
 	tcpReadBufferSize    = 256 << 10
-	nativeQueuePackets   = 128
-	nativeQueueFlowBytes = 128 << 10
-	nativeQueueLinkBytes = 1 << 20
-	uotQueuePackets      = 64
-	uotQueueFlowBytes    = 128 << 10
+	nativeQueuePackets   = 256
+	nativeQueueFlowBytes = 256 << 10
+	nativeQueueLinkBytes = 2 << 20
+	uotQueuePackets      = 128
+	uotQueueFlowBytes    = 256 << 10
 )
 
-var errTCPLinkCapacity = errors.New("OProto TCP link capacity exhausted")
+var (
+	errTCPLinkCapacity       = errors.New("OProto TCP link capacity exhausted")
+	errRetryCredit           = errors.New("retry flow credit")
+	tcpKeepaliveInterval     = 25 * time.Second
+	tcpKeepaliveTimeout      = 10 * time.Second
+	tcpClientIdleLinkTimeout = 120 * time.Second
+	tcpServerIdleLinkTimeout = 180 * time.Second
+	tcpIdleUDPFlowTimeout    = 120 * time.Second
+	gracefulDrainTimeout     = 2 * time.Second
+)
 
 type TCPLink struct {
 	nativeUDP *nativeUDPLink
@@ -46,6 +56,7 @@ type TCPLink struct {
 	br                                 *bufio.Reader
 	sender, receiver                   *recordDirection
 	pendingEarly                       *pendingEarlyHandshake
+	earlyReady                         chan struct{}
 	pendingHub                         *NativeUDPHub
 	pendingExpected                    netip.AddrPort
 	pendingOwnUDP                      bool
@@ -68,6 +79,12 @@ type TCPLink struct {
 	recvWindow                         uint64
 	flowCredit                         uint64
 	nativeQueued                       int
+	lastActivity                       atomic.Int64
+	idleSince                          time.Time
+	pingPending                        bool
+	pingSentAt                         time.Time
+	pingNonce                          [8]byte
+	onClose                            func()
 	handler                            TCPHandler
 	allow                              func(Request, bool) (string, bool)
 }
@@ -110,6 +127,7 @@ type TCPFlow struct {
 	sendMu                             sync.Mutex
 	burstBytes                         uint64
 	lastWrite                          time.Time
+	lastActive                         atomic.Int64
 	readDeadline, writeDeadline        pipe.Deadline
 	sendLimit, sendBytes               uint64
 	recvLimit, recvBytes, recvConsumed uint64
@@ -188,6 +206,10 @@ func startTCPLinkEx(ctx context.Context, socket net.Conn, k tcpKeys, handler TCP
 		cfg, _ := resolveShaping(nil)
 		shaper = newTrafficShaper(cfg)
 	}
+	if tc, ok := socket.(*net.TCPConn); ok {
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(30 * time.Second)
+	}
 	br := k.reader
 	if br == nil {
 		br = bufio.NewReaderSize(socket, tcpReadBufferSize)
@@ -209,14 +231,17 @@ func startTCPLinkEx(ctx context.Context, socket net.Conn, k tcpKeys, handler TCP
 		recvLimit:  initialLinkCredit,
 		recvWindow: initialLinkCredit,
 	}
+	l.lastActivity.Store(time.Now().UnixNano())
 
-	// Non-blocking client 0-RTT startup: ServerHello + Server SETTINGS arrive in readLoop.
+	// Non-blocking client 0-RTT startup: ServerHello + Server SETTINGS arrive in readLoop,
+	// upgrading both directions to X25519 PFS before any post-OPEN frames are transmitted.
 	if k.pendingEarly != nil {
 		if handler != nil {
 			l.releaseReadBuf()
 			return nil, errProtocol
 		}
 		l.pendingEarly = k.pendingEarly
+		l.earlyReady = make(chan struct{})
 		l.pendingHub = hub
 		l.pendingExpected = expected
 		l.pendingOwnUDP = ownUDP
@@ -224,12 +249,21 @@ func startTCPLinkEx(ctx context.Context, socket net.Conn, k tcpKeys, handler TCP
 		l.flowCredit = 16384
 		l.sendLimit = 16384
 		f := l.newFlow(1)
+		f.packet = k.earlyPacket
+		f.native = k.earlyNative
+		f.allowFallback = k.earlyFallback
+		f.packetAddr = k.earlyPacketAddr
+		if f.packet {
+			f.packetWake = make(chan struct{}, 1)
+			f.target = packetAddress(k.earlyTarget)
+		}
 		f.sendLimit = 16384
 		f.sendBytes = k.earlyBytes
 		l.sendBytes = k.earlyBytes
 		l.next = 3
 		stop := context.AfterFunc(ctx, func() { _ = l.Close() })
 		go func() { defer stop(); defer l.Close(); l.readLoop(ctx) }()
+		go l.maintain(ctx)
 		return l, nil
 	}
 
@@ -239,6 +273,14 @@ func startTCPLinkEx(ctx context.Context, socket net.Conn, k tcpKeys, handler TCP
 			return nil, errProtocol
 		}
 		f := l.newFlow(1)
+		f.packet = k.earlyPacket
+		f.native = k.earlyNative
+		f.allowFallback = k.earlyFallback
+		f.packetAddr = k.earlyPacketAddr
+		if f.packet {
+			f.packetWake = make(chan struct{}, 1)
+			f.target = packetAddress(k.earlyTarget)
+		}
 		f.sendLimit = 16384
 		f.sendBytes = k.earlyBytes
 		l.sendBytes = k.earlyBytes
@@ -301,6 +343,7 @@ func startTCPLinkEx(ctx context.Context, socket net.Conn, k tcpKeys, handler TCP
 	}
 	stop := context.AfterFunc(ctx, func() { _ = l.Close() })
 	go func() { defer stop(); defer l.Close(); l.readLoop(ctx) }()
+	go l.maintain(ctx)
 	return l, nil
 }
 
@@ -366,20 +409,24 @@ func (p TCPPeer) authorize(r Request, isDatagram bool) (string, bool) {
 
 // ServeTCPLink serves a single transport connection using explicitly provisioned credentials.
 func ServeTCPLink(ctx context.Context, socket net.Conn, peers map[[8]byte]TCPPeer, handler TCPHandler, hubs ...*NativeUDPHub) error {
-	return serveTCPLink(ctx, socket, peers, handler, nil, nil, hubs...)
+	return serveTCPLinkStore(ctx, socket, NewTCPPeerStore(peers), handler, nil, nil, hubs...)
 }
 
 func serveTCPLink(ctx context.Context, socket net.Conn, peers map[[8]byte]TCPPeer, handler TCPHandler, authority *ManagedAuthority, shaper *trafficShaper, hubs ...*NativeUDPHub) error {
+	return serveTCPLinkStore(ctx, socket, NewTCPPeerStore(peers), handler, authority, shaper, hubs...)
+}
+
+func serveTCPLinkStore(ctx context.Context, socket net.Conn, store *TCPPeerStore, handler TCPHandler, authority *ManagedAuthority, shaper *trafficShaper, hubs ...*NativeUDPHub) error {
 	defer socket.Close()
 	var hub *NativeUDPHub
 	if len(hubs) != 0 {
 		hub = hubs[0]
 	}
-	if handler == nil {
+	if handler == nil || store == nil {
 		return errProtocol
 	}
 	authorize := func(p PSKCredential, r Request, isDatagram bool) (string, bool) {
-		return peers[p.Handle].authorize(r, isDatagram)
+		return store.Authorize(p.Handle, r, isDatagram)
 	}
 	var verify func(PSKCredential) error
 	var accept coldAcceptFunc
@@ -387,11 +434,11 @@ func serveTCPLink(ctx context.Context, socket net.Conn, peers map[[8]byte]TCPPee
 		verify = func(p PSKCredential) error {
 			return authority.verify(ctx, p.Handle)
 		}
-		accept = func(p PSKCredential, id coldReplayID, stamp int64, epoch [16]byte, req Request) error {
+		accept = func(p PSKCredential, id coldReplayID, stamp int64, epoch [16]byte, req Request, isPacket bool) error {
 			if epoch == [16]byte{} {
 				return errProtocol
 			}
-			if _, ok := authorize(p, req, false); !ok {
+			if _, ok := authorize(p, req, isPacket); !ok {
 				return errProtocol
 			}
 			return authority.accept(ctx, id, stamp, epoch)
@@ -399,10 +446,7 @@ func serveTCPLink(ctx context.Context, socket net.Conn, peers map[[8]byte]TCPPee
 	}
 	br := bufio.NewReaderSize(socket, tcpReadBufferSize)
 	srvSettings := appendFrame(nil, tcpSettings(maxFlows, hub != nil))
-	keys, credential, err := negotiateTCPServerEx(socket, br, func(handle [8]byte) (PSKCredential, bool) {
-		p, ok := peers[handle]
-		return p.Credential, ok
-	}, verify, accept, srvSettings)
+	keys, credential, err := negotiateTCPServerEx(ctx, socket, br, store.Match, verify, accept, srvSettings)
 	if err != nil {
 		return err
 	}
@@ -414,12 +458,168 @@ func serveTCPLink(ctx context.Context, socket net.Conn, peers map[[8]byte]TCPPee
 	if err != nil {
 		return err
 	}
+	store.registerLink(credential.Handle, credential.Key, l)
+	defer store.unregisterLink(l)
 	select {
 	case <-l.closeCh:
 		return nil
 	case <-ctx.Done():
-		_ = l.Close()
+		_ = l.Drain(gracefulDrainTimeout)
 		return ctx.Err()
+	}
+}
+
+func (l *TCPLink) touchActivity() {
+	l.lastActivity.Store(time.Now().UnixNano())
+}
+
+func (l *TCPLink) waitEarlyReady() error {
+	if l.earlyReady == nil {
+		return nil
+	}
+	select {
+	case <-l.earlyReady:
+		return nil
+	case <-l.closeCh:
+		return net.ErrClosed
+	}
+}
+
+// Drain marks the link draining, sends GOAWAY (0x12) so the peer stops opening new flows,
+// waits up to grace for active flows to finish, and then closes the underlying connection.
+func (l *TCPLink) Drain(grace time.Duration) error {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil
+	}
+	wasDraining := l.draining
+	l.draining = true
+	lastID := l.last
+	if l.handler == nil && l.next >= 2 {
+		lastID = l.next - 2
+	}
+	l.signalLocked()
+	l.mu.Unlock()
+
+	if !wasDraining {
+		_ = l.send(frame{goAway, 0, goAwayBody(0, lastID)})
+	}
+	if grace > 0 {
+		deadline := time.NewTimer(grace)
+		defer deadline.Stop()
+		for {
+			l.mu.Lock()
+			if l.closed || len(l.flows) == 0 {
+				l.mu.Unlock()
+				break
+			}
+			ch := l.changed
+			l.mu.Unlock()
+			select {
+			case <-ch:
+			case <-l.closeCh:
+				return nil
+			case <-deadline.C:
+				return l.Close()
+			}
+		}
+	}
+	return l.Close()
+}
+
+// maintain drives active PING/PONG dead-peer detection, idle UDP flow reaping, and idle link cleanup.
+func (l *TCPLink) maintain(ctx context.Context) {
+	kaInterval := tcpKeepaliveInterval
+	kaTimeout := tcpKeepaliveTimeout
+	udpIdle := tcpIdleUDPFlowTimeout
+	linkIdle := tcpClientIdleLinkTimeout
+	if l.handler != nil {
+		linkIdle = tcpServerIdleLinkTimeout
+	}
+	step := 5 * time.Second
+	for _, d := range []time.Duration{kaInterval / 2, kaTimeout / 2, udpIdle / 2, linkIdle / 2} {
+		if d > 0 && d < step {
+			step = d
+		}
+	}
+	if step < 10*time.Millisecond {
+		step = 10 * time.Millisecond
+	}
+	tick := time.NewTicker(step)
+	defer tick.Stop()
+
+	for {
+		select {
+		case <-l.closeCh:
+			return
+		case <-ctx.Done():
+			return
+		case now := <-tick.C:
+			var expiredUDP []*TCPFlow
+			var sendPing []byte
+			shouldClose := false
+
+			l.mu.Lock()
+			if l.closed {
+				l.mu.Unlock()
+				return
+			}
+			// 1. Reap idle UDP flows (matching QUIC datagramSet.reap semantics).
+			if udpIdle > 0 {
+				for _, f := range l.flows {
+					if f.packet && !f.aborted {
+						if last := f.lastActive.Load(); last > 0 && now.Sub(time.Unix(0, last)) >= udpIdle {
+							expiredUDP = append(expiredUDP, f)
+						}
+					}
+				}
+			}
+			// 2. Idle link detection when zero active flows exist.
+			if len(l.flows) == 0 {
+				if l.idleSince.IsZero() {
+					l.idleSince = now
+				} else if linkIdle > 0 && now.Sub(l.idleSince) >= linkIdle {
+					shouldClose = true
+				}
+			} else {
+				l.idleSince = time.Time{}
+			}
+			// 3. Active PING / zombie half-open link detection (only after early handshake completes).
+			if !shouldClose && l.pendingEarly == nil {
+				if l.pingPending {
+					if kaTimeout > 0 && now.Sub(l.pingSentAt) >= kaTimeout {
+						shouldClose = true
+					}
+				} else if kaInterval > 0 {
+					lastAct := time.Unix(0, l.lastActivity.Load())
+					if now.Sub(lastAct) >= kaInterval {
+						var nonce [8]byte
+						if _, err := rand.Read(nonce[:]); err == nil {
+							l.pingPending = true
+							l.pingSentAt = now
+							l.pingNonce = nonce
+							sendPing = nonce[:]
+						}
+					}
+				}
+			}
+			l.mu.Unlock()
+
+			for _, f := range expiredUDP {
+				_ = f.Close()
+			}
+			if shouldClose {
+				_ = l.Close()
+				return
+			}
+			if len(sendPing) == 8 {
+				if err := l.send(frame{pingFrame, 0, sendPing}); err != nil {
+					_ = l.Close()
+					return
+				}
+			}
+		}
 	}
 }
 
@@ -462,8 +662,13 @@ func (l *TCPLink) Close() error {
 	closeUDP := l.closeUDP
 	pendingHub := l.pendingHub
 	pendingOwnUDP := l.pendingOwnUDP
+	onClose := l.onClose
 	l.pendingHub = nil
+	l.onClose = nil
 	l.mu.Unlock()
+	if onClose != nil {
+		onClose()
+	}
 	if native != nil {
 		native.close()
 		if closeUDP {
@@ -534,11 +739,16 @@ func (l *TCPLink) newFlow(id uint32) *TCPFlow {
 		openResult:    make(chan bool, 1),
 		resultDone:    make(chan struct{}),
 	}
+	f.lastActive.Store(time.Now().UnixNano())
 	l.flows[id] = f
+	l.idleSince = time.Time{}
 	return f
 }
 
 func (l *TCPLink) send(f frame) error {
+	if err := l.waitEarlyReady(); err != nil {
+		return err
+	}
 	l.writeMu.Lock()
 	defer l.writeMu.Unlock()
 	return l.sendLocked(f)
@@ -557,6 +767,7 @@ func (l *TCPLink) sendLocked(f frame) error {
 			_ = l.Close()
 			return err
 		}
+		l.touchActivity()
 		if l.shaper != nil {
 			l.shaper.recordSend(0, wireLen, 0)
 		}
@@ -577,6 +788,7 @@ func (l *TCPLink) sendLocked(f frame) error {
 			_ = l.Close()
 			return err
 		}
+		l.touchActivity()
 		if l.shaper != nil {
 			l.shaper.recordSend(0, size+recordOverhead, 0)
 		}
@@ -588,6 +800,9 @@ func (l *TCPLink) sendLocked(f frame) error {
 // sendCredits coalesces flow and link MAX_DATA updates into a single encrypted record.
 func (l *TCPLink) sendCredits(flowID uint32, flowCredit, linkCredit uint64) {
 	if flowCredit == 0 && linkCredit == 0 {
+		return
+	}
+	if l.waitEarlyReady() != nil {
 		return
 	}
 	var raw [32]byte
@@ -618,6 +833,7 @@ func (l *TCPLink) sendCredits(flowID uint32, flowCredit, linkCredit uint64) {
 		_ = l.Close()
 		return
 	}
+	l.touchActivity()
 	if l.shaper != nil {
 		l.shaper.recordSend(0, n+recordOverhead, 0)
 	}
@@ -705,6 +921,9 @@ func (l *TCPLink) openFlow(ctx context.Context, r Request, packet, native, allow
 	if err != nil {
 		return nil, err
 	}
+	if err = l.waitEarlyReady(); err != nil {
+		return nil, err
+	}
 	l.writeMu.Lock()
 	defer l.writeMu.Unlock()
 	if err = ctx.Err(); err != nil {
@@ -735,13 +954,17 @@ func (l *TCPLink) openFlow(ctx context.Context, r Request, packet, native, allow
 func (l *TCPLink) readLoop(ctx context.Context) {
 	defer l.releaseReadBuf()
 	if l.pendingEarly != nil {
-		receiver, udpRoot, srvSettings, err := completeEarlyClient(l.Conn, l.br, l.pendingEarly)
+		pfsSender, pfsReceiver, udpRoot, srvSettings, err := completeEarlyClient(l.Conn, l.br, l.pendingEarly)
 		if err != nil {
 			return
 		}
-		l.receiver = receiver
-		l.pendingEarly = nil
+		l.writeMu.Lock()
+		l.sender = pfsSender
+		l.writeMu.Unlock()
+		l.receiver = pfsReceiver
+		l.touchActivity()
 		l.mu.Lock()
+		l.pendingEarly = nil
 		if l.closed {
 			l.mu.Unlock()
 			return
@@ -772,6 +995,9 @@ func (l *TCPLink) readLoop(ctx context.Context) {
 		} else if ownUDP && hub != nil {
 			_ = hub.Close()
 		}
+		if l.earlyReady != nil {
+			close(l.earlyReady)
+		}
 		l.signalLocked()
 		l.mu.Unlock()
 	}
@@ -784,6 +1010,7 @@ func (l *TCPLink) readLoop(ctx context.Context) {
 			if err != nil {
 				return
 			}
+			l.touchActivity()
 			raw := b.Bytes()
 			if len(raw) >= 8 && raw[0] == dataFrame && raw[1] == 0 {
 				bodyLen := int(binary.BigEndian.Uint16(raw[6:8]))
@@ -851,11 +1078,20 @@ func (l *TCPLink) readLoop(ctx context.Context) {
 			if !l.handleFlowFrame(f) {
 				return
 			}
-		case 0x10:
-			if f.id != 0 || len(f.body) != 8 || l.send(frame{0x11, 0, f.body}) != nil {
+		case pingFrame:
+			if f.id != 0 || len(f.body) != 8 || l.send(frame{pongFrame, 0, f.body}) != nil {
 				return
 			}
-		case 0x11, paddingFrame:
+		case pongFrame:
+			if f.id != 0 || len(f.body) != 8 {
+				return
+			}
+			l.mu.Lock()
+			if l.pingPending && bytes.Equal(f.body, l.pingNonce[:]) {
+				l.pingPending = false
+			}
+			l.mu.Unlock()
+		case paddingFrame:
 			if f.id != 0 {
 				return
 			}
@@ -1094,6 +1330,7 @@ func (f *TCPFlow) receiveLocked(b []byte) bool {
 		l.recvConsumed += size
 	} else if f.packet {
 		if f.packetReady {
+			f.lastActive.Store(time.Now().UnixNano())
 			if len(f.packets) < uotQueuePackets && f.tcpPacketBytes+len(b) <= uotQueueFlowBytes {
 				f.packets = append(f.packets, queuedTCPPacket{body: bytes.Clone(b), viaTCP: true})
 				f.tcpPacketBytes += len(b)
@@ -1599,6 +1836,9 @@ func (f *TCPFlow) WriteVectorised(buffers []*buf.Buffer) error {
 		return nil
 	}
 	if canBatch {
+		if err := l.waitEarlyReady(); err != nil {
+			return err
+		}
 		l.mu.Lock()
 		if f.localFinal || f.aborted || l.closed {
 			l.mu.Unlock()
@@ -1648,6 +1888,7 @@ func (f *TCPFlow) WriteVectorised(buffers []*buf.Buffer) error {
 				_ = l.Close()
 				return err
 			}
+			l.touchActivity()
 			shaper.payloadBytes.Add(totalBytes)
 			shaper.wireBytes.Add(uint64(wireTotal))
 			shaper.recordsSent.Add(uint64(nonEmpty))
@@ -1717,10 +1958,12 @@ func (f *TCPFlow) WriteBuffer(buffer *buf.Buffer) error {
 			avail := min(f.sendLimit-f.sendBytes, l.sendLimit-l.sendBytes)
 			if uint64(buffer.Len()) <= avail {
 				n := buffer.Len()
-				f.sendBytes += uint64(n)
-				l.sendBytes += uint64(n)
 				l.mu.Unlock()
-				if err := f.sendDataBufferLocked(buffer, n, now); err != nil {
+				err := f.sendDataBufferLocked(buffer, n, now)
+				if errors.Is(err, errRetryCredit) {
+					continue
+				}
+				if err != nil {
 					return err
 				}
 				f.burstBytes += uint64(n)
@@ -1746,29 +1989,44 @@ func (f *TCPFlow) WriteBuffer(buffer *buf.Buffer) error {
 
 func (f *TCPFlow) sendDataBufferLocked(buffer *buf.Buffer, payloadLen int, now time.Time) error {
 	l := f.link
+	if err := l.waitEarlyReady(); err != nil {
+		return err
+	}
 	shaper := l.shaper
+	// Compute and sleep any pacing delay BEFORE claiming sendBytes so deadline/cancel cannot desync framing counts.
+	if shaper.pacingEnabled() {
+		l.writeMu.Lock()
+		estPad := 0
+		if shaper.paddingEnabled() {
+			estPad = min(shaper.cfg.maxPadBytes, max(0, shaper.cfg.maxRecordSize-(8+payloadLen)))
+		}
+		pace := shaper.paceDelayLocked(now, 8+payloadLen+estPad+recordOverhead, f.burstBytes < 16<<10)
+		l.writeMu.Unlock()
+		if pace > 0 {
+			if err := f.sleepPacing(pace); err != nil {
+				return err
+			}
+		}
+	}
 	l.writeMu.Lock()
+	l.mu.Lock()
+	if f.localFinal || f.aborted || l.closed {
+		l.mu.Unlock()
+		l.writeMu.Unlock()
+		return net.ErrClosed
+	}
+	if uint64(payloadLen) > min(f.sendLimit-f.sendBytes, l.sendLimit-l.sendBytes) {
+		l.mu.Unlock()
+		l.writeMu.Unlock()
+		return errRetryCredit
+	}
+	f.sendBytes += uint64(payloadLen)
+	l.sendBytes += uint64(payloadLen)
+	l.mu.Unlock()
+
 	padBytes := 0
 	if shaper.paddingEnabled() {
 		padBytes = shaper.choosePaddingBytesLocked(8+payloadLen, shaper.cfg.maxRecordSize)
-	}
-	var pace time.Duration
-	if shaper.pacingEnabled() {
-		pace = shaper.paceDelayLocked(now, 8+payloadLen+padBytes+recordOverhead, f.burstBytes < 16<<10)
-	}
-	if pace > 0 {
-		l.writeMu.Unlock()
-		if err := f.sleepPacing(pace); err != nil {
-			return err
-		}
-		l.writeMu.Lock()
-		l.mu.Lock()
-		closed := l.closed
-		l.mu.Unlock()
-		if closed {
-			l.writeMu.Unlock()
-			return net.ErrClosed
-		}
 	}
 	if l.sender.needsRekey(1, uint64(8+payloadLen+padBytes)) {
 		if err := l.sender.sendRekey(l.Conn); err != nil {
@@ -1783,6 +2041,7 @@ func (f *TCPFlow) sendDataBufferLocked(buffer *buf.Buffer, payloadLen int, now t
 		_ = l.Close()
 		return err
 	}
+	l.touchActivity()
 	shaper.recordSend(payloadLen, wireLen, padBytes)
 	return nil
 }
@@ -1825,31 +2084,45 @@ func (f *TCPFlow) writeSliceLocked(p []byte) (int, error) {
 		}
 		n := int(min(uint64(len(p)), maxChunk, f.sendLimit-f.sendBytes, l.sendLimit-l.sendBytes))
 		if n != 0 {
+			l.mu.Unlock()
+			if err := l.waitEarlyReady(); err != nil {
+				return total, err
+			}
+			// Sleep pacing BEFORE claiming sendBytes so deadline/close never desyncs flow byte counts.
+			if shaper.pacingEnabled() {
+				l.writeMu.Lock()
+				estPad := 0
+				if shaper.paddingEnabled() {
+					estPad = min(shaper.cfg.maxPadBytes, max(0, shaper.cfg.maxRecordSize-(8+n)))
+				}
+				pace := shaper.paceDelayLocked(now, 8+n+estPad+recordOverhead, f.burstBytes < 16<<10)
+				l.writeMu.Unlock()
+				if pace > 0 {
+					if err := f.sleepPacing(pace); err != nil {
+						return total, err
+					}
+				}
+			}
+			l.writeMu.Lock()
+			l.mu.Lock()
+			if f.localFinal || f.aborted || l.closed {
+				l.mu.Unlock()
+				l.writeMu.Unlock()
+				return total, net.ErrClosed
+			}
+			n = int(min(uint64(len(p)), maxChunk, f.sendLimit-f.sendBytes, l.sendLimit-l.sendBytes))
+			if n == 0 {
+				l.mu.Unlock()
+				l.writeMu.Unlock()
+				continue
+			}
 			f.sendBytes += uint64(n)
 			l.sendBytes += uint64(n)
 			l.mu.Unlock()
-			l.writeMu.Lock()
+
 			padBytes := 0
 			if shaper.paddingEnabled() {
 				padBytes = shaper.choosePaddingBytesLocked(8+n, shaper.cfg.maxRecordSize)
-			}
-			var pace time.Duration
-			if shaper.pacingEnabled() {
-				pace = shaper.paceDelayLocked(now, 8+n+padBytes+recordOverhead, f.burstBytes < 16<<10)
-			}
-			if pace > 0 {
-				l.writeMu.Unlock()
-				if err := f.sleepPacing(pace); err != nil {
-					return total, err
-				}
-				l.writeMu.Lock()
-				l.mu.Lock()
-				closed := l.closed
-				l.mu.Unlock()
-				if closed {
-					l.writeMu.Unlock()
-					return total, net.ErrClosed
-				}
 			}
 			if l.sender.needsRekey(1, uint64(8+n+padBytes)) {
 				if err := l.sender.sendRekey(l.Conn); err != nil {
@@ -1864,6 +2137,7 @@ func (f *TCPFlow) writeSliceLocked(p []byte) (int, error) {
 				_ = l.Close()
 				return total, err
 			}
+			l.touchActivity()
 			shaper.recordSend(n, wireLen, padBytes)
 			f.burstBytes += uint64(n)
 			f.lastWrite = now
@@ -1883,9 +2157,21 @@ func (f *TCPFlow) writeSliceLocked(p []byte) (int, error) {
 	return total, nil
 }
 
+func (l *TCPLink) hasLiveFlowsLocked() bool {
+	for _, f := range l.flows {
+		if !(f.aborted && f.localFinal) {
+			return true
+		}
+	}
+	return false
+}
+
 func (f *TCPFlow) removeIfDoneLocked() {
 	if f.localFinal && f.remoteFinal && f.chunkCountLocked() == 0 && len(f.packets) == 0 {
 		delete(f.link.flows, f.id)
+		if len(f.link.flows) == 0 {
+			f.link.signalLocked()
+		}
 	}
 }
 
@@ -2075,10 +2361,112 @@ func (f *TCPFlow) popPacket() ([]byte, error) {
 	}
 }
 
+func (f *TCPFlow) popPacketBatch(max int) ([][]byte, error) {
+	if !f.packet {
+		return nil, errProtocol
+	}
+	if max <= 0 {
+		max = 1
+	}
+	l := f.link
+	for {
+		l.mu.Lock()
+		if f.aborted || l.closed {
+			l.mu.Unlock()
+			return nil, net.ErrClosed
+		}
+		if len(f.packets) > 0 {
+			count := min(len(f.packets), max)
+			out := make([][]byte, 0, count)
+			var tcpConsumed uint64
+			for i := 0; i < count; i++ {
+				pkt := f.packets[i]
+				f.packets[i] = queuedTCPPacket{}
+				b := pkt.body
+				f.packetBytes -= len(b)
+				if !pkt.viaTCP {
+					f.nativePacketBytes -= len(b)
+					l.nativeQueued -= len(b)
+				} else {
+					f.tcpPacketBytes -= len(b)
+					tcpConsumed += uint64(len(b))
+				}
+				out = append(out, b)
+			}
+			f.packets = f.packets[count:]
+			if len(f.packets) == 0 {
+				f.packets = f.packets[:0]
+			} else {
+				f.signalPacketLocked()
+			}
+			var flowCredit, linkCredit uint64
+			if tcpConsumed > 0 {
+				f.recvConsumed += tcpConsumed
+				l.recvConsumed += tcpConsumed
+				flowCredit = f.renewFlowLocked()
+				linkCredit = l.renewLinkLocked()
+			}
+			f.removeIfDoneLocked()
+			l.mu.Unlock()
+			if flowCredit > 0 || linkCredit > 0 {
+				l.sendCredits(f.id, flowCredit, linkCredit)
+			}
+			return out, nil
+		}
+		if f.remoteFinal {
+			l.mu.Unlock()
+			return nil, io.EOF
+		}
+		l.mu.Unlock()
+		select {
+		case <-f.packetWake:
+		case <-l.closeCh:
+			return nil, net.ErrClosed
+		case <-f.readDeadline.Wait():
+			return nil, os.ErrDeadlineExceeded
+		}
+	}
+}
+
+// ReadPackets drains up to max queued UDP packets under a single lock acquisition and coalesces credit updates.
+func (f *TCPFlow) ReadPackets(max int, alloc func(int) *buf.Buffer) ([]*buf.Buffer, []net.Addr, error) {
+	for {
+		rawBatch, err := f.popPacketBatch(max)
+		if err != nil {
+			return nil, nil, err
+		}
+		bufs := make([]*buf.Buffer, 0, len(rawBatch))
+		addrs := make([]net.Addr, 0, len(rawBatch))
+		for _, raw := range rawBatch {
+			var addr net.Addr = f.target
+			payload := raw
+			if f.packetAddr {
+				decodedAddr, canonical, decodedPayload, decErr := decodePacketBody(raw, f.packetAllow != nil)
+				if decErr != nil {
+					continue
+				}
+				if f.packetAllow != nil && !f.packetAllow(canonical) {
+					continue
+				}
+				addr = decodedAddr
+				payload = decodedPayload
+			}
+			b := alloc(len(payload))
+			_, _ = b.Write(payload)
+			bufs = append(bufs, b)
+			addrs = append(addrs, addr)
+		}
+		if len(bufs) > 0 {
+			return bufs, addrs, nil
+		}
+	}
+}
+
 func (f *TCPFlow) writeWirePacket(p []byte, dropOnUoT bool) error {
 	if !f.packet {
 		return errProtocol
 	}
+	f.lastActive.Store(time.Now().UnixNano())
 	f.sendMu.Lock()
 	defer f.sendMu.Unlock()
 	l := f.link
@@ -2143,6 +2531,9 @@ func (f *TCPFlow) writeWirePacket(p []byte, dropOnUoT bool) error {
 }
 
 func (l *TCPLink) sendDatagramOverTCP(flowID uint32, p []byte) error {
+	if err := l.waitEarlyReady(); err != nil {
+		return err
+	}
 	shaper := l.shaper
 	if shaper != nil && shaper.paddingEnabled() && len(p)+8 <= recordMax {
 		l.writeMu.Lock()
@@ -2160,6 +2551,7 @@ func (l *TCPLink) sendDatagramOverTCP(flowID uint32, p []byte) error {
 			_ = l.Close()
 			return err
 		}
+		l.touchActivity()
 		shaper.recordSend(len(p), wireLen, padBytes)
 		return nil
 	}
@@ -2214,6 +2606,8 @@ func (l *TCPLink) receiveNativeUDP(f frame) {
 		return
 	}
 	flow.preferTCPUntil = time.Time{}
+	flow.lastActive.Store(time.Now().UnixNano())
+	l.touchActivity()
 	flow.packets = append(flow.packets, queuedTCPPacket{body: f.body, viaTCP: false})
 	flow.nativePacketBytes += len(f.body)
 	flow.packetBytes += len(f.body)

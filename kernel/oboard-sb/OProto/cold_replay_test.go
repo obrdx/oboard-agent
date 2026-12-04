@@ -30,9 +30,9 @@ func TestColdTCPExecutesOnlyAfterAuthorityAccept(t *testing.T) {
 	received := make(chan *TCPLink, 1)
 	failed := make(chan error, 1)
 	go func() {
-		k, _, err := negotiateTCPServer(server, func(handle [8]byte) (PSKCredential, bool) { return p, handle == p.Handle },
-			func(_ PSKCredential, _ coldReplayID, _ int64, gotEpoch [16]byte, got Request) error {
-				if gotEpoch != epoch || got != req || !admitted.CompareAndSwap(false, true) {
+		k, _, err := negotiateTCPServer(server, matchSinglePeer(p),
+			func(_ PSKCredential, _ coldReplayID, _ int64, gotEpoch [16]byte, got Request, isPacket bool) error {
+				if isPacket || gotEpoch != epoch || got != req || !admitted.CompareAndSwap(false, true) {
 					return errColdReplayDisabled
 				}
 				return nil

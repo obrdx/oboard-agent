@@ -16,6 +16,8 @@ import (
 	protocol "github.com/OboardProject/oboard-agent/kernel/oboard-sb/OProto"
 	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/boxnet/common/dialer"
 	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/boxnet/common/listener"
+	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/runtimeuser"
+	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/inbound"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -33,11 +35,12 @@ const Type = "oproto"
 type hopLimitKey struct{}
 
 type InboundOptions struct {
-	Managed   *protocol.ManagedConfig  `json:"managed,omitempty"`
-	Shaping   *protocol.ShapingConfig  `json:"shaping,omitempty"`
-	NativeUDP bool                     `json:"native_udp,omitempty"`
-	Transport string                   `json:"transport,omitempty"`
-	TCPPeers  []protocol.TCPPeerConfig `json:"tcp_peers,omitempty"`
+	Managed      *protocol.ManagedConfig  `json:"managed,omitempty"`
+	ManagedUsers bool                     `json:"managed_users,omitempty"`
+	Shaping      *protocol.ShapingConfig  `json:"shaping,omitempty"`
+	NativeUDP    bool                     `json:"native_udp,omitempty"`
+	Transport    string                   `json:"transport,omitempty"`
+	TCPPeers     []protocol.TCPPeerConfig `json:"tcp_peers,omitempty"`
 	option.ListenOptions
 	TLS   protocol.TLSFiles `json:"tls"`
 	Peers []protocol.Policy `json:"peers"`
@@ -78,10 +81,12 @@ func RegisterOutbound(registry *outbound.Registry) {
 }
 
 type in struct {
-	authority *protocol.ManagedAuthority
-	shaping   *protocol.ShapingConfig
-	nativeUDP bool
-	tcpPeers  map[[8]byte]protocol.TCPPeer
+	authority    *protocol.ManagedAuthority
+	shaping      *protocol.ShapingConfig
+	nativeUDP    bool
+	managedUsers bool
+	transport    string
+	peerStore    *protocol.TCPPeerStore
 	inbound.Adapter
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -93,6 +98,72 @@ type in struct {
 	mu       sync.Mutex
 	done     chan struct{}
 	closed   bool
+}
+
+var _ runtimeuser.Inbound = (*in)(nil)
+
+func (h *in) RuntimeUsersCapability() string {
+	if h.peerStore != nil && h.transport == "tcp" && h.authority == nil {
+		return runtimeuser.CapabilityOProto
+	}
+	return ""
+}
+
+func (h *in) ValidateCredential(cred string) error {
+	if _, err := protocol.ParsePSKCredential(cred); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (h *in) UpdateRuntimeUsers(specs []runtimeuser.Spec) error {
+	if h.peerStore == nil || h.authority != nil {
+		return errors.New("OProto inbound does not support runtime users")
+	}
+	if len(specs) == 0 {
+		h.peerStore.Replace(nil)
+		return nil
+	}
+	cfg := make([]protocol.TCPPeerConfig, 0, len(specs))
+	for _, spec := range specs {
+		if spec.Password == "" {
+			return errors.New("OProto runtime user requires a credential")
+		}
+		cfg = append(cfg, protocol.TCPPeerConfig{
+			Credential:   spec.Password,
+			Targets:      []string{"*:*"},
+			AllowPrivate: true,
+			RouteTag:     spec.Name,
+		})
+	}
+	peers, err := protocol.ParseTCPPeers(cfg)
+	if err != nil {
+		return err
+	}
+	h.peerStore.Replace(peers)
+	return nil
+}
+
+func (h *in) Snapshot() protocol.InboundSnapshot {
+	if h.peerStore != nil {
+		snap := h.peerStore.Snapshot()
+		snap.Tag = h.Tag()
+		snap.Transport = h.transport
+		snap.NativeUDP = h.nativeUDP
+		snap.ManagedUsers = h.managedUsers
+		if h.server != nil {
+			qSnap := h.server.Snapshot()
+			snap.ActiveLinks += qSnap.ActiveLinks
+			snap.ActiveFlows += qSnap.ActiveFlows
+		}
+		return snap
+	}
+	if h.server != nil {
+		snap := h.server.Snapshot()
+		snap.Tag = h.Tag()
+		return snap
+	}
+	return protocol.InboundSnapshot{Tag: h.Tag(), Transport: h.transport}
 }
 
 func newInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, o InboundOptions) (adapter.Inbound, error) {
@@ -107,23 +178,28 @@ func newInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		if err != nil {
 			return nil, err
 		}
-		peers, err := protocol.ParseTCPPeers(o.TCPPeers)
-		if err != nil {
-			return nil, err
+		var peers map[[8]byte]protocol.TCPPeer
+		if len(o.TCPPeers) > 0 || !o.ManagedUsers {
+			peers, err = protocol.ParseTCPPeers(o.TCPPeers)
+			if err != nil {
+				return nil, err
+			}
 		}
 		ctx, cancel := context.WithCancel(ctx)
 		return &in{
-			authority: authority,
-			shaping:   o.Shaping,
-			Adapter:   inbound.NewAdapter(Type, tag),
-			ctx:       ctx,
-			cancel:    cancel,
-			router:    router,
-			logger:    logger,
-			tcpPeers:  peers,
-			nativeUDP: o.NativeUDP,
-			detour:    o.Detour,
-			listener:  listener.New(listener.Options{Context: ctx, Logger: logger, Network: []string{N.NetworkTCP}, Listen: o.ListenOptions}),
+			authority:    authority,
+			shaping:      o.Shaping,
+			managedUsers: o.ManagedUsers,
+			transport:    "tcp",
+			Adapter:      inbound.NewAdapter(Type, tag),
+			ctx:          ctx,
+			cancel:       cancel,
+			router:       router,
+			logger:       logger,
+			peerStore:    protocol.NewTCPPeerStore(peers),
+			nativeUDP:    o.NativeUDP,
+			detour:       o.Detour,
+			listener:     listener.New(listener.Options{Context: ctx, Logger: logger, Network: []string{N.NetworkTCP}, Listen: o.ListenOptions}),
 		}, nil
 	}
 	if o.Transport == "auto" {
@@ -160,12 +236,13 @@ func newInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		return &in{
 			authority: authority,
 			shaping:   o.Shaping,
+			transport: "auto",
 			Adapter:   inbound.NewAdapter(Type, tag),
 			ctx:       ctx,
 			cancel:    cancel,
 			router:    router,
 			logger:    logger,
-			tcpPeers:  peers,
+			peerStore: protocol.NewTCPPeerStore(peers),
 			server:    server,
 			detour:    o.Detour,
 			listener:  listener.New(listener.Options{Context: ctx, Logger: logger, Network: []string{N.NetworkTCP, N.NetworkUDP}, Listen: o.ListenOptions}),
@@ -190,7 +267,7 @@ func newInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	return &in{Adapter: inbound.NewAdapter(Type, tag), ctx: ctx, cancel: cancel, router: router, logger: logger, server: server, detour: o.Detour,
+	return &in{transport: "quic", Adapter: inbound.NewAdapter(Type, tag), ctx: ctx, cancel: cancel, router: router, logger: logger, server: server, detour: o.Detour,
 		listener: listener.New(listener.Options{Context: ctx, Logger: logger, Network: []string{N.NetworkUDP}, Listen: o.ListenOptions})}, nil
 }
 
@@ -206,7 +283,7 @@ func (h *in) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if h.done != nil {
 		return nil
 	}
-	if h.tcpPeers != nil && h.server != nil {
+	if h.peerStore != nil && h.server != nil {
 		tcpSocket, err := h.listener.ListenTCP()
 		if err != nil {
 			return err
@@ -228,7 +305,7 @@ func (h *in) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			wg.Add(2)
 			go func() {
 				defer wg.Done()
-				err := protocol.ServeTCPWithOptions(h.ctx, tcpSocket, h.tcpPeers, func(ctx context.Context, s *protocol.TCPFlow, r protocol.Request) {
+				err := protocol.ServeTCPWithOptions(h.ctx, tcpSocket, nil, func(ctx context.Context, s *protocol.TCPFlow, r protocol.Request) {
 					metadata := adapter.InboundContext{
 						Inbound: h.Tag(), InboundType: Type, InboundDetour: h.detour,
 						User:   r.RouteTag,
@@ -241,7 +318,7 @@ func (h *in) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 					} else {
 						h.router.RouteConnectionEx(ctx, s, metadata, func(error) { _ = s.Close() })
 					}
-				}, protocol.TCPServerOptions{Authority: h.authority, Shaping: h.shaping})
+				}, protocol.TCPServerOptions{Authority: h.authority, Shaping: h.shaping, PeerStore: h.peerStore})
 				if h.ctx.Err() == nil {
 					h.logger.Error("OProto auto TCP fallback listener stopped: ", err)
 				}
@@ -264,7 +341,7 @@ func (h *in) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		scope.Add(h.Close)
 		return nil
 	}
-	if h.tcpPeers != nil {
+	if h.peerStore != nil {
 		socket, err := h.listener.ListenTCP()
 		if err != nil {
 			return err
@@ -284,7 +361,7 @@ func (h *in) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			if hub != nil {
 				defer hub.Close()
 			}
-			err := protocol.ServeTCPWithOptions(h.ctx, socket, h.tcpPeers, func(ctx context.Context, s *protocol.TCPFlow, r protocol.Request) {
+			err := protocol.ServeTCPWithOptions(h.ctx, socket, nil, func(ctx context.Context, s *protocol.TCPFlow, r protocol.Request) {
 				metadata := adapter.InboundContext{
 					Inbound: h.Tag(), InboundType: Type, InboundDetour: h.detour,
 					User:   r.RouteTag,
@@ -297,7 +374,7 @@ func (h *in) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 				} else {
 					h.router.RouteConnectionEx(ctx, s, metadata, func(error) { _ = s.Close() })
 				}
-			}, protocol.TCPServerOptions{Authority: h.authority, Hub: hub, Shaping: h.shaping})
+			}, protocol.TCPServerOptions{Authority: h.authority, Hub: hub, Shaping: h.shaping, PeerStore: h.peerStore})
 			if h.ctx.Err() == nil {
 				h.logger.Error("OProto native TCP listener stopped: ", err)
 			}
@@ -607,16 +684,60 @@ func (h *out) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.Pa
 	return newLazyFullConePacketConn(ctx, h), nil
 }
 
-// oprotoPacketConn implements N.NetPacketConn directly so M.Socksaddr (both IP and FQDN)
-// passes through without bufio.ExtendedPacketConn converting FQDNs via .UDPAddr().
+type packetBatchReader interface {
+	ReadPackets(max int, alloc func(int) *buf.Buffer) ([]*buf.Buffer, []net.Addr, error)
+}
+
+type oprotoPacketBatchWaiter struct {
+	reader  packetBatchReader
+	options N.ReadWaitOptions
+}
+
+func (w *oprotoPacketBatchWaiter) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {
+	w.options = options
+	return false
+}
+
+func (w *oprotoPacketBatchWaiter) WaitReadPackets() ([]*buf.Buffer, []M.Socksaddr, error) {
+	batchSize := w.options.BatchSize
+	if batchSize <= 0 {
+		batchSize = 32
+	}
+	buffers, addrs, err := w.reader.ReadPackets(batchSize, func(n int) *buf.Buffer {
+		return w.options.NewBufferSize(max(n, 1))
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	dests := make([]M.Socksaddr, len(addrs))
+	for i, addr := range addrs {
+		w.options.PostReturn(buffers[i])
+		dests[i] = M.SocksaddrFromNet(addr).Unwrap()
+	}
+	return buffers, dests, nil
+}
+
+// oprotoPacketConn implements N.NetPacketConn + batch UDP interfaces directly so M.Socksaddr
+// (both IP and FQDN) passes through without .UDPAddr() mangling and high-PPS bursts drain in batches.
 type oprotoPacketConn struct {
 	net.PacketConn
 }
 
-var _ N.NetPacketConn = (*oprotoPacketConn)(nil)
+var (
+	_ N.NetPacketConn              = (*oprotoPacketConn)(nil)
+	_ N.PacketBatchWriter          = (*oprotoPacketConn)(nil)
+	_ N.PacketBatchReadWaitCreator = (*oprotoPacketConn)(nil)
+)
 
 func newOProtoPacketConn(conn net.PacketConn) *oprotoPacketConn {
 	return &oprotoPacketConn{PacketConn: conn}
+}
+
+func (c *oprotoPacketConn) CreatePacketBatchReadWaiter() (N.PacketBatchReadWaiter, bool) {
+	if reader, ok := c.PacketConn.(packetBatchReader); ok {
+		return &oprotoPacketBatchWaiter{reader: reader}, true
+	}
+	return nil, false
 }
 
 func (c *oprotoPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
@@ -638,6 +759,27 @@ func (c *oprotoPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksad
 	}
 	_, err := c.PacketConn.WriteTo(buffer.Bytes(), addr)
 	return err
+}
+
+func (c *oprotoPacketConn) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
+	var firstErr error
+	for i, buffer := range buffers {
+		if buffer == nil {
+			continue
+		}
+		if firstErr != nil {
+			buffer.Release()
+			continue
+		}
+		var dest M.Socksaddr
+		if i < len(destinations) {
+			dest = destinations[i]
+		}
+		if err := c.WritePacket(buffer, dest); err != nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 func (c *oprotoPacketConn) Upstream() any {
@@ -877,6 +1019,37 @@ func (p *packetAdapter) SetReadDeadline(t time.Time) error { return p.packetFlow
 func (p *packetAdapter) SetWriteDeadline(t time.Time) error {
 	return p.packetFlow.SetWriteDeadline(t)
 }
+func (p *packetAdapter) CreatePacketBatchReadWaiter() (N.PacketBatchReadWaiter, bool) {
+	if creator, ok := p.PacketConn.(N.PacketBatchReadWaitCreator); ok {
+		return creator.CreatePacketBatchReadWaiter()
+	}
+	return nil, false
+}
+
+func (p *packetAdapter) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
+	if writer, ok := p.PacketConn.(N.PacketBatchWriter); ok {
+		return writer.WritePacketBatch(buffers, destinations)
+	}
+	var firstErr error
+	for i, buffer := range buffers {
+		if buffer == nil {
+			continue
+		}
+		if firstErr != nil {
+			buffer.Release()
+			continue
+		}
+		var dest M.Socksaddr
+		if i < len(destinations) {
+			dest = destinations[i]
+		}
+		if err := p.WritePacket(buffer, dest); err != nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
 func (h *out) Start(stage adapter.StartStage, _ *adapter.Scope) error {
 	if stage == adapter.StartStateStart {
 		if h.dual != nil {
@@ -888,6 +1061,43 @@ func (h *out) Start(stage adapter.StartStage, _ *adapter.Scope) error {
 	return nil
 }
 
+func (h *out) CloseIdleConnections() {
+	if h.dual != nil {
+		h.dual.CloseIdleConnections()
+	} else if h.tcp != nil {
+		h.tcp.CloseIdleConnections()
+	} else if h.client != nil {
+		h.client.CloseIdleConnections()
+	}
+}
+
+func (h *out) InterfaceUpdated(_ context.Context) {
+	if h.dual != nil {
+		h.dual.Reset()
+	} else if h.tcp != nil {
+		h.tcp.Reset()
+	} else if h.client != nil {
+		h.client.Reset()
+	}
+}
+
+func (h *out) Snapshot() protocol.OutboundSnapshot {
+	var snap protocol.OutboundSnapshot
+	if h.dual != nil {
+		snap = h.dual.Snapshot()
+	} else if h.tcp != nil {
+		snap = h.tcp.Snapshot()
+	} else if h.client != nil {
+		snap = h.client.Snapshot()
+	}
+	snap.Tag = h.Tag()
+	if h.udpDisabled {
+		snap.UDPMode = "off"
+		snap.NativeUDPState = "off"
+	}
+	return snap
+}
+
 func (h *out) Close() error {
 	if h.dual != nil {
 		return h.dual.Close()
@@ -896,4 +1106,32 @@ func (h *out) Close() error {
 		return h.tcp.Close()
 	}
 	return h.client.Close()
+}
+
+// DiagnosticsSnapshot aggregates live OProto inbound and outbound diagnostics for the kernel API.
+type DiagnosticsSnapshot struct {
+	Inbounds  []protocol.InboundSnapshot  `json:"inbounds"`
+	Outbounds []protocol.OutboundSnapshot `json:"outbounds"`
+}
+
+// CollectDiagnostics collects live OProto inbound and outbound state from a running sing-box instance.
+func CollectDiagnostics(instance *box.Box) DiagnosticsSnapshot {
+	snap := DiagnosticsSnapshot{
+		Inbounds:  []protocol.InboundSnapshot{},
+		Outbounds: []protocol.OutboundSnapshot{},
+	}
+	if instance == nil {
+		return snap
+	}
+	for _, inboundItem := range instance.Inbound().Inbounds() {
+		if item, ok := inboundItem.(*in); ok {
+			snap.Inbounds = append(snap.Inbounds, item.Snapshot())
+		}
+	}
+	for _, outboundItem := range instance.Outbound().Outbounds() {
+		if item, ok := outboundItem.(*out); ok {
+			snap.Outbounds = append(snap.Outbounds, item.Snapshot())
+		}
+	}
+	return snap
 }

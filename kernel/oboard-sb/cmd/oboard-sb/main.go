@@ -24,13 +24,14 @@ import (
 
 	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/authorization"
 	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/minibox"
+	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/protocol/oproto"
 	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/stealth"
 	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/version"
 	box "github.com/sagernet/sing-box"
 	C "github.com/sagernet/sing-box/constant"
 )
 
-var kernelCapabilities = []string{proxydscp.Capability, "runtime_security_v1", "authorization_lease_v1", "offline_service_v1", "authorization_control_v1", "runtime_users_v1", "runtime_users:vless", "runtime_users:hysteria2", "runtime_users:shadowsocks-multi", "runtime_users:snell-psk", "snell_multi_psk_v4_v1", "snell_multi_psk_v6_v1", "runtime_users_snell_psk_v1", "outbound_egress_probe_v1", "outbound_relay_v1", "route_relay_v1", "runtime_clock_v1", "connection_presence_v1", "family_selector_v1", "traffic_ledger", "runtime_config_digest_v1", "runtime_build_identity_v1", "dns_doq_v1", "dns_group_v1", "account_activity_local_v1", "openvpn_outbound_v1", "vpngate_pool_v1", "http_outbound_v1", "socks5_dns_mode_v1", "external_outbound_probe_v1", "external_wireguard_probe_v1", "mesh_outbound_probe_v1"}
+var kernelCapabilities = []string{proxydscp.Capability, "runtime_security_v1", "authorization_lease_v1", "offline_service_v1", "authorization_control_v1", "runtime_users_v1", "runtime_users:vless", "runtime_users:hysteria2", "runtime_users:shadowsocks-multi", "runtime_users:snell-psk", "runtime_users:oproto", "oproto_stats_v1", "snell_multi_psk_v4_v1", "snell_multi_psk_v6_v1", "runtime_users_snell_psk_v1", "outbound_egress_probe_v1", "outbound_relay_v1", "route_relay_v1", "runtime_clock_v1", "connection_presence_v1", "family_selector_v1", "traffic_ledger", "runtime_config_digest_v1", "runtime_build_identity_v1", "dns_doq_v1", "dns_group_v1", "account_activity_local_v1", "openvpn_outbound_v1", "vpngate_pool_v1", "http_outbound_v1", "socks5_dns_mode_v1", "external_outbound_probe_v1", "external_wireguard_probe_v1", "mesh_outbound_probe_v1"}
 
 // runtimeConfigState is the payload-free identity of the configuration this
 // process actually loaded. Agent compares it with the desired configuration so
@@ -324,6 +325,7 @@ func serveHealth(ctx context.Context, listen string, instance *box.Box, tracker 
 	registerAuthorizationHandler(mux, listen, tracker)
 	registerUsersHandler(mux, listen, runtimeUsers)
 	registerVPNGateHandlers(mux, listen, vpngatepool.Lookup, vpngatepool.Snapshot)
+	registerOProtoStatsHandler(mux, listen, instance)
 
 	var (
 		ln         net.Listener
@@ -426,6 +428,20 @@ func registerClockConfigHandler(mux *http.ServeMux, listen string, runtimeClock 
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "clock": runtimeClock.Snapshot()})
+	})
+}
+
+func registerOProtoStatsHandler(mux *http.ServeMux, listen string, instance *box.Box) {
+	if !strings.HasPrefix(listen, "unix:") {
+		return
+	}
+	mux.HandleFunc("/oproto/stats", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(oproto.CollectDiagnostics(instance))
 	})
 }
 

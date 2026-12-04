@@ -14,6 +14,7 @@ import (
 	"time"
 
 	quic "github.com/sagernet/quic-go"
+	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/pipe"
 )
 
@@ -22,7 +23,7 @@ const (
 	resetFrame                = 9
 	closeFrame                = 11
 	datagramLimitFrame        = 0x15
-	maxDatagramFlows          = 64
+	maxDatagramFlows          = 256
 	quicDatagramPayload       = 1350 // Supports 1200-byte RFC 9000 QUIC Initial packets via PMTUD
 	quicDatagramMaxWire       = 1500
 	quicDatagramFallbackMax   = 65507
@@ -194,6 +195,68 @@ func (f *DatagramFlow) WriteTo(p []byte, addr net.Addr) (int, error) {
 	}
 	f.lastActive.Store(time.Now().UnixNano())
 	return len(p), nil
+}
+
+// ReadPackets drains up to max queued datagrams into buffers allocated by alloc.
+// Blocks for the first valid datagram and greedily collects any additional already-queued packets.
+func (f *DatagramFlow) ReadPackets(max int, alloc func(int) *buf.Buffer) ([]*buf.Buffer, []net.Addr, error) {
+	if max <= 0 {
+		max = 1
+	}
+	decodeOne := func(packet queuedDatagram) (*buf.Buffer, net.Addr, bool) {
+		if time.Since(packet.queued) > 250*time.Millisecond {
+			return nil, nil, false
+		}
+		if !f.allowStreamFallback && len(packet.body) > int(f.limit.Load()) {
+			return nil, nil, false
+		}
+		var addr net.Addr = f.target
+		payload := packet.body
+		if f.packetAddr {
+			decodedAddr, canonical, decodedPayload, err := decodePacketBody(packet.body, f.packetAllow != nil)
+			if err != nil {
+				return nil, nil, false
+			}
+			if f.packetAllow != nil && !f.packetAllow(canonical) {
+				return nil, nil, false
+			}
+			addr = decodedAddr
+			payload = decodedPayload
+		}
+		b := alloc(len(payload))
+		_, _ = b.Write(payload)
+		return b, addr, true
+	}
+
+	var bufs []*buf.Buffer
+	var addrs []net.Addr
+	for len(bufs) == 0 {
+		select {
+		case <-f.done:
+			return nil, nil, net.ErrClosed
+		case <-f.conn.Context().Done():
+			return nil, nil, net.ErrClosed
+		case <-f.readDeadline.Wait():
+			return nil, nil, os.ErrDeadlineExceeded
+		case packet := <-f.receive:
+			if b, addr, ok := decodeOne(packet); ok {
+				bufs = append(bufs, b)
+				addrs = append(addrs, addr)
+			}
+		}
+	}
+	for len(bufs) < max {
+		select {
+		case packet := <-f.receive:
+			if b, addr, ok := decodeOne(packet); ok {
+				bufs = append(bufs, b)
+				addrs = append(addrs, addr)
+			}
+		default:
+			return bufs, addrs, nil
+		}
+	}
+	return bufs, addrs, nil
 }
 
 func (f *DatagramFlow) finish(reply bool) error {

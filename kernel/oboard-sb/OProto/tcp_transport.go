@@ -41,6 +41,41 @@ type NativeUDPOptions struct {
 	Required bool
 }
 
+const (
+	defaultTCPMaxLinks = 8
+	maxTCPMaxLinks     = 32
+	maxServerTCPLinks  = 1024
+)
+
+// OutboundSnapshot reports live OProto outbound transport, pool, UDP health, and shaping diagnostics.
+type OutboundSnapshot struct {
+	Tag            string    `json:"tag,omitempty"`
+	Transport      string    `json:"transport"`
+	ActiveTransport string   `json:"active_transport"`
+	UDPMode        string    `json:"udp_mode,omitempty"`
+	QuicMode       string    `json:"quic_mode,omitempty"`
+	MaxLinks       int       `json:"max_links"`
+	ActiveLinks    int       `json:"active_links"`
+	DrainingLinks  int       `json:"draining_links"`
+	DialingLinks   int       `json:"dialing_links"`
+	ActiveFlows    int       `json:"active_flows"`
+	ActiveUDPFlows int       `json:"active_udp_flows"`
+	NativeUDPState string    `json:"native_udp_state,omitempty"`
+	NativeUDPMTU   int       `json:"native_udp_mtu,omitempty"`
+	Stats          LinkStats `json:"stats"`
+}
+
+// InboundSnapshot reports live OProto inbound peer and connection diagnostics.
+type InboundSnapshot struct {
+	Tag          string `json:"tag,omitempty"`
+	Transport    string `json:"transport"`
+	NativeUDP    bool   `json:"native_udp"`
+	ManagedUsers bool   `json:"managed_users"`
+	PeerCount    int    `json:"peer_count"`
+	ActiveLinks  int    `json:"active_links"`
+	ActiveFlows  int    `json:"active_flows"`
+}
+
 type TCPClient struct {
 	authority  *ManagedAuthority
 	shaping    resolvedShaping
@@ -52,6 +87,8 @@ type TCPClient struct {
 	cancel     context.CancelFunc
 	mu         sync.Mutex
 	links      []*TCPLink
+	dialing    int
+	dialDone   chan struct{}
 	muxOff     bool
 	maxLinks   int
 }
@@ -59,7 +96,11 @@ type TCPClient struct {
 func NewTCPClient(ctx context.Context, p PSKCredential, muxOff bool, dial func(context.Context) (net.Conn, error), native ...NativeUDPOptions) *TCPClient {
 	ctx, cancel := context.WithCancel(ctx)
 	shaping, _ := resolveShaping(nil)
-	client := &TCPClient{dial: dial, credential: p, ctx: ctx, cancel: cancel, muxOff: muxOff, maxLinks: 4, shaping: shaping}
+	client := &TCPClient{
+		dial: dial, credential: p, ctx: ctx, cancel: cancel,
+		muxOff: muxOff, maxLinks: defaultTCPMaxLinks, shaping: shaping,
+		dialDone: make(chan struct{}),
+	}
 	if len(native) != 0 {
 		client.native = native[0]
 	}
@@ -83,9 +124,9 @@ func (c *TCPClient) SetShaping(cfg *ShapingConfig) error {
 	return nil
 }
 
-// SetMaxLinks overrides the per-adjacency TCP link pool limit (1..16, default 4).
+// SetMaxLinks overrides the per-adjacency TCP link pool limit (1..32, default 8).
 func (c *TCPClient) SetMaxLinks(n int) {
-	if n > 0 && n <= 16 {
+	if n > 0 && n <= maxTCPMaxLinks {
 		c.mu.Lock()
 		c.maxLinks = n
 		c.mu.Unlock()
@@ -162,14 +203,34 @@ func (c *TCPClient) open(ctx context.Context, r Request, packet bool) (*TCPFlow,
 	for attempts := 0; attempts < 4; attempts++ {
 		var request *Request
 		preferUOT := packet && c.native.Dial == nil
-		if !packet {
+		canEarlyPacket := packet && c.authority != nil && !c.native.Required && c.authority.currentEpoch() != [16]byte{}
+		if !packet || canEarlyPacket {
 			request = &r
 		}
-		link, earlyFlow, err := c.getLink(ctx, request, preferUOT)
+		link, earlyFlow, err := c.getLink(ctx, request, packet, preferUOT)
 		if err != nil {
 			return nil, err
 		}
 		if earlyFlow != nil {
+			if packet {
+				earlyFlow.quicMode = c.getQuicMode()
+				wait, cancel := context.WithTimeout(ctx, timeout)
+				defer cancel()
+				select {
+				case ok := <-earlyFlow.openResult:
+					if ok {
+						return earlyFlow, nil
+					}
+					_ = earlyFlow.Close()
+					return nil, errors.New("OProto UoT open rejected")
+				case <-link.closeCh:
+					_ = earlyFlow.Close()
+					return nil, net.ErrClosed
+				case <-wait.Done():
+					_ = earlyFlow.Close()
+					return nil, wait.Err()
+				}
+			}
 			return earlyFlow, nil
 		}
 		var flow *TCPFlow
@@ -200,7 +261,7 @@ func (c *TCPClient) open(ctx context.Context, r Request, packet bool) (*TCPFlow,
 				// Isolate UoT onto a dedicated TCP carrier when existing links carry bulk TCP streams.
 				uotLink := link
 				if !c.muxOff && c.maxLinks >= 2 && linkHasActiveStreams(link) {
-					if isolated, _, isoErr := c.getLink(ctx, nil, true); isoErr == nil && isolated != nil {
+					if isolated, _, isoErr := c.getLink(ctx, nil, false, true); isoErr == nil && isolated != nil {
 						uotLink = isolated
 					}
 				}
@@ -231,113 +292,188 @@ func linkHasActiveStreams(link *TCPLink) bool {
 	return false
 }
 
-func (c *TCPClient) getLink(ctx context.Context, request *Request, preferUOT bool) (*TCPLink, *TCPFlow, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if err := c.ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-	var selected *TCPLink
-	bestLoad := maxFlows + 1
-	bestHasUOT := false
-	bestHasStreams := false
-	var dedicatedUOT *TCPLink
-	dedicatedUOTLoad := maxFlows + 1
-	var fallbackAny *TCPLink
-	fallbackAnyLoad := maxFlows + 1
-	kept := c.links[:0]
-	for _, link := range c.links {
-		link.mu.Lock()
-		closed := link.closed
-		totalFlows := len(link.flows)
-		load := 0
-		streamLoad := 0
-		uotLoad := 0
-		for _, f := range link.flows {
-			if !f.aborted && !f.localFinal && !f.remoteFinal {
-				load++
-				if f.packet && !f.native {
-					uotLoad++
-				} else if !f.packet {
-					streamLoad++
+func (c *TCPClient) notifyDialDoneLocked() {
+	close(c.dialDone)
+	c.dialDone = make(chan struct{})
+}
+
+func (c *TCPClient) getLink(ctx context.Context, request *Request, earlyPacket bool, preferUOT bool) (*TCPLink, *TCPFlow, error) {
+	for {
+		c.mu.Lock()
+		if err := c.ctx.Err(); err != nil {
+			c.mu.Unlock()
+			return nil, nil, err
+		}
+		var selected *TCPLink
+		bestLoad := maxFlows + 1
+		bestHasUOT := false
+		bestHasStreams := false
+		var dedicatedUOT *TCPLink
+		dedicatedUOTLoad := maxFlows + 1
+		var fallbackAny *TCPLink
+		fallbackAnyLoad := maxFlows + 1
+		kept := c.links[:0]
+		for _, link := range c.links {
+			link.mu.Lock()
+			closed := link.closed
+			totalFlows := len(link.flows)
+			load := 0
+			streamLoad := 0
+			uotLoad := 0
+			for _, f := range link.flows {
+				if !f.aborted && !f.localFinal && !f.remoteFinal {
+					load++
+					if f.packet && !f.native {
+						uotLoad++
+					} else if !f.packet {
+						streamLoad++
+					}
+				}
+			}
+			isUOTDedicated := link.uotDedicated
+			available := !closed && !link.draining && totalFlows < link.capacity
+			link.mu.Unlock()
+			if closed {
+				continue
+			}
+			kept = append(kept, link)
+			if !available {
+				continue
+			}
+			if load < fallbackAnyLoad {
+				fallbackAny = link
+				fallbackAnyLoad = load
+			}
+			if preferUOT {
+				if isUOTDedicated && load < dedicatedUOTLoad {
+					dedicatedUOT = link
+					dedicatedUOTLoad = load
+				}
+				if streamLoad == 0 && load < bestLoad {
+					selected = link
+					bestLoad = load
+					bestHasStreams = false
+				}
+			} else {
+				if isUOTDedicated {
+					continue
+				}
+				if load < bestLoad {
+					selected = link
+					bestLoad = load
+					bestHasUOT = uotLoad > 0
+					bestHasStreams = streamLoad > 0
 				}
 			}
 		}
-		isUOTDedicated := link.uotDedicated
-		available := !closed && !link.draining && totalFlows < link.capacity
-		link.mu.Unlock()
-		if closed {
-			continue
-		}
-		kept = append(kept, link)
-		if !available {
-			continue
-		}
-		if load < fallbackAnyLoad {
-			fallbackAny = link
-			fallbackAnyLoad = load
-		}
-		if preferUOT {
-			if isUOTDedicated && load < dedicatedUOTLoad {
-				dedicatedUOT = link
-				dedicatedUOTLoad = load
-			}
-			if streamLoad == 0 && load < bestLoad {
-				selected = link
-				bestLoad = load
-				bestHasStreams = false
-			}
-		} else {
-			if isUOTDedicated {
-				continue
-			}
-			if load < bestLoad {
-				selected = link
-				bestLoad = load
-				bestHasUOT = uotLoad > 0
-				bestHasStreams = streamLoad > 0
-			}
-		}
-	}
-	clear(c.links[len(kept):])
-	c.links = kept
+		clear(c.links[len(kept):])
+		c.links = kept
 
-	if preferUOT {
-		if dedicatedUOT != nil {
-			return dedicatedUOT, nil, nil
-		}
-		if selected != nil && !bestHasStreams {
-			if len(c.links) > 1 {
-				selected.mu.Lock()
-				selected.uotDedicated = true
-				selected.mu.Unlock()
+		totalSlots := len(c.links) + c.dialing
+		maxLinks := c.maxLinks
+		shapingCfg := c.shaping
+
+		if preferUOT {
+			if dedicatedUOT != nil {
+				c.mu.Unlock()
+				return dedicatedUOT, nil, nil
 			}
-			return selected, nil, nil
-		}
-		if c.muxOff || c.maxLinks < 2 || len(c.links) >= c.maxLinks {
-			if fallbackAny != nil {
-				return fallbackAny, nil, nil
-			}
-		}
-		// Fall through to open a dedicated UoT link isolated from active bulk TCP streams.
-	} else {
-		// Keep bulk TCP streams off a link already carrying active UoT traffic when pool space exists.
-		avoidUOTOverlap := request != nil && bestHasUOT && !c.muxOff && len(c.links) < c.maxLinks
-		// In auto Mux mode, spread high-concurrency STREAM traffic across the bounded pool
-		// once existing links each carry multiple active flows.
-		if selected != nil && !avoidUOTOverlap && (request == nil || c.muxOff || bestLoad < 2 || len(c.links) >= c.maxLinks) {
-			return selected, nil, nil
-		}
-		if len(c.links) >= c.maxLinks {
-			if selected != nil {
+			if selected != nil && !bestHasStreams {
+				if len(c.links) > 1 {
+					selected.mu.Lock()
+					selected.uotDedicated = true
+					selected.mu.Unlock()
+				}
+				c.mu.Unlock()
 				return selected, nil, nil
 			}
-			if fallbackAny != nil {
-				return fallbackAny, nil, nil
+			if c.muxOff || maxLinks < 2 || totalSlots >= maxLinks {
+				if fallbackAny != nil {
+					c.mu.Unlock()
+					return fallbackAny, nil, nil
+				}
+				if c.dialing > 0 {
+					waitCh := c.dialDone
+					c.mu.Unlock()
+					select {
+					case <-waitCh:
+						continue
+					case <-ctx.Done():
+						return nil, nil, ctx.Err()
+					case <-c.ctx.Done():
+						return nil, nil, c.ctx.Err()
+					}
+				}
 			}
-			return nil, nil, errors.New("OProto TCP link pool capacity exhausted")
+		} else {
+			avoidUOTOverlap := request != nil && !earlyPacket && bestHasUOT && !c.muxOff && totalSlots < maxLinks
+			if selected != nil && !avoidUOTOverlap && (request == nil || earlyPacket || c.muxOff || bestLoad < 2 || totalSlots >= maxLinks) {
+				c.mu.Unlock()
+				return selected, nil, nil
+			}
+			if totalSlots >= maxLinks {
+				if selected != nil {
+					c.mu.Unlock()
+					return selected, nil, nil
+				}
+				if fallbackAny != nil {
+					c.mu.Unlock()
+					return fallbackAny, nil, nil
+				}
+				if c.dialing > 0 {
+					waitCh := c.dialDone
+					c.mu.Unlock()
+					select {
+					case <-waitCh:
+						continue
+					case <-ctx.Done():
+						return nil, nil, ctx.Err()
+					case <-c.ctx.Done():
+						return nil, nil, c.ctx.Err()
+					}
+				}
+				c.mu.Unlock()
+				return nil, nil, errors.New("OProto TCP link pool capacity exhausted")
+			}
+			// Coalesce cold non-pipelined opens (e.g. concurrent UDP opens) onto an already-dialing first link.
+			if len(c.links) == 0 && c.dialing > 0 && request == nil {
+				waitCh := c.dialDone
+				c.mu.Unlock()
+				select {
+				case <-waitCh:
+					continue
+				case <-ctx.Done():
+					return nil, nil, ctx.Err()
+				case <-c.ctx.Done():
+					return nil, nil, c.ctx.Err()
+				}
+			}
 		}
+
+		// Reserve a dial slot and release c.mu BEFORE any network dial or handshake I/O!
+		c.dialing++
+		c.mu.Unlock()
+
+		link, flow, err := c.dialNewLink(ctx, request, earlyPacket, preferUOT, shapingCfg, maxLinks)
+
+		c.mu.Lock()
+		c.dialing--
+		if err == nil {
+			if c.ctx.Err() != nil {
+				c.notifyDialDoneLocked()
+				c.mu.Unlock()
+				_ = link.Close()
+				return nil, nil, c.ctx.Err()
+			}
+			c.links = append(c.links, link)
+		}
+		c.notifyDialDoneLocked()
+		c.mu.Unlock()
+		return link, flow, err
 	}
+}
+
+func (c *TCPClient) dialNewLink(ctx context.Context, request *Request, earlyPacket bool, preferUOT bool, shapingCfg resolvedShaping, maxLinks int) (*TCPLink, *TCPFlow, error) {
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	socket, err := c.dial(dialCtx)
@@ -364,7 +500,7 @@ func (c *TCPClient) getLink(ctx context.Context, request *Request, preferUOT boo
 			return nil, nil, udpErr
 		}
 	}
-	shaper := newTrafficShaper(c.shaping)
+	shaper := newTrafficShaper(shapingCfg)
 	var link *TCPLink
 	var flow *TCPFlow
 	var epoch [16]byte
@@ -372,8 +508,12 @@ func (c *TCPClient) getLink(ctx context.Context, request *Request, preferUOT boo
 		epoch = c.authority.currentEpoch()
 	}
 	if epoch == [16]byte{} {
-		link, err = openTCPLink(c.ctx, socket, c.credential, hub, expected, c.muxOff, request, shaper)
-		if err == nil && request != nil {
+		var pipelineReq *Request
+		if !earlyPacket {
+			pipelineReq = request
+		}
+		link, err = openTCPLink(c.ctx, socket, c.credential, hub, expected, c.muxOff, pipelineReq, shaper)
+		if err == nil && pipelineReq != nil {
 			link.mu.Lock()
 			flow = link.flows[1]
 			link.mu.Unlock()
@@ -384,7 +524,12 @@ func (c *TCPClient) getLink(ctx context.Context, request *Request, preferUOT boo
 		}
 	} else {
 		var early []byte
-		early, err = makeEarlyOpen(*request, nil, hub != nil)
+		if earlyPacket {
+			useNative := hub != nil && !preferUOT
+			early, err = makeEarlyPacketOpen(*request, useNative, useNative, hub != nil)
+		} else {
+			early, err = makeEarlyOpen(*request, nil, hub != nil)
+		}
 		if err == nil {
 			br := bufio.NewReaderSize(socket, tcpReadBufferSize)
 			var keys tcpKeys
@@ -415,13 +560,140 @@ func (c *TCPClient) getLink(ctx context.Context, request *Request, preferUOT boo
 	if err != nil {
 		return nil, nil, err
 	}
-	if preferUOT && !c.muxOff && c.maxLinks >= 2 {
+	if preferUOT && !c.muxOff && maxLinks >= 2 {
 		link.mu.Lock()
 		link.uotDedicated = true
 		link.mu.Unlock()
 	}
-	c.links = append(c.links, link)
 	return link, flow, nil
+}
+
+// CloseIdleConnections closes all pooled TCP links that currently have zero active flows.
+func (c *TCPClient) CloseIdleConnections() {
+	var idle []*TCPLink
+	c.mu.Lock()
+	kept := c.links[:0]
+	for _, link := range c.links {
+		link.mu.Lock()
+		closed := link.closed
+		empty := !link.hasLiveFlowsLocked()
+		link.mu.Unlock()
+		if closed {
+			continue
+		}
+		if empty {
+			idle = append(idle, link)
+			continue
+		}
+		kept = append(kept, link)
+	}
+	clear(c.links[len(kept):])
+	c.links = kept
+	c.mu.Unlock()
+	for _, link := range idle {
+		_ = link.Close()
+	}
+}
+
+// Reset marks all active links draining and closes idle links (e.g. on network interface change).
+func (c *TCPClient) Reset() {
+	var toDrain []*TCPLink
+	c.mu.Lock()
+	toDrain = append(toDrain, c.links...)
+	c.links = nil
+	c.mu.Unlock()
+	for _, link := range toDrain {
+		link.mu.Lock()
+		empty := !link.hasLiveFlowsLocked()
+		link.draining = true
+		link.signalLocked()
+		link.mu.Unlock()
+		if empty {
+			_ = link.Close()
+		} else {
+			go func(l *TCPLink) { _ = l.Drain(gracefulDrainTimeout) }(link)
+		}
+	}
+}
+
+// Snapshot returns live pool, UDP transport health, MTU, and shaping statistics.
+func (c *TCPClient) Snapshot() OutboundSnapshot {
+	c.mu.Lock()
+	links := append([]*TCPLink(nil), c.links...)
+	snap := OutboundSnapshot{
+		Transport:       "tcp",
+		ActiveTransport: "tcp",
+		QuicMode:        c.quicMode,
+		MaxLinks:        c.maxLinks,
+		DialingLinks:    c.dialing,
+	}
+	if c.native.Dial == nil {
+		snap.UDPMode = "uot"
+		snap.NativeUDPState = "off"
+	} else if c.native.Required {
+		snap.UDPMode = "native"
+	} else {
+		snap.UDPMode = "auto"
+	}
+	c.mu.Unlock()
+
+	if snap.QuicMode == "" {
+		snap.QuicMode = QuicModeAllow
+	}
+	for _, link := range links {
+		link.mu.Lock()
+		if link.closed {
+			link.mu.Unlock()
+			continue
+		}
+		snap.ActiveLinks++
+		if link.draining {
+			snap.DrainingLinks++
+		}
+		for _, f := range link.flows {
+			if !f.aborted && !f.localFinal && !f.remoteFinal {
+				snap.ActiveFlows++
+				if f.packet {
+					snap.ActiveUDPFlows++
+				}
+			}
+		}
+		udp := link.nativeUDP
+		link.mu.Unlock()
+
+		st := link.Stats()
+		snap.Stats.PayloadBytesSent += st.PayloadBytesSent
+		snap.Stats.WireBytesSent += st.WireBytesSent
+		snap.Stats.PaddingBytesSent += st.PaddingBytesSent
+		snap.Stats.RecordsSent += st.RecordsSent
+		snap.Stats.ShapedRecords += st.ShapedRecords
+
+		if udp != nil {
+			udp.mu.Lock()
+			state := udp.health
+			lim := udp.limitLocked()
+			udp.mu.Unlock()
+			if lim > snap.NativeUDPMTU {
+				snap.NativeUDPMTU = lim
+			}
+			switch state {
+			case udpHealthReady:
+				snap.NativeUDPState = "ready"
+			case udpHealthProbing:
+				if snap.NativeUDPState != "ready" {
+					snap.NativeUDPState = "probing"
+				}
+			case udpHealthDegraded:
+				if snap.NativeUDPState != "ready" && snap.NativeUDPState != "probing" {
+					snap.NativeUDPState = "degraded"
+				}
+			}
+		}
+	}
+	if snap.NativeUDPState == "" && c.native.Dial != nil {
+		snap.NativeUDPState = "idle"
+	}
+	return snap
 }
 
 func (c *TCPClient) Close() error {
@@ -519,10 +791,143 @@ func ParseTCPPeers(config []TCPPeerConfig) (map[[8]byte]TCPPeer, error) {
 	return peers, nil
 }
 
+type trackedInboundLink struct {
+	handle [8]byte
+	key    [16]byte
+}
+
+// TCPPeerStore holds a live thread-safe OProto TCP peer table supporting hot-reload
+// (runtime_users) with zero disruption to surviving peers and instant eviction of
+// removed or rotated credentials.
+type TCPPeerStore struct {
+	mu    sync.RWMutex
+	peers map[[8]byte]TCPPeer
+	links map[*TCPLink]trackedInboundLink
+}
+
+func NewTCPPeerStore(initial map[[8]byte]TCPPeer) *TCPPeerStore {
+	copied := make(map[[8]byte]TCPPeer, len(initial))
+	for k, v := range initial {
+		copied[k] = v
+	}
+	return &TCPPeerStore{
+		peers: copied,
+		links: make(map[*TCPLink]trackedInboundLink),
+	}
+}
+
+func (s *TCPPeerStore) Match(salt, tag []byte) (PSKCredential, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, peer := range s.peers {
+		if matchPeerCredential(peer.Credential, salt, tag) {
+			return peer.Credential, true
+		}
+	}
+	return PSKCredential{}, false
+}
+
+func (s *TCPPeerStore) Authorize(handle [8]byte, r Request, isDatagram bool) (string, bool) {
+	s.mu.RLock()
+	peer, ok := s.peers[handle]
+	s.mu.RUnlock()
+	if !ok {
+		return "", false
+	}
+	return peer.authorize(r, isDatagram)
+}
+
+func (s *TCPPeerStore) Handles() [][8]byte {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([][8]byte, 0, len(s.peers))
+	for h := range s.peers {
+		out = append(out, h)
+	}
+	return out
+}
+
+func (s *TCPPeerStore) Replace(next map[[8]byte]TCPPeer) {
+	copied := make(map[[8]byte]TCPPeer, len(next))
+	for k, v := range next {
+		copied[k] = v
+	}
+	var revoke []*TCPLink
+	s.mu.Lock()
+	s.peers = copied
+	for link, info := range s.links {
+		peer, ok := copied[info.handle]
+		if !ok || peer.Credential.Key != info.key {
+			revoke = append(revoke, link)
+		}
+	}
+	s.mu.Unlock()
+	for _, link := range revoke {
+		_ = link.Close()
+	}
+}
+
+func (s *TCPPeerStore) registerLink(handle [8]byte, key [16]byte, l *TCPLink) {
+	s.mu.Lock()
+	s.links[l] = trackedInboundLink{handle: handle, key: key}
+	s.mu.Unlock()
+}
+
+func (s *TCPPeerStore) unregisterLink(l *TCPLink) {
+	s.mu.Lock()
+	delete(s.links, l)
+	s.mu.Unlock()
+}
+
+func (s *TCPPeerStore) DrainAll(grace time.Duration) {
+	s.mu.RLock()
+	active := make([]*TCPLink, 0, len(s.links))
+	for l := range s.links {
+		active = append(active, l)
+	}
+	s.mu.RUnlock()
+	var wg sync.WaitGroup
+	for _, l := range active {
+		wg.Add(1)
+		go func(link *TCPLink) {
+			defer wg.Done()
+			_ = link.Drain(grace)
+		}(l)
+	}
+	wg.Wait()
+}
+
+func (s *TCPPeerStore) Snapshot() InboundSnapshot {
+	s.mu.RLock()
+	peerCount := len(s.peers)
+	links := make([]*TCPLink, 0, len(s.links))
+	for l := range s.links {
+		links = append(links, l)
+	}
+	s.mu.RUnlock()
+	activeLinks := 0
+	activeFlows := 0
+	for _, l := range links {
+		l.mu.Lock()
+		if !l.closed {
+			activeLinks++
+			activeFlows += len(l.flows)
+		}
+		l.mu.Unlock()
+	}
+	return InboundSnapshot{
+		Transport:   "tcp",
+		PeerCount:   peerCount,
+		ActiveLinks: activeLinks,
+		ActiveFlows: activeFlows,
+	}
+}
+
 type TCPServerOptions struct {
 	Authority *ManagedAuthority
 	Hub       *NativeUDPHub
 	Shaping   *ShapingConfig
+	PeerStore *TCPPeerStore
 }
 
 func ServeTCP(ctx context.Context, listener net.Listener, peers map[[8]byte]TCPPeer, handler TCPHandler, hubs ...*NativeUDPHub) error {
@@ -542,19 +947,23 @@ func ServeTCPWithOptions(ctx context.Context, listener net.Listener, peers map[[
 	if err != nil {
 		return err
 	}
+	store := opts.PeerStore
+	if store == nil {
+		store = NewTCPPeerStore(peers)
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	var links sync.WaitGroup
-	defer func() { cancel(); links.Wait() }()
+	defer func() {
+		cancel()
+		store.DrainAll(gracefulDrainTimeout)
+		links.Wait()
+	}()
 	if opts.Authority != nil {
-		handles := make([][8]byte, 0, len(peers))
-		for handle := range peers {
-			handles = append(handles, handle)
-		}
-		opts.Authority.StartReceiver(ctx, handles)
+		opts.Authority.StartReceiver(ctx, store.Handles())
 	}
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
-	slots := make(chan struct{}, 128)
+	slots := make(chan struct{}, maxServerTCPLinks)
 	for {
 		c, err := listener.Accept()
 		if err != nil {
@@ -564,13 +973,11 @@ func ServeTCPWithOptions(ctx context.Context, listener net.Listener, peers map[[
 		case slots <- struct{}{}:
 			links.Go(func() {
 				defer func() { <-slots }()
-				stop := context.AfterFunc(ctx, func() { _ = c.Close() })
-				defer stop()
 				shaper := newTrafficShaper(resolvedShaping)
 				if opts.Hub != nil {
-					_ = serveTCPLink(ctx, c, peers, handler, opts.Authority, shaper, opts.Hub)
+					_ = serveTCPLinkStore(ctx, c, store, handler, opts.Authority, shaper, opts.Hub)
 				} else {
-					_ = serveTCPLink(ctx, c, peers, handler, opts.Authority, shaper)
+					_ = serveTCPLinkStore(ctx, c, store, handler, opts.Authority, shaper)
 				}
 			})
 		default:

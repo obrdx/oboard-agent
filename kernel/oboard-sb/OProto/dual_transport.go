@@ -185,6 +185,35 @@ func (d *DualClient) OpenPacket(ctx context.Context, r Request) (PacketConn, err
 	return d.tcp.OpenPacket(ctx, r)
 }
 
+func (d *DualClient) CloseIdleConnections() {
+	d.quic.CloseIdleConnections()
+	d.tcp.CloseIdleConnections()
+}
+
+func (d *DualClient) Reset() {
+	d.quic.Reset()
+	d.tcp.Reset()
+}
+
+func (d *DualClient) Snapshot() OutboundSnapshot {
+	snap := d.tcp.Snapshot()
+	qSnap := d.quic.Snapshot()
+	snap.Transport = "auto"
+	snap.ActiveTransport = d.ActiveTransport()
+	if snap.ActiveTransport == "quic" {
+		snap.ActiveLinks = qSnap.ActiveLinks
+		snap.DrainingLinks = qSnap.DrainingLinks
+		snap.ActiveFlows = qSnap.ActiveFlows
+		snap.ActiveUDPFlows = qSnap.ActiveUDPFlows
+	} else {
+		snap.ActiveLinks += qSnap.ActiveLinks
+		snap.DrainingLinks += qSnap.DrainingLinks
+		snap.ActiveFlows += qSnap.ActiveFlows
+		snap.ActiveUDPFlows += qSnap.ActiveUDPFlows
+	}
+	return snap
+}
+
 func (d *DualClient) Close() error {
 	return errors.Join(d.quic.Close(), d.tcp.Close())
 }

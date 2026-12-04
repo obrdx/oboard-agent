@@ -84,3 +84,44 @@ func TestRuntimeStatusWithholdsDigestUntilStarted(t *testing.T) {
 		t.Fatalf("started status=%d body=%v", code, body)
 	}
 }
+
+func TestOProtoStatsHandlerAndCapabilities(t *testing.T) {
+	hasRuntimeUsersOProto, hasOProtoStats := false, false
+	for _, cap := range kernelCapabilities {
+		switch cap {
+		case "runtime_users:oproto":
+			hasRuntimeUsersOProto = true
+		case "oproto_stats_v1":
+			hasOProtoStats = true
+		}
+	}
+	if !hasRuntimeUsersOProto || !hasOProtoStats {
+		t.Fatalf("missing OProto kernel capabilities: runtime_users=%v stats=%v", hasRuntimeUsersOProto, hasOProtoStats)
+	}
+
+	tcpMux := http.NewServeMux()
+	registerOProtoStatsHandler(tcpMux, "127.0.0.1:9090", nil)
+	tcpResp := httptest.NewRecorder()
+	tcpMux.ServeHTTP(tcpResp, httptest.NewRequest(http.MethodGet, "/oproto/stats", nil))
+	if tcpResp.Code != http.StatusNotFound {
+		t.Fatalf("TCP /oproto/stats status = %d, want 404", tcpResp.Code)
+	}
+
+	unixMux := http.NewServeMux()
+	registerOProtoStatsHandler(unixMux, "unix:/run/oboard-sb.sock", nil)
+	postResp := httptest.NewRecorder()
+	unixMux.ServeHTTP(postResp, httptest.NewRequest(http.MethodPost, "/oproto/stats", nil))
+	if postResp.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /oproto/stats status = %d, want 405", postResp.Code)
+	}
+
+	getResp := httptest.NewRecorder()
+	unixMux.ServeHTTP(getResp, httptest.NewRequest(http.MethodGet, "/oproto/stats", nil))
+	if getResp.Code != http.StatusOK {
+		t.Fatalf("GET /oproto/stats status = %d, want 200", getResp.Code)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(getResp.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode /oproto/stats: %v body=%s", err, getResp.Body.String())
+	}
+}

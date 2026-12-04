@@ -16,6 +16,7 @@ import (
 	protocol "github.com/OboardProject/oboard-agent/kernel/oboard-sb/OProto"
 	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/boxnet/protocol/direct"
 	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/boxnet/protocol/socks"
+	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/runtimeuser"
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter/certificate"
 	"github.com/sagernet/sing-box/adapter/endpoint"
@@ -495,5 +496,162 @@ func TestMultiHopOProtoChainPreservesFullConeNAT1(t *testing.T) {
 	srcAfter, bodyAfter, ok := decodeSocks5UDP(buf[:n])
 	if !ok || srcAfter.String() != s1Addr.String() || string(bodyAfter) != "S1|"+obs1 {
 		t.Fatalf("post-unsolicited multi-hop reply mismatch: src=%v body=%q", srcAfter, bodyAfter)
+	}
+}
+
+func TestOProtoInboundRuntimeUsersHotUpdateAndDiagnostics(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	echo, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echo.Close()
+	go func() {
+		for {
+			c, err := echo.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	port := reserveTCPPort(t)
+	credA := protocol.EncodePSKCredential(protocol.PSKCredential{
+		Handle: [8]byte{41}, Key: [16]byte{42}, ClientID: [16]byte{43}, ServerID: [16]byte{44}, Route: 1, Grant: 2,
+	})
+	credB := protocol.EncodePSKCredential(protocol.PSKCredential{
+		Handle: [8]byte{51}, Key: [16]byte{52}, ClientID: [16]byte{53}, ServerID: [16]byte{54}, Route: 1, Grant: 2,
+	})
+
+	// Server starts with managed_users=true and empty tcp_peers.
+	srvBox := newTestBox(t, ctx, map[string]any{
+		"log": map[string]any{"level": "error"},
+		"inbounds": []any{map[string]any{
+			"type":          "oproto",
+			"tag":           "op-managed",
+			"transport":     "tcp",
+			"listen":        "127.0.0.1",
+			"listen_port":   port,
+			"native_udp":    true,
+			"managed_users": true,
+		}},
+		"outbounds": []any{map[string]any{"type": "direct", "tag": "direct"}},
+	})
+
+	rawIn, ok := srvBox.Inbound().Get("op-managed")
+	if !ok {
+		t.Fatal("missing op-managed inbound")
+	}
+	ruIn, ok := rawIn.(runtimeuser.Inbound)
+	if !ok || ruIn.RuntimeUsersCapability() != runtimeuser.CapabilityOProto {
+		t.Fatalf("expected runtimeuser.CapabilityOProto, got ok=%v cap=%q", ok, ruIn.RuntimeUsersCapability())
+	}
+
+	// Install user A dynamically without restarting sing-box.
+	if err := ruIn.UpdateRuntimeUsers([]runtimeuser.Spec{{Name: "alice", Password: credA}}); err != nil {
+		t.Fatalf("install alice: %v", err)
+	}
+
+	cliBoxA := newTestBox(t, ctx, map[string]any{
+		"log": map[string]any{"level": "error"},
+		"outbounds": []any{map[string]any{
+			"type":        "oproto",
+			"tag":         "out-a",
+			"transport":   "tcp",
+			"server":      "127.0.0.1",
+			"server_port": port,
+			"credential":  credA,
+			"udp":         "auto",
+			"max_links":   2,
+		}},
+	})
+	cliBoxB := newTestBox(t, ctx, map[string]any{
+		"log": map[string]any{"level": "error"},
+		"outbounds": []any{map[string]any{
+			"type":        "oproto",
+			"tag":         "out-b",
+			"transport":   "tcp",
+			"server":      "127.0.0.1",
+			"server_port": port,
+			"credential":  credB,
+			"udp":         "uot",
+		}},
+	})
+
+	outA, _ := cliBoxA.Outbound().Outbound("out-a")
+	outB, _ := cliBoxB.Outbound().Outbound("out-b")
+
+	cA, err := outA.DialContext(ctx, "tcp", M.ParseSocksaddr(echo.Addr().String()))
+	if err != nil {
+		t.Fatalf("alice dial failed: %v", err)
+	}
+	if _, err := cA.Write([]byte("ping-a")); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 6)
+	if _, err := io.ReadFull(cA, got); err != nil || string(got) != "ping-a" {
+		t.Fatalf("alice echo: %q %v", got, err)
+	}
+
+	// Verify live diagnostics snapshot on both server and client boxes.
+	srvDiag := CollectDiagnostics(srvBox)
+	if len(srvDiag.Inbounds) != 1 || !srvDiag.Inbounds[0].ManagedUsers || srvDiag.Inbounds[0].PeerCount != 1 || srvDiag.Inbounds[0].ActiveLinks != 1 {
+		t.Fatalf("unexpected server diagnostics: %+v", srvDiag.Inbounds)
+	}
+	cliDiag := CollectDiagnostics(cliBoxA)
+	if len(cliDiag.Outbounds) != 1 || cliDiag.Outbounds[0].ActiveLinks != 1 || cliDiag.Outbounds[0].MaxLinks != 2 {
+		t.Fatalf("unexpected client diagnostics: %+v", cliDiag.Outbounds)
+	}
+
+	// Hot-add bob while retaining alice -> alice keeps working, bob connects immediately!
+	if err := ruIn.UpdateRuntimeUsers([]runtimeuser.Spec{
+		{Name: "alice", Password: credA},
+		{Name: "bob", Password: credB},
+	}); err != nil {
+		t.Fatalf("install alice+bob: %v", err)
+	}
+	cB, err := outB.DialContext(ctx, "tcp", M.ParseSocksaddr(echo.Addr().String()))
+	if err != nil {
+		t.Fatalf("bob dial failed after hot-add: %v", err)
+	}
+	defer cB.Close()
+	if _, err := cB.Write([]byte("ping-b")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(cB, got); err != nil || string(got) != "ping-b" {
+		t.Fatalf("bob echo: %q %v", got, err)
+	}
+
+	// Hot-remove alice -> alice's existing connection must close immediately while bob stays alive.
+	if err := ruIn.UpdateRuntimeUsers([]runtimeuser.Spec{{Name: "bob", Password: credB}}); err != nil {
+		t.Fatalf("remove alice: %v", err)
+	}
+	_ = cA.SetReadDeadline(time.Now().Add(1 * time.Second))
+	if _, err := cA.Read(got); err == nil {
+		t.Fatal("expected revoked alice connection to fail")
+	}
+	_ = cA.Close()
+
+	if _, err := cB.Write([]byte("stillb")); err != nil {
+		t.Fatalf("bob failed after alice revocation: %v", err)
+	}
+	if _, err := io.ReadFull(cB, got); err != nil || string(got) != "stillb" {
+		t.Fatalf("bob post-revoke echo: %q %v", got, err)
+	}
+	_ = cB.Close()
+
+	// CloseIdleConnections should close idle links cleanly.
+	if closer, ok := outB.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+	cliDiagB := CollectDiagnostics(cliBoxB)
+	if len(cliDiagB.Outbounds) != 1 || cliDiagB.Outbounds[0].ActiveLinks != 0 {
+		t.Fatalf("expected 0 active links after CloseIdleConnections, got %+v", cliDiagB.Outbounds)
 	}
 }

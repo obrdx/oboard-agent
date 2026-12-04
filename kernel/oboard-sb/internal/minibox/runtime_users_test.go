@@ -7,10 +7,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
 
+	protocol "github.com/OboardProject/oboard-agent/kernel/oboard-sb/OProto"
 	box "github.com/sagernet/sing-box"
 )
 
@@ -379,5 +381,86 @@ func TestRuntimeUsersChunkRecoveryRetainsPreparedParts(t *testing.T) {
 	req.Mode = "full"
 	if _, err := restored.buildSnapshot(req, []UserInstallEntry{entry, entry}); !errors.Is(err, ErrUserInstallIllegal) {
 		t.Fatal("duplicate entry accepted")
+	}
+}
+
+func TestRuntimeUsersOProtoInstallValidateAndRestore(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kernel-users.json")
+	credA := protocol.EncodePSKCredential(protocol.PSKCredential{
+		Handle: [8]byte{1, 2, 3}, Key: [16]byte{4, 5, 6}, ClientID: [16]byte{7}, ServerID: [16]byte{8}, Route: 1, Grant: 2,
+	})
+	start := func() *RuntimeUsers {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		_ = ln.Close()
+		raw, err := json.Marshal(map[string]any{
+			"inbounds": []map[string]any{{
+				"type":          "oproto",
+				"tag":           "in-oproto",
+				"transport":     "tcp",
+				"listen":        "127.0.0.1",
+				"listen_port":   port,
+				"managed_users": true,
+				"tcp_peers":     []any{},
+			}},
+			"outbounds": []map[string]any{
+				{"type": "direct", "tag": "direct"},
+				{"type": "user-selector", "tag": "userselector-in-oproto", "users": map[string]string{}},
+			},
+			"_oboard": map[string]any{"runtime_users": map[string]any{"inbounds": []string{"in-oproto"}}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfgPath := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(cfgPath, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		opts, metadata, err := LoadConfig(cfgPath, nil, HY2Tuning{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := Context(context.Background())
+		b, err := box.New(box.Options{Context: ctx, Options: opts})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = b.Close() })
+		tracker := AttachRuntimeTrackers(ctx, metadata)
+		if err := b.Start(); err != nil {
+			t.Fatal(err)
+		}
+		return NewRuntimeUsers(path, nil, b, tracker, []string{"in-oproto"})
+	}
+
+	ru := start()
+	bad := testUserEntry("in-oproto", "alice", "key-a")
+	bad.Credential = UserCredential{Password: "not-a-valid-oproto-cred"}
+	badDigest, _ := UsersDigest(1, []string{"in-oproto"}, []UserInstallEntry{bad})
+	if _, err := ru.Install(UserInstallRequest{Scope: []string{"in-oproto"}, UsersRevision: 1, UsersDigest: badDigest, Mode: "full", Entries: []UserInstallEntry{bad}}); err == nil {
+		t.Fatal("expected malformed OProto credential to be rejected")
+	}
+
+	good := testUserEntry("in-oproto", "alice", "key-a")
+	good.Credential = UserCredential{Password: credA}
+	goodDigest, err := UsersDigest(2, []string{"in-oproto"}, []UserInstallEntry{good})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := ru.Install(UserInstallRequest{Scope: []string{"in-oproto"}, UsersRevision: 2, UsersDigest: goodDigest, Mode: "full", Entries: []UserInstallEntry{good}})
+	if err != nil || status.PerInbound["in-oproto"] != "oproto" {
+		t.Fatalf("install OProto runtime user: status=%+v err=%v", status, err)
+	}
+
+	restarted := start()
+	if err := restarted.Restore(); err != nil {
+		t.Fatalf("restore OProto runtime user: %v", err)
+	}
+	if restarted.Status().UsersRevision != 2 || restarted.Status().UsersDigest != goodDigest {
+		t.Fatalf("restored status mismatch: %+v", restarted.Status())
 	}
 }

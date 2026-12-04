@@ -244,6 +244,63 @@ func (c *Client) getLink(ctx context.Context) (*clientLink, error) {
 	}
 }
 
+func (c *Client) CloseIdleConnections() {
+	c.mu.Lock()
+	link := c.link
+	if link == nil {
+		c.mu.Unlock()
+		return
+	}
+	link.mu.Lock()
+	link.packets.mu.Lock()
+	udpCount := len(link.packets.flows)
+	link.packets.mu.Unlock()
+	idle := link.active == 0 && len(link.pending) == 0 && udpCount == 0
+	link.mu.Unlock()
+	if idle {
+		c.link = nil
+	}
+	c.mu.Unlock()
+	if idle {
+		_ = link.conn.CloseWithError(0, "idle")
+	}
+}
+
+func (c *Client) Reset() {
+	c.mu.Lock()
+	link := c.link
+	c.link = nil
+	c.mu.Unlock()
+	if link != nil {
+		_ = link.conn.CloseWithError(0, "reset")
+	}
+}
+
+func (c *Client) Snapshot() OutboundSnapshot {
+	c.mu.Lock()
+	link := c.link
+	c.mu.Unlock()
+	snap := OutboundSnapshot{
+		Transport:       "quic",
+		ActiveTransport: "quic",
+		MaxLinks:        1,
+	}
+	if link != nil && link.conn.Context().Err() == nil {
+		link.mu.Lock()
+		snap.ActiveLinks = 1
+		if link.draining {
+			snap.DrainingLinks = 1
+		}
+		snap.ActiveFlows = link.active
+		link.mu.Unlock()
+		link.packets.mu.Lock()
+		snap.ActiveUDPFlows = len(link.packets.flows)
+		snap.ActiveFlows += snap.ActiveUDPFlows
+		link.packets.mu.Unlock()
+	}
+	return snap
+}
+
 func (c *Client) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -404,9 +461,21 @@ type policyKey struct {
 type Handler func(context.Context, *Stream, Request)
 
 type Server struct {
-	tls       *tls.Config
-	allowed   map[policyKey][]TargetPolicy
-	datagrams DatagramHandler
+	tls         *tls.Config
+	allowed     map[policyKey][]TargetPolicy
+	datagrams   DatagramHandler
+	activeLinks atomic.Int64
+	activeFlows atomic.Int64
+}
+
+func (s *Server) Snapshot() InboundSnapshot {
+	return InboundSnapshot{
+		Transport:   "quic",
+		NativeUDP:   s.datagrams != nil,
+		PeerCount:   len(s.allowed),
+		ActiveLinks: int(s.activeLinks.Load()),
+		ActiveFlows: int(s.activeFlows.Load()),
+	}
 }
 
 func NewServer(tlsConfig *tls.Config, policies []Policy, datagrams ...DatagramHandler) (*Server, error) {
@@ -450,7 +519,7 @@ func (s *Server) Serve(ctx context.Context, listener *quic.Listener, handler Han
 	defer listener.Close()
 	var handlers sync.WaitGroup
 	defer func() { cancel(); handlers.Wait() }()
-	slots := make(chan struct{}, 128)
+	slots := make(chan struct{}, maxServerTCPLinks)
 	for {
 		conn, err := listener.Accept(ctx)
 		if err != nil {
@@ -458,7 +527,12 @@ func (s *Server) Serve(ctx context.Context, listener *quic.Listener, handler Han
 		}
 		select {
 		case slots <- struct{}{}:
-			handlers.Go(func() { defer func() { <-slots }(); serveLink(ctx, conn, s.allowed, handler, s.datagrams) })
+			handlers.Go(func() {
+				defer func() { <-slots }()
+				s.activeLinks.Add(1)
+				defer s.activeLinks.Add(-1)
+				serveLink(ctx, conn, s.allowed, handler, s.datagrams, &s.activeFlows)
+			})
 		default:
 			conn.CloseWithError(0xa, "OProto link limit")
 		}
@@ -481,7 +555,7 @@ func authorizeQUIC(allowed map[policyKey][]TargetPolicy, peer [32]byte, r Reques
 	return "", false
 }
 
-func serveLink(parent context.Context, conn *quic.Conn, allowed map[policyKey][]TargetPolicy, handler Handler, handleDatagram DatagramHandler) {
+func serveLink(parent context.Context, conn *quic.Conn, allowed map[policyKey][]TargetPolicy, handler Handler, handleDatagram DatagramHandler, activeCounter *atomic.Int64) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	stop := context.AfterFunc(conn.Context(), cancel)
@@ -587,7 +661,15 @@ func serveLink(parent context.Context, conn *quic.Conn, allowed map[policyKey][]
 			s.CancelWrite(0xa)
 			return
 		}
-		flow := &Stream{Stream: s, link: conn, prefix: bytes.NewReader(p.initial), onClose: func() { <-active }}
+		flow := &Stream{Stream: s, link: conn, prefix: bytes.NewReader(p.initial), onClose: func() {
+			<-active
+			if activeCounter != nil {
+				activeCounter.Add(-1)
+			}
+		}}
+		if activeCounter != nil {
+			activeCounter.Add(1)
+		}
 		flow.report = func(ok bool) error {
 			if ok {
 				return reply(frame{openOK, p.flowID, []byte{0, 0}})
@@ -612,6 +694,7 @@ func serveLink(parent context.Context, conn *quic.Conn, allowed map[policyKey][]
 	for {
 		select {
 		case <-ctx.Done():
+			_ = reply(frame{goAway, 0, goAwayBody(0, lastID)})
 			return
 		case f, ok := <-frames:
 			if !ok {
