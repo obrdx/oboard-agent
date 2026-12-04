@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/authorization"
+	oprotoproto "github.com/OboardProject/oboard-agent/kernel/oboard-sb/OProto"
 	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/minibox"
 	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/protocol/oproto"
 	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/stealth"
@@ -106,6 +107,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	oprotoproto.SetMemoryProfile(runtimeTuning.MemoryClass)
 	log.Printf("kernel resource profile=%s memory_class=%s virtualization=%s container=%t effective_memory=%d gomaxprocs=%d gogc=%d gomemlimit=%d", runtimeTuning.Profile, runtimeTuning.MemoryClass, runtimeTuning.Virtualization, runtimeTuning.Container, runtimeTuning.EffectiveMemoryBytes, runtime.GOMAXPROCS(0), runtimeTuning.GCPercent, runtimeTuning.MemoryLimitBytes)
 	tuning := minibox.HY2Tuning{
 		Enabled:               *hy2UpMbps > 0 || *hy2DownMbps > 0 || *hy2IgnoreClientBandwidth || *hy2BrutalDebug,

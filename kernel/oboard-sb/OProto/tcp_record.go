@@ -84,7 +84,10 @@ func (d *recordDirection) needsRekey(extraRecords uint64, extraBytes uint64) boo
 	if d.recordCount+extraRecords+1 > recordCountLimit || d.byteCount+extraBytes+28 > recordByteLimit {
 		return true
 	}
-	return d.recordCount&1023 == 0 && time.Since(d.started) >= recordTimeLimit
+	if d.recordCount == 0 || (d.recordCount+extraRecords)>>10 != d.recordCount>>10 {
+		return time.Since(d.started) >= recordTimeLimit
+	}
+	return false
 }
 
 func (d *recordDirection) seal(w io.Writer, p []byte) error {
@@ -112,6 +115,9 @@ func (d *recordDirection) seal(w io.Writer, p []byte) error {
 // directly inside b when b has sufficient front/rear headroom, returning the wire slice
 // inside b without writing to the socket so callers can batch multiple records into writev.
 func (d *recordDirection) sealFrameInPlace(b *buf.Buffer, kind byte, id uint32, padBytes int) ([]byte, bool, error) {
+	if padBytes < 8 {
+		padBytes = 0
+	}
 	bodyLen := b.Len()
 	plainLen := 8 + bodyLen + padBytes
 	if !d.canRecord(plainLen) {
@@ -161,6 +167,9 @@ func (d *recordDirection) sealFrameBuffer(w io.Writer, b *buf.Buffer, kind byte,
 // sealSingleFrame writes one frame (+ optional PADDING frame) into d.sealed and seals in place,
 // avoiding an intermediate sendScratch copy on plain net.Conn Write calls.
 func (d *recordDirection) sealSingleFrame(w io.Writer, kind byte, id uint32, body []byte, padBytes int) (int, error) {
+	if padBytes < 8 {
+		padBytes = 0
+	}
 	bodyLen := len(body)
 	plainLen := 8 + bodyLen + padBytes
 	if !d.canRecord(plainLen) {

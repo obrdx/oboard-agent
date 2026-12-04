@@ -8,7 +8,7 @@ import (
 )
 
 var privateKey = regexp.MustCompile("(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
-var field = regexp.MustCompile("(?i)([\"']?(?:token|agent[_-]?token|access[_-]?token|refresh[_-]?token|enrollment[_-]?token|password|passwd|psk|private[_-]?key|secret|userkey|uuid|authorization)[\"']?\\s*[:=]\\s*)(?:\"(?:[^\"\\\\]|\\\\.)*\"|'[^']*'|[^\\s,;}]+)")
+var field = regexp.MustCompile("(?i)([\"']?(?:token|agent[_-]?token|access[_-]?token|refresh[_-]?token|enrollment[_-]?token|password|passwd|psk|credential|share[_-]?uri|private[_-]?key|secret|userkey|uuid|authorization)[\"']?\\s*[:=]\\s*)(?:\"(?:[^\"\\\\]|\\\\.)*\"|'[^']*'|[^\\s,;}]+)")
 var bearer = regexp.MustCompile("(?i)Bearer\\s+[a-z0-9._~+/=-]+")
 var userinfo = regexp.MustCompile("([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\\s]+:[^/@\\s]+@")
 

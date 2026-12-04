@@ -43,3 +43,38 @@ func TestScrubDiagnosticOutputRedactsNestedJSONContent(t *testing.T) {
 		}
 	}
 }
+
+func TestScrubDiagnosticOutputRedactsOProtoCredentialAndPreservesAllowPrivate(t *testing.T) {
+	raw, _ := json.Marshal(map[string]any{
+		"inbounds": []map[string]any{{
+			"type": "oproto",
+			"tcp_peers": []map[string]any{{
+				"credential":    "AXaUoprotoSecretCredentialValue1234567890",
+				"allow_private": true,
+				"route_tag":     "chain-1",
+			}},
+		}},
+		"outbounds": []map[string]any{{
+			"type":       "oproto",
+			"credential": "BYbVoprotoOutboundSecretCredential987654",
+			"share_uri":  "oproto://oproto-psk-v1:CZcWuriSecret@1.2.3.4:443/",
+		}},
+	})
+	got := scrubDiagnosticOutput(string(raw))
+	for _, secret := range []string{
+		"AXaUoprotoSecretCredentialValue1234567890",
+		"BYbVoprotoOutboundSecretCredential987654",
+		"CZcWuriSecret",
+	} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("diagnostic output leaked OProto secret %q: %s", secret, got)
+		}
+	}
+	if !strings.Contains(got, `"allow_private":true`) {
+		t.Fatalf("diagnostic output over-redacted allow_private: %s", got)
+	}
+	plain := scrubDiagnosticOutput(`credential=RAWoprotoSecret123 share_uri=oproto://oproto-psk-v1:URIsecret@1.2.3.4:443/`)
+	if strings.Contains(plain, "RAWoprotoSecret123") || strings.Contains(plain, "URIsecret") {
+		t.Fatalf("plain text diagnostic output leaked OProto secret: %s", plain)
+	}
+}

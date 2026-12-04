@@ -373,10 +373,12 @@ func (u *nativeUDPLink) control(f frame) bool {
 	limit := u.limitLocked()
 	u.mu.Unlock()
 	if op == udpReady && limit > 0 {
-		u.link.updateNativeUDPLimit(limit)
+		go u.link.updateNativeUDPLimit(limit)
 	}
-	if reply != nil && u.link.send(frame{udpChannelFrame, 0, reply}) != nil {
-		return false
+	if reply != nil {
+		go func(body []byte) {
+			_ = u.link.send(frame{udpChannelFrame, 0, body})
+		}(reply)
 	}
 	u.schedule()
 	return true
@@ -517,7 +519,7 @@ func (u *nativeUDPLink) send(f frame) error {
 	var padBytes int
 	if shaper := u.link.shaper; shaper != nil && shaper.paddingEnabled() {
 		shaper.udpMu.Lock()
-		padBytes = shaper.choosePaddingBytesLocked(8+len(f.body), maxPlain)
+		padBytes = shaper.chooseUDPPaddingBytesLocked(8+len(f.body), maxPlain)
 		shaper.udpMu.Unlock()
 	}
 	return g.sendLocked(f, addr, padBytes)
@@ -564,16 +566,37 @@ func (u *nativeUDPLink) await(ctx context.Context, autoFallback bool) error {
 	}
 }
 
+func (u *nativeUDPLink) nextTickDelayLocked(now time.Time) time.Duration {
+	if u.health == udpHealthProbing || u.pending != nil {
+		return 100 * time.Millisecond
+	}
+	if u.active != nil && u.active.probeSize != 0 {
+		return 100 * time.Millisecond
+	}
+	if u.health == udpHealthDegraded && !u.backoffUntil.IsZero() {
+		if rem := u.backoffUntil.Sub(now); rem > 0 && rem < time.Second {
+			return max(rem, 50*time.Millisecond)
+		}
+	}
+	return time.Second
+}
+
 func (u *nativeUDPLink) run(ctx context.Context) {
-	tick := time.NewTicker(50 * time.Millisecond)
-	defer tick.Stop()
+	timer := time.NewTimer(100 * time.Millisecond)
+	defer timer.Stop()
 	u.schedule()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-tick.C:
+		case <-timer.C:
 		case <-u.wake:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 		}
 		now := time.Now()
 		var controls [][]byte
@@ -629,6 +652,7 @@ func (u *nativeUDPLink) run(ctx context.Context) {
 			}
 		}
 		limit := u.limitLocked()
+		nextDelay := u.nextTickDelayLocked(now)
 		u.mu.Unlock()
 		if limit > 0 {
 			u.link.updateNativeUDPLimit(limit)
@@ -638,6 +662,7 @@ func (u *nativeUDPLink) run(ctx context.Context) {
 				return
 			}
 		}
+		timer.Reset(nextDelay)
 	}
 }
 

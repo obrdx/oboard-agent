@@ -2843,7 +2843,7 @@ func tcpDiagnosticProbe(host, port string) map[string]any {
 }
 
 var diagnosticSecretPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`(?i)("?(?:password|token|secret|private_key|agent_token|enrollment_token|uuid|psk)"?\s*[:=]\s*"?)[^",\s}]+`),
+	regexp.MustCompile(`(?i)("?(?:password|token|secret|private_key|agent_token|enrollment_token|uuid|psk|credential|share_uri)"?\s*[:=]\s*"?)[^",\s}]+`),
 	regexp.MustCompile(`(?i)("key"\s*:\s*")[^"]+`),
 }
 
@@ -2869,8 +2869,9 @@ func scrubDiagnosticValue(value any) {
 	case map[string]any:
 		for key, child := range node {
 			lower := strings.ToLower(key)
-			if strings.Contains(lower, "password") || strings.Contains(lower, "token") || strings.Contains(lower, "secret") ||
-				strings.Contains(lower, "private") || strings.Contains(lower, "uuid") || lower == "key" || lower == "psk" {
+			if lower != "allow_private" && (strings.Contains(lower, "password") || strings.Contains(lower, "token") || strings.Contains(lower, "secret") ||
+				strings.Contains(lower, "private") || strings.Contains(lower, "uuid") || lower == "key" || lower == "psk" ||
+				lower == "share_uri" || lower == "credential" || strings.HasSuffix(lower, "_credential") || strings.HasSuffix(lower, "_credentials")) {
 				node[key] = "[redacted]"
 				continue
 			}

@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,20 +24,87 @@ import (
 )
 
 const (
-	dataFrame            = 6
-	finFrame             = 8
-	maxDataFrame         = 10
-	initialFlowCredit    = 1 << 20
-	maxFlowCredit        = 4 << 20
-	initialLinkCredit    = 32 << 20
-	maxLinkCredit        = 64 << 20
-	tcpReadBufferSize    = 256 << 10
-	nativeQueuePackets   = 256
-	nativeQueueFlowBytes = 256 << 10
-	nativeQueueLinkBytes = 2 << 20
-	uotQueuePackets      = 128
-	uotQueueFlowBytes    = 256 << 10
+	dataFrame                 = 6
+	finFrame                  = 8
+	maxDataFrame              = 10
+	initialFlowCredit         = 1 << 20
+	maxFlowCredit             = 4 << 20
+	initialLinkCredit         = 32 << 20
+	maxLinkCredit             = 64 << 20
+	tcpReadBufferSize         = 256 << 10
+	smallChunkCoalesceLimit   = 256
+	smallChunkCoalesceBufSize = 4096
+	nativeQueuePackets        = 256
+	nativeQueueFlowBytes      = 256 << 10
+	nativeQueueLinkBytes      = 2 << 20
+	uotQueuePackets           = 128
+	uotQueueFlowBytes         = 256 << 10
 )
+
+type tcpMemoryLimits struct {
+	initialFlowCredit uint64
+	maxFlowCredit     uint64
+	initialLinkCredit uint64
+	maxLinkCredit     uint64
+	readBufferSize    int
+	maxPendingAuth    int
+	maxServerLinks    int
+}
+
+var (
+	standardTCPMemoryLimits = tcpMemoryLimits{
+		initialFlowCredit: initialFlowCredit,
+		maxFlowCredit:     maxFlowCredit,
+		initialLinkCredit: initialLinkCredit,
+		maxLinkCredit:     maxLinkCredit,
+		readBufferSize:    tcpReadBufferSize,
+		maxPendingAuth:    128,
+		maxServerLinks:    maxServerTCPLinks,
+	}
+	compactTCPMemoryLimits = tcpMemoryLimits{
+		initialFlowCredit: 512 << 10,
+		maxFlowCredit:     1 << 20,
+		initialLinkCredit: 8 << 20,
+		maxLinkCredit:     16 << 20,
+		readBufferSize:    64 << 10,
+		maxPendingAuth:    64,
+		maxServerLinks:    256,
+	}
+	microTCPMemoryLimits = tcpMemoryLimits{
+		initialFlowCredit: 256 << 10,
+		maxFlowCredit:     512 << 10,
+		initialLinkCredit: 4 << 20,
+		maxLinkCredit:     8 << 20,
+		readBufferSize:    32 << 10,
+		maxPendingAuth:    32,
+		maxServerLinks:    128,
+	}
+	activeTCPMemoryLimits atomic.Pointer[tcpMemoryLimits]
+)
+
+// SetMemoryProfile tunes default OProto TCP flow/link windows, per-link read buffers,
+// and server concurrency caps for the host memory class ("micro", "compact", or default/standard).
+func SetMemoryProfile(class string) {
+	switch strings.ToLower(strings.TrimSpace(class)) {
+	case "micro":
+		activeTCPMemoryLimits.Store(&microTCPMemoryLimits)
+	case "compact":
+		activeTCPMemoryLimits.Store(&compactTCPMemoryLimits)
+	default:
+		activeTCPMemoryLimits.Store(&standardTCPMemoryLimits)
+	}
+}
+
+func currentTCPMemoryLimits() tcpMemoryLimits {
+	if p := activeTCPMemoryLimits.Load(); p != nil {
+		return *p
+	}
+	return standardTCPMemoryLimits
+}
+
+func currentTCPReadBufferSize() int {
+	return currentTCPMemoryLimits().readBufferSize
+}
 
 var (
 	errTCPLinkCapacity       = errors.New("OProto TCP link capacity exhausted")
@@ -76,7 +144,7 @@ type TCPLink struct {
 	capacity                           int
 	sendLimit, sendBytes               uint64
 	recvLimit, recvBytes, recvConsumed uint64
-	recvWindow                         uint64
+	recvWindow, maxRecvWindow          uint64
 	flowCredit                         uint64
 	nativeQueued                       int
 	lastActivity                       atomic.Int64
@@ -131,8 +199,10 @@ type TCPFlow struct {
 	readDeadline, writeDeadline        pipe.Deadline
 	sendLimit, sendBytes               uint64
 	recvLimit, recvBytes, recvConsumed uint64
-	recvWindow                         uint64
+	recvWindow, maxRecvWindow          uint64
 	localFinal, remoteFinal, aborted   bool
+	flowCtx                            context.Context
+	flowCancel                         context.CancelFunc
 	openResult                         chan bool
 	openErrCode                        uint16
 	reportOnce                         sync.Once
@@ -140,10 +210,11 @@ type TCPFlow struct {
 }
 
 func tcpSettings(capacity int, native bool) frame {
+	mem := currentTCPMemoryLimits()
 	f := settingsFrame(uint64(capacity), false)
 	binary.BigEndian.PutUint64(f.body[14:22], uint64(capacity))
-	binary.BigEndian.PutUint64(f.body[24:32], uint64(initialFlowCredit))
-	binary.BigEndian.PutUint64(f.body[34:42], uint64(initialLinkCredit))
+	binary.BigEndian.PutUint64(f.body[24:32], mem.initialFlowCredit)
+	binary.BigEndian.PutUint64(f.body[34:42], mem.initialLinkCredit)
 	if native {
 		binary.BigEndian.PutUint64(f.body[54:62], 1)
 		binary.BigEndian.PutUint64(f.body[64:72], 1)
@@ -211,26 +282,28 @@ func startTCPLinkEx(ctx context.Context, socket net.Conn, k tcpKeys, handler TCP
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(30 * time.Second)
 	}
+	mem := currentTCPMemoryLimits()
 	br := k.reader
 	if br == nil {
-		br = bufio.NewReaderSize(socket, tcpReadBufferSize)
+		br = bufio.NewReaderSize(socket, mem.readBufferSize)
 	}
 	l := &TCPLink{
-		Conn:       socket,
-		br:         br,
-		sender:     k.sender,
-		receiver:   k.receiver,
-		shaper:     shaper,
-		muxOff:     muxOff,
-		readBuf:    wrapEarlyBuffer(k.early),
-		flows:      make(map[uint32]*TCPFlow),
-		changed:    make(chan struct{}),
-		closeCh:    make(chan struct{}),
-		next:       1,
-		handler:    handler,
-		allow:      allow,
-		recvLimit:  initialLinkCredit,
-		recvWindow: initialLinkCredit,
+		Conn:          socket,
+		br:            br,
+		sender:        k.sender,
+		receiver:      k.receiver,
+		shaper:        shaper,
+		muxOff:        muxOff,
+		readBuf:       wrapEarlyBuffer(k.early),
+		flows:         make(map[uint32]*TCPFlow),
+		changed:       make(chan struct{}),
+		closeCh:       make(chan struct{}),
+		next:          1,
+		handler:       handler,
+		allow:         allow,
+		recvLimit:     mem.initialLinkCredit,
+		recvWindow:    mem.initialLinkCredit,
+		maxRecvWindow: mem.maxLinkCredit,
 	}
 	l.lastActivity.Store(time.Now().UnixNano())
 
@@ -354,7 +427,7 @@ func OpenTCPLink(ctx context.Context, socket net.Conn, credential PSKCredential)
 }
 
 func openTCPLink(ctx context.Context, socket net.Conn, credential PSKCredential, hub *NativeUDPHub, expected netip.AddrPort, muxOff bool, request *Request, shaper *trafficShaper) (*TCPLink, error) {
-	br := bufio.NewReaderSize(socket, tcpReadBufferSize)
+	br := bufio.NewReaderSize(socket, currentTCPReadBufferSize())
 	trailing := appendFrame(nil, tcpSettings(0, hub != nil))
 	pipelinedOpen := false
 	if request != nil {
@@ -418,6 +491,10 @@ func serveTCPLink(ctx context.Context, socket net.Conn, peers map[[8]byte]TCPPee
 }
 
 func serveTCPLinkStore(ctx context.Context, socket net.Conn, store *TCPPeerStore, handler TCPHandler, authority *ManagedAuthority, shaper *trafficShaper, hubs ...*NativeUDPHub) error {
+	return serveTCPLinkWithAuthGate(ctx, socket, store, handler, authority, shaper, nil, hubs...)
+}
+
+func serveTCPLinkWithAuthGate(ctx context.Context, socket net.Conn, store *TCPPeerStore, handler TCPHandler, authority *ManagedAuthority, shaper *trafficShaper, pendingAuth chan struct{}, hubs ...*NativeUDPHub) error {
 	defer socket.Close()
 	var hub *NativeUDPHub
 	if len(hubs) != 0 {
@@ -445,9 +522,18 @@ func serveTCPLinkStore(ctx context.Context, socket net.Conn, store *TCPPeerStore
 			return authority.accept(ctx, id, stamp, epoch)
 		}
 	}
-	br := bufio.NewReaderSize(socket, tcpReadBufferSize)
+	if pendingAuth != nil {
+		select {
+		case pendingAuth <- struct{}{}:
+		default:
+			return errProtocol
+		}
+	}
 	srvSettings := appendFrame(nil, tcpSettings(maxFlows, hub != nil))
-	keys, credential, err := negotiateTCPServerEx(ctx, socket, br, store.Match, verify, accept, srvSettings)
+	keys, credential, err := negotiateTCPServerEx(ctx, socket, nil, store.Match, verify, accept, srvSettings)
+	if pendingAuth != nil {
+		<-pendingAuth
+	}
 	if err != nil {
 		return err
 	}
@@ -727,6 +813,7 @@ func (l *TCPLink) nextFrame() (frame, error) {
 }
 
 func (l *TCPLink) newFlow(id uint32) *TCPFlow {
+	mem := currentTCPMemoryLimits()
 	f := &TCPFlow{
 		link:          l,
 		id:            id,
@@ -735,8 +822,9 @@ func (l *TCPLink) newFlow(id uint32) *TCPFlow {
 		readDeadline:  pipe.MakeDeadline(),
 		writeDeadline: pipe.MakeDeadline(),
 		sendLimit:     l.flowCredit,
-		recvLimit:     initialFlowCredit,
-		recvWindow:    initialFlowCredit,
+		recvLimit:     mem.initialFlowCredit,
+		recvWindow:    mem.initialFlowCredit,
+		maxRecvWindow: mem.maxFlowCredit,
 		openResult:    make(chan bool, 1),
 		resultDone:    make(chan struct{}),
 	}
@@ -1086,9 +1174,12 @@ func (l *TCPLink) readLoop(ctx context.Context) {
 				return
 			}
 		case pingFrame:
-			if f.id != 0 || len(f.body) != 8 || l.send(frame{pongFrame, 0, f.body}) != nil {
+			if f.id != 0 || len(f.body) != 8 {
 				return
 			}
+			go func(nonce []byte) {
+				_ = l.send(frame{pongFrame, 0, nonce})
+			}(bytes.Clone(f.body))
 		case pongFrame:
 			if f.id != 0 || len(f.body) != 8 {
 				return
@@ -1131,7 +1222,26 @@ func (l *TCPLink) handleDataBuffer(flowID uint32, b *buf.Buffer) bool {
 	} else if size == 0 {
 		b.Release()
 	} else {
-		s.chunks = append(s.chunks, b)
+		if size <= smallChunkCoalesceLimit && s.chunkCountLocked() > 0 {
+			tailIdx := len(s.chunks) - 1
+			tail := s.chunks[tailIdx]
+			if tail.FreeLen() >= int(size)+recordRearHeadroom {
+				_, _ = tail.Write(b.Bytes())
+				b.Release()
+			} else if tail.Len() <= smallChunkCoalesceLimit {
+				merged := buf.NewSize(recordFrontHeadroom + smallChunkCoalesceBufSize + recordRearHeadroom)
+				merged.Resize(recordFrontHeadroom, 0)
+				_, _ = merged.Write(tail.Bytes())
+				_, _ = merged.Write(b.Bytes())
+				tail.Release()
+				b.Release()
+				s.chunks[tailIdx] = merged
+			} else {
+				s.chunks = append(s.chunks, b)
+			}
+		} else {
+			s.chunks = append(s.chunks, b)
+		}
 		s.chunkBytes += int(size)
 		s.signalReadLocked()
 	}
@@ -1197,11 +1307,21 @@ func (l *TCPLink) handleOpen(ctx context.Context, f frame) bool {
 		l.mu.Unlock()
 		return false
 	}
+	var flowCtx context.Context
+	var flowCancel context.CancelFunc
+	if admitted {
+		flowCtx, flowCancel = context.WithCancel(ctx)
+		flow.flowCtx = flowCtx
+		flow.flowCancel = flowCancel
+	}
 	l.mu.Unlock()
 	if !admitted {
 		go func() { _ = flow.HandshakeFailure(errors.New("OProto request denied")); _ = flow.Close() }()
 	} else {
-		go l.handler(ctx, flow, r)
+		go func() {
+			defer flowCancel()
+			l.handler(flowCtx, flow, r)
+		}()
 	}
 	return true
 }
@@ -1371,8 +1491,12 @@ func (f *TCPFlow) renewFlowLocked() uint64 {
 	if f.remoteFinal || f.recvLimit-f.recvConsumed > f.recvWindow/2 {
 		return 0
 	}
-	if f.recvConsumed >= f.recvWindow*2 && f.recvWindow < maxFlowCredit {
-		f.recvWindow = min(f.recvWindow*2, maxFlowCredit)
+	limit := f.maxRecvWindow
+	if limit == 0 {
+		limit = maxFlowCredit
+	}
+	if f.recvConsumed >= f.recvWindow*2 && f.recvWindow < limit {
+		f.recvWindow = min(f.recvWindow*2, limit)
 	}
 	f.recvLimit = f.recvConsumed + f.recvWindow
 	return f.recvLimit
@@ -1382,8 +1506,12 @@ func (l *TCPLink) renewLinkLocked() uint64 {
 	if l.recvLimit-l.recvConsumed > l.recvWindow/2 {
 		return 0
 	}
-	if l.recvConsumed >= l.recvWindow*2 && l.recvWindow < maxLinkCredit {
-		l.recvWindow = min(l.recvWindow*2, maxLinkCredit)
+	limit := l.maxRecvWindow
+	if limit == 0 {
+		limit = maxLinkCredit
+	}
+	if l.recvConsumed >= l.recvWindow*2 && l.recvWindow < limit {
+		l.recvWindow = min(l.recvWindow*2, limit)
 	}
 	l.recvLimit = l.recvConsumed + l.recvWindow
 	return l.recvLimit
@@ -1808,7 +1936,7 @@ func (f *TCPFlow) WriteVectorised(buffers []*buf.Buffer) error {
 	}
 	l := f.link
 	shaper := l.shaper
-	if shaper.paddingEnabled() || shaper.pacingEnabled() {
+	if shaper.pacingEnabled() {
 		for i, b := range buffers {
 			if b == nil {
 				continue
@@ -1837,12 +1965,14 @@ func (f *TCPFlow) WriteVectorised(buffers []*buf.Buffer) error {
 		if b == nil || b.IsEmpty() {
 			continue
 		}
-		if b.Len() > maxChunk || b.Start() < recordFrontHeadroom || b.FreeLen() < recordRearHeadroom {
-			canBatch = false
-			break
-		}
-		totalBytes += uint64(b.Len())
 		nonEmpty++
+		if canBatch {
+			if b.Len() > maxChunk || b.Start() < recordFrontHeadroom || b.FreeLen() < recordRearHeadroom {
+				canBatch = false
+			} else {
+				totalBytes += uint64(b.Len())
+			}
+		}
 	}
 	if nonEmpty == 0 {
 		return nil
@@ -1851,9 +1981,11 @@ func (f *TCPFlow) WriteVectorised(buffers []*buf.Buffer) error {
 		if err := l.waitEarlyReady(); err != nil {
 			return err
 		}
+		l.writeMu.Lock()
 		l.mu.Lock()
 		if f.localFinal || f.aborted || l.closed {
 			l.mu.Unlock()
+			l.writeMu.Unlock()
 			return net.ErrClosed
 		}
 		avail := min(f.sendLimit-f.sendBytes, l.sendLimit-l.sendBytes)
@@ -1862,8 +1994,29 @@ func (f *TCPFlow) WriteVectorised(buffers []*buf.Buffer) error {
 			l.sendBytes += totalBytes
 			l.mu.Unlock()
 
-			l.writeMu.Lock()
-			if l.sender.needsRekey(uint64(nonEmpty), totalBytes+uint64(nonEmpty)*8) {
+			var padStack [16]int
+			var pads []int
+			var totalPad uint64
+			var paddedCount uint64
+			if shaper.paddingEnabled() {
+				if len(buffers) <= len(padStack) {
+					pads = padStack[:len(buffers)]
+				} else {
+					pads = make([]int, len(buffers))
+				}
+				for i, b := range buffers {
+					if b == nil || b.IsEmpty() {
+						continue
+					}
+					maxInPlace := min(shaper.cfg.maxRecordSize, 8+b.Len()+b.FreeLen()-recordRearHeadroom)
+					if pad := shaper.choosePaddingBytesLocked(8+b.Len(), maxInPlace); pad >= 8 {
+						pads[i] = pad
+						totalPad += uint64(pad)
+						paddedCount++
+					}
+				}
+			}
+			if l.sender.needsRekey(uint64(nonEmpty), totalBytes+uint64(nonEmpty)*8+totalPad) {
 				if err := l.sender.sendRekey(l.Conn); err != nil {
 					l.writeMu.Unlock()
 					_ = l.Close()
@@ -1878,11 +2031,15 @@ func (f *TCPFlow) WriteVectorised(buffers []*buf.Buffer) error {
 				vec = make(net.Buffers, 0, nonEmpty)
 			}
 			var wireTotal int
-			for _, b := range buffers {
+			for i, b := range buffers {
 				if b == nil || b.IsEmpty() {
 					continue
 				}
-				wire, ok, err := l.sender.sealFrameInPlace(b, dataFrame, f.id, 0)
+				padBytes := 0
+				if len(pads) > i {
+					padBytes = pads[i]
+				}
+				wire, ok, err := l.sender.sealFrameInPlace(b, dataFrame, f.id, padBytes)
 				if err != nil || !ok {
 					l.writeMu.Unlock()
 					_ = l.Close()
@@ -1894,8 +2051,11 @@ func (f *TCPFlow) WriteVectorised(buffers []*buf.Buffer) error {
 				vec = append(vec, wire)
 				wireTotal += len(wire)
 			}
-			_, err := vec.WriteTo(l.Conn)
+			written, err := vec.WriteTo(l.Conn)
 			l.writeMu.Unlock()
+			if err == nil && written != int64(wireTotal) {
+				err = io.ErrShortWrite
+			}
 			if err != nil {
 				_ = l.Close()
 				return err
@@ -1904,45 +2064,56 @@ func (f *TCPFlow) WriteVectorised(buffers []*buf.Buffer) error {
 			shaper.payloadBytes.Add(totalBytes)
 			shaper.wireBytes.Add(uint64(wireTotal))
 			shaper.recordsSent.Add(uint64(nonEmpty))
+			if totalPad > 0 {
+				shaper.paddingBytes.Add(totalPad)
+				shaper.shapedRecords.Add(paddedCount)
+			}
 			f.burstBytes += totalBytes
-			f.lastWrite = now
+			f.lastWrite = time.Now()
 			return nil
 		}
 		l.mu.Unlock()
+		l.writeMu.Unlock()
 	}
 
-	// Fallback when credit is partial or buffers need splitting: unlock sendMu and delegate
-	// each remaining buffer to WriteBuffer to preserve zero-copy in-place sealing.
-	f.sendMu.Unlock()
-	var fallbackErr error
+	// Fallback when credit is partial or buffers need splitting: delegate each buffer
+	// directly while keeping sendMu held to prevent concurrent write reordering.
 	for i, b := range buffers {
 		if b == nil || b.IsEmpty() {
 			continue
 		}
 		buffers[i] = nil
-		if err := f.WriteBuffer(b); err != nil {
-			fallbackErr = err
-			break
+		if err := f.writeBufferLocked(b); err != nil {
+			return err
 		}
 	}
-	f.sendMu.Lock()
-	return fallbackErr
+	return nil
 }
 
 func (f *TCPFlow) WriteBuffer(buffer *buf.Buffer) error {
-	defer buffer.Release()
 	if f.packet {
+		defer buffer.Release()
 		_, err := f.WriteTo(buffer.Bytes(), nil)
 		return err
 	}
 	if buffer.IsEmpty() {
+		buffer.Release()
 		return nil
 	}
 	if err := f.waitOpenReply(); err != nil {
+		buffer.Release()
 		return err
 	}
 	f.sendMu.Lock()
 	defer f.sendMu.Unlock()
+	return f.writeBufferLocked(buffer)
+}
+
+func (f *TCPFlow) writeBufferLocked(buffer *buf.Buffer) error {
+	defer buffer.Release()
+	if buffer.IsEmpty() {
+		return nil
+	}
 	l := f.link
 	shaper := l.shaper
 
@@ -1951,7 +2122,6 @@ func (f *TCPFlow) WriteBuffer(buffer *buf.Buffer) error {
 	if idle {
 		f.burstBytes = 0
 	}
-	f.lastWrite = now
 	maxChunk := shaper.maxDataPayload(f.burstBytes, idle)
 
 	// Zero-copy fast path when the entire buffer fits in one shaped record and credit is available.
@@ -1971,7 +2141,7 @@ func (f *TCPFlow) WriteBuffer(buffer *buf.Buffer) error {
 			if uint64(buffer.Len()) <= avail {
 				n := buffer.Len()
 				l.mu.Unlock()
-				err := f.sendDataBufferLocked(buffer, n, now)
+				err := f.sendDataBufferLocked(buffer, n, time.Now())
 				if errors.Is(err, errRetryCredit) {
 					continue
 				}
@@ -1979,6 +2149,7 @@ func (f *TCPFlow) WriteBuffer(buffer *buf.Buffer) error {
 					return err
 				}
 				f.burstBytes += uint64(n)
+				f.lastWrite = time.Now()
 				return nil
 			}
 			if avail > 0 {
@@ -2152,7 +2323,7 @@ func (f *TCPFlow) writeSliceLocked(p []byte) (int, error) {
 			l.touchActivity()
 			shaper.recordSend(n, wireLen, padBytes)
 			f.burstBytes += uint64(n)
-			f.lastWrite = now
+			f.lastWrite = time.Now()
 			total += n
 			p = p[n:]
 			continue
@@ -2189,6 +2360,10 @@ func (f *TCPFlow) removeIfDoneLocked() {
 
 func (f *TCPFlow) discardLocked() {
 	f.aborted = true
+	if cancel := f.flowCancel; cancel != nil {
+		f.flowCancel = nil
+		cancel()
+	}
 	f.link.nativeQueued -= f.nativePacketBytes
 	f.link.recvConsumed += uint64(f.chunkBytes + f.tcpPacketBytes)
 	for i := f.chunkHead; i < len(f.chunks); i++ {
@@ -2273,6 +2448,10 @@ func (f *TCPFlow) ConnHandshakeSuccess(remote net.Conn) error {
 		go func() {
 			timer := time.NewTimer(timeout)
 			defer timer.Stop()
+			var flowDone <-chan struct{}
+			if f.flowCtx != nil {
+				flowDone = f.flowCtx.Done()
+			}
 			select {
 			case <-next.resultDone:
 				if next.resultOK {
@@ -2280,6 +2459,10 @@ func (f *TCPFlow) ConnHandshakeSuccess(remote net.Conn) error {
 					return
 				}
 			case <-next.link.closeCh:
+			case <-f.link.closeCh:
+				return
+			case <-flowDone:
+				return
 			case <-timer.C:
 			}
 			_ = f.HandshakeFailure(errors.New("OProto downstream open failed"))

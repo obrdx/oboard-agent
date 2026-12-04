@@ -7,7 +7,15 @@ import (
 
 func TestRedactCredentials(t *testing.T) {
 	for _, input := range []string{
-		"token=supersecret stage=apply", "password: supersecret", "Bearer supersecret", "https://user:supersecret@example.test", "{\"psk\":\"supersecret\"}", "-----BEGIN PRIVATE KEY-----\nsupersecret\n-----END PRIVATE KEY-----",
+		"token=supersecret stage=apply",
+		"password: supersecret",
+		"Bearer supersecret",
+		"https://user:supersecret@example.test",
+		"oproto://oproto-psk-v1:supersecret@example.test:443/",
+		"{\"psk\":\"supersecret\"}",
+		"{\"credential\":\"supersecret\"}",
+		"{\"share_uri\":\"supersecret\"}",
+		"-----BEGIN PRIVATE KEY-----\nsupersecret\n-----END PRIVATE KEY-----",
 	} {
 		result := Text(input)
 		if strings.Contains(result, "supersecret") {

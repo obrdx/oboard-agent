@@ -10,8 +10,10 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
+	"os"
 	"time"
 
 	"github.com/zeebo/blake3"
@@ -32,7 +34,13 @@ const (
 
 // antiProbeMaxDelay bounds the silent drain window applied when an unrecognized or invalid
 // ClientHello arrives on a TCP listener. Tests may zero this to avoid waiting during negative cases.
-var antiProbeMaxDelay = 1800 * time.Millisecond
+var antiProbeMaxDelay = 3500 * time.Millisecond
+
+// preAuthReadTimeout caps how long an unauthenticated TCP connection may stall before sending ClientHello.
+var preAuthReadTimeout = 5 * time.Second
+
+// activeProbeSlots caps concurrent silent anti-probe drains so probe floods cannot pin server goroutines/FDs.
+var activeProbeSlots = make(chan struct{}, 32)
 
 // PeerMatcher matches a ClientHello's (clientSalt, peerTag) against provisioned peer credentials
 // without exposing plaintext handles on the wire.
@@ -477,10 +485,16 @@ func negotiateTCPServer(conn net.Conn, match PeerMatcher, replay coldAcceptFunc)
 
 // drainActiveProbe silently absorbs a bounded random amount of bytes and waits a bounded random
 // interval on invalid/unauthenticated TCP handshakes to frustrate active probers while staying
-// cancellable on server shutdown.
-func drainActiveProbe(ctx context.Context, conn net.Conn, br *bufio.Reader) {
+// bounded and cancellable on server shutdown.
+func drainActiveProbe(ctx context.Context, conn net.Conn, r io.Reader) {
 	maxDelay := antiProbeMaxDelay
 	if maxDelay <= 0 || ctx.Err() != nil {
+		return
+	}
+	select {
+	case activeProbeSlots <- struct{}{}:
+		defer func() { <-activeProbeSlots }()
+	default:
 		return
 	}
 	var rnd [4]byte
@@ -500,7 +514,7 @@ func drainActiveProbe(ctx context.Context, conn net.Conn, br *bufio.Reader) {
 	remaining := budget
 	for remaining > 0 && time.Now().Before(deadline) && ctx.Err() == nil {
 		chunk := min(len(sink), remaining)
-		n, err := br.Read(sink[:chunk])
+		n, err := r.Read(sink[:chunk])
 		remaining -= n
 		if err != nil {
 			break
@@ -519,22 +533,31 @@ func drainActiveProbe(ctx context.Context, conn net.Conn, br *bufio.Reader) {
 }
 
 func negotiateTCPServerEx(ctx context.Context, conn net.Conn, br *bufio.Reader, match PeerMatcher, verify func(PSKCredential) error, replay coldAcceptFunc, serverSettings []byte) (tcpKeys, PSKCredential, error) {
-	if br == nil {
-		br = bufio.NewReaderSize(conn, tcpReadBufferSize)
+	r := io.Reader(conn)
+	if br != nil {
+		r = br
 	}
-	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+	preAuthDeadline := preAuthReadTimeout
+	if preAuthDeadline <= 0 || preAuthDeadline > timeout {
+		preAuthDeadline = timeout
+	}
+	if err := conn.SetDeadline(time.Now().Add(preAuthDeadline)); err != nil {
 		return tcpKeys{}, PSKCredential{}, err
 	}
 	defer conn.SetDeadline(time.Time{})
 	var ch [clientHelloSize]byte
-	if _, err := io.ReadFull(br, ch[:]); err != nil {
-		drainActiveProbe(ctx, conn, br)
+	if _, err := io.ReadFull(r, ch[:]); err != nil {
+		// 0-byte TCP probes/healthchecks (io.EOF) and sockets that already stalled the full
+		// pre-auth deadline do not need an additional silent drain window.
+		if !errors.Is(err, io.EOF) && !errors.Is(err, os.ErrDeadlineExceeded) {
+			drainActiveProbe(ctx, conn, r)
+		}
 		return tcpKeys{}, PSKCredential{}, err
 	}
 	clientSalt := ch[:16]
 	p, ok := match(clientSalt, ch[16:24])
 	if !ok {
-		drainActiveProbe(ctx, conn, br)
+		drainActiveProbe(ctx, conn, r)
 		return tcpKeys{}, PSKCredential{}, errProtocol
 	}
 	material := helloMaterial(p, clientSalt)
@@ -543,13 +566,20 @@ func negotiateTCPServerEx(ctx context.Context, conn net.Conn, br *bufio.Reader, 
 	msg, err := aead.Open(nil, nonce[:], ch[24:], ch[:24])
 	if err != nil || len(msg) != helloPlainSize || msg[0] != 1 || msg[1] != 1 || binary.BigEndian.Uint16(msg[2:]) > earlyRequest ||
 		!currentHelloTime(msg[4:12]) || binary.BigEndian.Uint32(msg[28:32]) != 0 {
-		drainActiveProbe(ctx, conn, br)
+		drainActiveProbe(ctx, conn, r)
 		return tcpKeys{}, PSKCredential{}, errProtocol
 	}
 	clientPub, err := ecdh.X25519().NewPublicKey(msg[32:64])
 	if err != nil {
-		drainActiveProbe(ctx, conn, br)
+		drainActiveProbe(ctx, conn, r)
 		return tcpKeys{}, PSKCredential{}, errProtocol
+	}
+	// Allocate the large per-link read buffer only after ClientHello authenticates.
+	if br == nil {
+		br = bufio.NewReaderSize(conn, currentTCPReadBufferSize())
+	}
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return tcpKeys{}, PSKCredential{}, err
 	}
 	if msg[3] == 0 && verify != nil {
 		if err := verify(p); err != nil {

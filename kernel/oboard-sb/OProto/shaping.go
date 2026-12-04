@@ -135,7 +135,7 @@ func ValidateShapingConfig(cfg *ShapingConfig) error {
 type trafficShaper struct {
 	cfg resolvedShaping
 
-	// Protected by link.writeMu for TCP or udp shaper mu for UDP.
+	// Protected by link.writeMu for TCP.
 	rng           *mrand.Rand
 	paceNext      time.Time
 	lastBurstTime time.Time
@@ -146,15 +146,18 @@ type trafficShaper struct {
 	recordsSent   atomic.Uint64
 	shapedRecords atomic.Uint64
 
-	udpMu sync.Mutex
+	// Protected by udpMu for native UDP so TCP and UDP never race on RNG state.
+	udpMu  sync.Mutex
+	udpRng *mrand.Rand
 }
 
 func newTrafficShaper(cfg resolvedShaping) *trafficShaper {
-	var seed [32]byte
+	var seed [64]byte
 	_, _ = crand.Read(seed[:])
 	return &trafficShaper{
-		cfg: cfg,
-		rng: mrand.New(mrand.NewChaCha8(seed)),
+		cfg:    cfg,
+		rng:    mrand.New(mrand.NewChaCha8([32]byte(seed[:32]))),
+		udpRng: mrand.New(mrand.NewChaCha8([32]byte(seed[32:]))),
 	}
 }
 
@@ -195,8 +198,19 @@ func (s *trafficShaper) pacingEnabled() bool {
 }
 
 // choosePaddingBytesLocked returns the total PADDING frame bytes (including its 8-byte header,
-// so either 0 or >= 8) to append to a record/packet of currentPlainLen within maxPlainLen.
+// so either 0 or >= 8) to append to a TCP record of currentPlainLen within maxPlainLen.
+// Caller must hold link.writeMu.
 func (s *trafficShaper) choosePaddingBytesLocked(currentPlainLen, maxPlainLen int) int {
+	return s.choosePaddingWithRng(s.rng, currentPlainLen, maxPlainLen)
+}
+
+// chooseUDPPaddingBytesLocked returns the total PADDING frame bytes for a native UDP packet.
+// Caller must hold s.udpMu.
+func (s *trafficShaper) chooseUDPPaddingBytesLocked(currentPlainLen, maxPlainLen int) int {
+	return s.choosePaddingWithRng(s.udpRng, currentPlainLen, maxPlainLen)
+}
+
+func (s *trafficShaper) choosePaddingWithRng(rng *mrand.Rand, currentPlainLen, maxPlainLen int) int {
 	if !s.paddingEnabled() {
 		return 0
 	}
@@ -228,7 +242,7 @@ func (s *trafficShaper) choosePaddingBytesLocked(currentPlainLen, maxPlainLen in
 		return 0
 	case "random":
 		// Uniformly pick a total PADDING frame size in [8, budget].
-		return 8 + s.rng.IntN(budget-8+1)
+		return 8 + rng.IntN(budget-8+1)
 	default:
 		return 0
 	}

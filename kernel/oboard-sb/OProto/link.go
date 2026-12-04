@@ -661,7 +661,11 @@ func serveLink(parent context.Context, conn *quic.Conn, allowed map[policyKey][]
 			s.CancelWrite(0xa)
 			return
 		}
+		flowCtx, flowCancel := context.WithCancel(ctx)
+		stopStreamCancel := context.AfterFunc(s.Context(), flowCancel)
 		flow := &Stream{Stream: s, link: conn, prefix: bytes.NewReader(p.initial), onClose: func() {
+			stopStreamCancel()
+			flowCancel()
 			<-active
 			if activeCounter != nil {
 				activeCounter.Add(-1)
@@ -677,6 +681,10 @@ func serveLink(parent context.Context, conn *quic.Conn, allowed map[policyKey][]
 			return reject(p.flowID, 7)
 		}
 		go func() {
+			defer func() {
+				stopStreamCancel()
+				flowCancel()
+			}()
 			if activation {
 				_ = s.SetReadDeadline(time.Now().Add(timeout))
 				var mark [1]byte
@@ -688,7 +696,7 @@ func serveLink(parent context.Context, conn *quic.Conn, allowed map[policyKey][]
 					return
 				}
 			}
-			handler(ctx, flow, p.request)
+			handler(flowCtx, flow, p.request)
 		}()
 	}
 	for {
@@ -741,7 +749,18 @@ func serveLink(parent context.Context, conn *quic.Conn, allowed map[policyKey][]
 					_ = reject(f.id, 0xa)
 					continue
 				}
-				go handleDatagram(ctx, packet, r)
+				flowCtx, flowCancel := context.WithCancel(ctx)
+				go func() {
+					select {
+					case <-packet.done:
+						flowCancel()
+					case <-flowCtx.Done():
+					}
+				}()
+				go func() {
+					defer flowCancel()
+					handleDatagram(flowCtx, packet, r)
+				}()
 				continue
 			}
 			if id <= lastStream {

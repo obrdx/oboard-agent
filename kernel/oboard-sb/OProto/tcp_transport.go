@@ -982,7 +982,9 @@ func ServeTCPWithOptions(ctx context.Context, listener net.Listener, peers map[[
 	}
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
-	slots := make(chan struct{}, maxServerTCPLinks)
+	mem := currentTCPMemoryLimits()
+	slots := make(chan struct{}, mem.maxServerLinks)
+	pendingAuth := make(chan struct{}, mem.maxPendingAuth)
 	for {
 		c, err := listener.Accept()
 		if err != nil {
@@ -994,9 +996,9 @@ func ServeTCPWithOptions(ctx context.Context, listener net.Listener, peers map[[
 				defer func() { <-slots }()
 				shaper := newTrafficShaper(resolvedShaping)
 				if opts.Hub != nil {
-					_ = serveTCPLinkStore(ctx, c, store, handler, opts.Authority, shaper, opts.Hub)
+					_ = serveTCPLinkWithAuthGate(ctx, c, store, handler, opts.Authority, shaper, pendingAuth, opts.Hub)
 				} else {
-					_ = serveTCPLinkStore(ctx, c, store, handler, opts.Authority, shaper)
+					_ = serveTCPLinkWithAuthGate(ctx, c, store, handler, opts.Authority, shaper, pendingAuth)
 				}
 			})
 		default:
