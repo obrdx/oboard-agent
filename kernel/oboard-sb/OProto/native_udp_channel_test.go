@@ -25,11 +25,11 @@ func TestNativeUDPLinkProbeAndRotate(t *testing.T) {
 	hub := NewNativeUDPHub(socket)
 	defer hub.Close()
 	p := PSKCredential{Handle: [8]byte{1}, Key: [16]byte{2}, ClientID: [16]byte{3}, ServerID: [16]byte{4}, Route: 1, Grant: 2}
-	request := Request{1, 2, 8, "127.0.0.1:18080"}
+	request := Request{Route: 1, Grant: 2, HopLimit: 8, Target: "127.0.0.1:18080"}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = ServeTCP(ctx, ln, map[[8]byte]TCPPeer{p.Handle: {p, request.Target}}, func(_ context.Context, f *TCPFlow, _ Request) {
+		_ = ServeTCP(ctx, ln, map[[8]byte]TCPPeer{p.Handle: {Credential: p, Target: request.Target}}, func(_ context.Context, f *TCPFlow, _ Request) {
 			defer f.Close()
 			if f.PacketConnHandshakeSuccess(nil) != nil {
 				return

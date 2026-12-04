@@ -385,7 +385,7 @@ func (g *udpGeneration) receive(packet []byte, source netip.AddrPort) {
 			if source != g.addr || !g.pathVerified {
 				g.budget -= 56
 			}
-			_ = g.sendLocked(frame{nativeUDPResponse, 0, f.body[:16]}, source)
+			_ = g.sendLocked(frame{nativeUDPResponse, 0, f.body[:16]}, source, 0)
 		}
 	case nativeUDPResponse:
 		if source == g.probeFrom && g.probeSize != 0 && [16]byte(f.body) == g.probeToken && time.Since(g.probeAt) <= 3*time.Second {
@@ -409,14 +409,12 @@ func (g *udpGeneration) receive(packet []byte, source netip.AddrPort) {
 	}
 }
 
-func (g *udpGeneration) sendLocked(f frame, addr netip.AddrPort) error {
-	wire, err := g.tx.seal(f)
-	if err != nil {
-		return err
-	}
-	n, err := g.owner.hub.write(wire, addr)
-	if err == nil && n != len(wire) {
-		return errUDPDrop
+func (g *udpGeneration) sendLocked(f frame, addr netip.AddrPort, padBytes int) error {
+	wireLen, err := g.tx.sealAndWrite(f, padBytes, func(wire []byte) (int, error) {
+		return g.owner.hub.write(wire, addr)
+	})
+	if err == nil && f.kind == datagramFrame && g.owner.link != nil && g.owner.link.shaper != nil {
+		g.owner.link.shaper.recordSend(len(f.body), wireLen, padBytes)
 	}
 	return err
 }
@@ -433,11 +431,23 @@ func (u *nativeUDPLink) limit() int { u.mu.Lock(); defer u.mu.Unlock(); return u
 
 func (u *nativeUDPLink) send(f frame) error {
 	u.mu.Lock()
-	defer u.mu.Unlock()
-	if u.closed || u.limitLocked() == 0 || len(f.body) > u.limitLocked() {
+	limit := u.limitLocked()
+	if u.closed || limit == 0 || len(f.body) > limit {
+		u.mu.Unlock()
 		return errNativeUDPUnavailable
 	}
-	return u.active.sendLocked(f, u.active.addr)
+	g := u.active
+	addr := g.addr
+	maxPlain := min(g.localSize, g.remoteSize) - 32
+	u.mu.Unlock()
+
+	var padBytes int
+	if shaper := u.link.shaper; shaper != nil && shaper.paddingEnabled() {
+		shaper.udpMu.Lock()
+		padBytes = shaper.choosePaddingBytesLocked(8+len(f.body), maxPlain)
+		shaper.udpMu.Unlock()
+	}
+	return g.sendLocked(f, addr, padBytes)
 }
 
 func (u *nativeUDPLink) await(ctx context.Context) error {
@@ -601,7 +611,7 @@ func (g *udpGeneration) tickLocked(now time.Time) (int, bool) {
 	}
 	g.probeSize, g.probeFrom, g.probeAt = size, addr, now
 	g.probeCount++
-	if g.sendLocked(probe, addr) != nil {
+	if g.sendLocked(probe, addr, 0) != nil {
 		return 0, false
 	}
 	return 0, false

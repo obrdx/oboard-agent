@@ -14,12 +14,13 @@ import (
 )
 
 const (
-	settings = 1
-	open     = 3
-	openOK   = 4
-	openErr  = 5
-	goAway   = 0x12
-	maxFlows = 64
+	settings     = 1
+	open         = 3
+	openOK       = 4
+	openErr      = 5
+	goAway       = 0x12
+	paddingFrame = 0x14
+	maxFlows     = 64
 )
 
 var errProtocol = errors.New("invalid OProto control frame")
@@ -127,6 +128,7 @@ type Request struct {
 	Route, Grant uint64
 	HopLimit     byte
 	Target       string
+	RouteTag     string
 }
 
 func targetBytes(target string) ([]byte, error) {
@@ -248,5 +250,5 @@ func parseOpen(b []byte) (Request, uint64, []byte, error) {
 	if err != nil {
 		return Request{}, 0, nil, fmt.Errorf("%w: destination", errProtocol)
 	}
-	return Request{binary.BigEndian.Uint64(b), binary.BigEndian.Uint64(b[8:]), b[18], target}, id, initial, nil
+	return Request{Route: binary.BigEndian.Uint64(b), Grant: binary.BigEndian.Uint64(b[8:]), HopLimit: b[18], Target: target}, id, initial, nil
 }

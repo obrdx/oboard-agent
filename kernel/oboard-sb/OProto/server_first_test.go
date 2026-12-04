@@ -18,7 +18,7 @@ func TestQUICServerFirstTarget(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	serverTLS, clientTLS, fingerprint := testTLS(t)
-	peer := Policy{fingerprint, 1, 2, "127.0.0.1:18080"}
+	peer := Policy{Fingerprint: fingerprint, Route: 1, Grant: 2, Target: "127.0.0.1:18080"}
 	server, err := NewServer(serverTLS, []Policy{peer})
 	if err != nil {
 		t.Fatal(err)
@@ -55,7 +55,7 @@ func TestQUICServerFirstTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	flow, err := client.Open(ctx, Request{1, 2, 8, peer.Target})
+	flow, err := client.Open(ctx, Request{Route: 1, Grant: 2, HopLimit: 8, Target: peer.Target})
 	if err != nil {
 		t.Fatal(err)
 	}

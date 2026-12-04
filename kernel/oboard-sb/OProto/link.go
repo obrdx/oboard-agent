@@ -366,23 +366,29 @@ func (l *clientLink) responses() {
 }
 
 type Policy struct {
-	Fingerprint string `json:"client_sha256"`
-	Route       uint64 `json:"route_id"`
-	Grant       uint64 `json:"grant_ref"`
-	Target      string `json:"target"`
+	Fingerprint  string   `json:"client_sha256"`
+	Route        uint64   `json:"route_id"`
+	Grant        uint64   `json:"grant_ref"`
+	Target       string   `json:"target,omitempty"`
+	Targets      []string `json:"targets,omitempty"`
+	DenyTargets  []string `json:"deny_targets,omitempty"`
+	AllowPrivate bool     `json:"allow_private,omitempty"`
+	RouteTag     string   `json:"route_tag,omitempty"`
+	AllowTCP     *bool    `json:"allow_tcp,omitempty"`
+	AllowUDP     *bool    `json:"allow_udp,omitempty"`
+	ExpiresAt    int64    `json:"expires_at,omitempty"`
 }
 
 type policyKey struct {
 	peer         [32]byte
 	route, grant uint64
-	target       string
 }
 
 type Handler func(context.Context, *Stream, Request)
 
 type Server struct {
 	tls       *tls.Config
-	allowed   map[policyKey]struct{}
+	allowed   map[policyKey][]TargetPolicy
 	datagrams DatagramHandler
 }
 
@@ -390,14 +396,18 @@ func NewServer(tlsConfig *tls.Config, policies []Policy, datagrams ...DatagramHa
 	if tlsConfig == nil || tlsConfig.ClientCAs == nil || len(tlsConfig.Certificates) == 0 {
 		return nil, errors.New("OProto requires a server certificate and client CA")
 	}
-	allowed := make(map[policyKey]struct{}, len(policies))
+	allowed := make(map[policyKey][]TargetPolicy, len(policies))
 	for _, p := range policies {
 		fingerprint, err := hex.DecodeString(p.Fingerprint)
-		target, targetErr := CanonicalTarget(p.Target)
-		if err != nil || len(fingerprint) != 32 || targetErr != nil || p.Route == 0 || p.Grant == 0 {
+		if err != nil || len(fingerprint) != 32 || p.Route == 0 || p.Grant == 0 {
 			return nil, errors.New("invalid OProto peer policy")
 		}
-		allowed[policyKey{[32]byte(fingerprint), p.Route, p.Grant, target}] = struct{}{}
+		compiled, err := compileTargetPolicy(p.Target, p.Targets, p.DenyTargets, p.AllowPrivate, p.AllowTCP, p.AllowUDP, p.RouteTag, p.ExpiresAt)
+		if err != nil {
+			return nil, errors.New("invalid OProto peer policy")
+		}
+		key := policyKey{[32]byte(fingerprint), p.Route, p.Grant}
+		allowed[key] = append(allowed[key], compiled)
 	}
 	if len(allowed) == 0 {
 		return nil, errors.New("OProto requires an explicit peer policy")
@@ -445,7 +455,16 @@ type pendingFlow struct {
 	expires time.Time
 }
 
-func serveLink(parent context.Context, conn *quic.Conn, allowed map[policyKey]struct{}, handler Handler, handleDatagram DatagramHandler) {
+func authorizeQUIC(allowed map[policyKey][]TargetPolicy, peer [32]byte, r Request, isDatagram bool) (string, bool) {
+	for _, policy := range allowed[policyKey{peer, r.Route, r.Grant}] {
+		if policy.AllowRequest(r.Target, isDatagram) {
+			return policy.RouteTag, true
+		}
+	}
+	return "", false
+}
+
+func serveLink(parent context.Context, conn *quic.Conn, allowed map[policyKey][]TargetPolicy, handler Handler, handleDatagram DatagramHandler) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	stop := context.AfterFunc(conn.Context(), cancel)
@@ -601,10 +620,12 @@ func serveLink(parent context.Context, conn *quic.Conn, allowed map[policyKey]st
 					_ = reject(f.id, 0xd)
 					continue
 				}
-				if _, ok := allowed[policyKey{peer, r.Route, r.Grant, r.Target}]; !ok {
+				routeTag, ok := authorizeQUIC(allowed, peer, r, true)
+				if !ok {
 					_ = reject(f.id, 2)
 					continue
 				}
+				r.RouteTag = routeTag
 				packet := packets.add(conn, f.id, r.Target, reply, true, maxDatagramFlows)
 				if packet == nil {
 					_ = reject(f.id, 0xa)
@@ -620,7 +641,8 @@ func serveLink(parent context.Context, conn *quic.Conn, allowed map[policyKey]st
 			s := unbound[id]
 			delete(unbound, id)
 			delete(unboundExpiry, id)
-			if _, ok = allowed[policyKey{peer, r.Route, r.Grant, r.Target}]; !ok || len(requests) >= maxFlows ||
+			routeTag, ok := authorizeQUIC(allowed, peer, r, false)
+			if !ok || len(requests) >= maxFlows ||
 				initialQueued+len(initial) > 16384 {
 				_ = reject(f.id, 2)
 				if s != nil {
@@ -629,6 +651,7 @@ func serveLink(parent context.Context, conn *quic.Conn, allowed map[policyKey]st
 				}
 				continue
 			}
+			r.RouteTag = routeTag
 			p := pendingFlow{r, f.id, initial, time.Now().Add(timeout)}
 			if s == nil {
 				requests[id] = p

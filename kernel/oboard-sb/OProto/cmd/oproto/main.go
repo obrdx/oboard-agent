@@ -25,6 +25,7 @@ type configuration struct {
 	ShareURI            string                               `json:"share_uri"`
 	Credential          string                               `json:"credential"`
 	TCPPeers            []oproto.TCPPeerConfig               `json:"tcp_peers"`
+	Shaping             *oproto.ShapingConfig                `json:"shaping,omitempty"`
 	Mux                 string                               `json:"mux"`
 	Mode                string                               `json:"mode"`
 	Listen              string                               `json:"listen"`
@@ -81,13 +82,6 @@ func run(ctx context.Context, c configuration) error {
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	switch c.Mode {
 	case "server":
-		for _, p := range c.Peers {
-			host, _, err := net.SplitHostPort(p.Target)
-			ip, ipErr := netip.ParseAddr(host)
-			if err != nil || ipErr != nil || ip.Zone() != "" {
-				return errors.New("demo peer target must be a literal IP address")
-			}
-		}
 		server, err := oproto.NewServer(tlsConfig, c.Peers, func(ctx context.Context, flow *oproto.DatagramFlow, r oproto.Request) {
 			defer flow.Close()
 			target, err := dialer.DialContext(ctx, "udp", r.Target)
@@ -208,6 +202,10 @@ func runNativeTCP(ctx context.Context, c configuration) error {
 			return errors.New("invalid OProto mux mode")
 		}
 		client := oproto.NewTCPClient(ctx, p, c.Mux == "off", func(ctx context.Context) (net.Conn, error) { return dialer.DialContext(ctx, "tcp", c.Server) })
+		if err := client.SetShaping(c.Shaping); err != nil {
+			_ = client.Close()
+			return err
+		}
 		defer client.Close()
 		return serveLocalTCP(ctx, c.Listen, func(ctx context.Context) (net.Conn, error) {
 			return client.Open(ctx, oproto.Request{Route: p.Route, Grant: p.Grant, HopLimit: 8, Target: target})
@@ -217,19 +215,12 @@ func runNativeTCP(ctx context.Context, c configuration) error {
 		if err != nil {
 			return err
 		}
-		for _, peer := range peers {
-			host, _, _ := net.SplitHostPort(peer.Target)
-			ip, err := netip.ParseAddr(host)
-			if err != nil || ip.Zone() != "" {
-				return errors.New("demo peer target must be a literal IP address")
-			}
-		}
 		listener, err := net.Listen("tcp", c.Listen)
 		if err != nil {
 			return err
 		}
 		defer listener.Close()
-		return oproto.ServeTCP(ctx, listener, peers, func(ctx context.Context, flow *oproto.TCPFlow, r oproto.Request) {
+		return oproto.ServeTCPWithOptions(ctx, listener, peers, func(ctx context.Context, flow *oproto.TCPFlow, r oproto.Request) {
 			defer flow.Close()
 			if flow.IsDatagram() {
 				target, err := dialer.DialContext(ctx, "udp", r.Target)
@@ -252,7 +243,7 @@ func runNativeTCP(ctx context.Context, c configuration) error {
 			if flow.ConnHandshakeSuccess(target) == nil {
 				oproto.Relay(flow, target)
 			}
-		})
+		}, oproto.TCPServerOptions{Shaping: c.Shaping})
 	default:
 		return errors.New("OProto demo mode must be client or server")
 	}

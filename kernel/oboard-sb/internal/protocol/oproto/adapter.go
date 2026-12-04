@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"github.com/sagernet/sing/common/bufio"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/pipe"
 )
 
 const Type = "oproto"
@@ -32,6 +34,7 @@ type hopLimitKey struct{}
 
 type InboundOptions struct {
 	Managed   *protocol.ManagedConfig  `json:"managed,omitempty"`
+	Shaping   *protocol.ShapingConfig  `json:"shaping,omitempty"`
 	NativeUDP bool                     `json:"native_udp,omitempty"`
 	Transport string                   `json:"transport,omitempty"`
 	TCPPeers  []protocol.TCPPeerConfig `json:"tcp_peers,omitempty"`
@@ -42,6 +45,8 @@ type InboundOptions struct {
 
 type OutboundOptions struct {
 	Managed             *protocol.ManagedConfig                `json:"managed,omitempty"`
+	Shaping             *protocol.ShapingConfig                `json:"shaping,omitempty"`
+	MaxLinks            int                                    `json:"max_links,omitempty"`
 	UDPMode             string                                 `json:"udp,omitempty"`
 	UDPPort             uint16                                 `json:"udp_port,omitempty"`
 	ShareURI            string                                 `json:"share_uri,omitempty"`
@@ -73,6 +78,7 @@ func RegisterOutbound(registry *outbound.Registry) {
 
 type in struct {
 	authority *protocol.ManagedAuthority
+	shaping   *protocol.ShapingConfig
 	nativeUDP bool
 	tcpPeers  map[[8]byte]protocol.TCPPeer
 	inbound.Adapter
@@ -93,10 +99,8 @@ func newInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		return nil, errors.New("OProto requires listen_port")
 	}
 	if o.Transport == "tcp" {
-		for _, peer := range o.TCPPeers {
-			if !literalTarget(peer.Target) {
-				return nil, errors.New("OProto peer targets must use explicit IP addresses")
-			}
+		if err := protocol.ValidateShapingConfig(o.Shaping); err != nil {
+			return nil, err
 		}
 		authority, err := protocol.NewManagedAuthority(o.Managed)
 		if err != nil {
@@ -107,27 +111,33 @@ func newInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			return nil, err
 		}
 		ctx, cancel := context.WithCancel(ctx)
-		return &in{authority: authority, Adapter: inbound.NewAdapter(Type, tag), ctx: ctx, cancel: cancel, router: router, logger: logger, tcpPeers: peers, nativeUDP: o.NativeUDP, detour: o.Detour,
-			listener: listener.New(listener.Options{Context: ctx, Logger: logger, Network: []string{N.NetworkTCP}, Listen: o.ListenOptions})}, nil
+		return &in{
+			authority: authority,
+			shaping:   o.Shaping,
+			Adapter:   inbound.NewAdapter(Type, tag),
+			ctx:       ctx,
+			cancel:    cancel,
+			router:    router,
+			logger:    logger,
+			tcpPeers:  peers,
+			nativeUDP: o.NativeUDP,
+			detour:    o.Detour,
+			listener:  listener.New(listener.Options{Context: ctx, Logger: logger, Network: []string{N.NetworkTCP}, Listen: o.ListenOptions}),
+		}, nil
 	}
-	if o.Managed != nil || o.Transport != "" && o.Transport != "quic" {
+	if o.Managed != nil || o.Shaping != nil || o.Transport != "" && o.Transport != "quic" {
 		return nil, errors.New("unsupported OProto transport")
-	}
-	for _, peer := range o.Peers {
-		host, _, err := net.SplitHostPort(peer.Target)
-		ip, ipErr := netip.ParseAddr(host)
-		if err != nil || ipErr != nil || ip.Zone() != "" {
-			return nil, errors.New("OProto peer targets must use explicit IP addresses")
-		}
 	}
 	tlsConfig, err := o.TLS.Load("")
 	if err != nil {
 		return nil, err
 	}
 	server, err := protocol.NewServer(tlsConfig, o.Peers, func(ctx context.Context, f *protocol.DatagramFlow, r protocol.Request) {
-		router.RoutePacketConnectionEx(context.WithValue(ctx, hopLimitKey{}, r.HopLimit), &packetAdapter{packetFlow: f, PacketConn: bufio.NewPacketConn(f)}, adapter.InboundContext{
-			Inbound: tag, InboundType: Type, InboundDetour: o.Detour, Destination: M.ParseSocksaddr(r.Target),
-		}, func(error) { _ = f.Close() })
+		metadata := adapter.InboundContext{
+			Inbound: tag, InboundType: Type, InboundDetour: o.Detour,
+			User: r.RouteTag, Destination: M.ParseSocksaddr(r.Target),
+		}
+		router.RoutePacketConnectionEx(context.WithValue(ctx, hopLimitKey{}, r.HopLimit), &packetAdapter{packetFlow: f, PacketConn: bufio.NewPacketConn(f)}, metadata, func(error) { _ = f.Close() })
 	})
 	if err != nil {
 		return nil, err
@@ -135,12 +145,6 @@ func newInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	ctx, cancel := context.WithCancel(ctx)
 	return &in{Adapter: inbound.NewAdapter(Type, tag), ctx: ctx, cancel: cancel, router: router, logger: logger, server: server, detour: o.Detour,
 		listener: listener.New(listener.Options{Context: ctx, Logger: logger, Network: []string{N.NetworkUDP}, Listen: o.ListenOptions})}, nil
-}
-
-func literalTarget(target string) bool {
-	host, _, err := net.SplitHostPort(target)
-	ip, ipErr := netip.ParseAddr(host)
-	return err == nil && ipErr == nil && ip.Zone() == ""
 }
 
 func (h *in) Start(stage adapter.StartStage, scope *adapter.Scope) error {
@@ -175,16 +179,19 @@ func (h *in) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			if hub != nil {
 				defer hub.Close()
 			}
-			err := protocol.ServeManagedTCP(h.ctx, socket, h.tcpPeers, func(ctx context.Context, s *protocol.TCPFlow, r protocol.Request) {
-				metadata := adapter.InboundContext{Inbound: h.Tag(), InboundType: Type, InboundDetour: h.detour,
-					Source: M.SocksaddrFromNet(s.RemoteAddr()), Destination: M.ParseSocksaddr(r.Target)}
+			err := protocol.ServeTCPWithOptions(h.ctx, socket, h.tcpPeers, func(ctx context.Context, s *protocol.TCPFlow, r protocol.Request) {
+				metadata := adapter.InboundContext{
+					Inbound: h.Tag(), InboundType: Type, InboundDetour: h.detour,
+					User:   r.RouteTag,
+					Source: M.SocksaddrFromNet(s.RemoteAddr()), Destination: M.ParseSocksaddr(r.Target),
+				}
 				ctx = context.WithValue(ctx, hopLimitKey{}, r.HopLimit)
 				if s.IsDatagram() {
 					h.router.RoutePacketConnectionEx(ctx, &packetAdapter{packetFlow: s, PacketConn: bufio.NewPacketConn(s)}, metadata, func(error) { _ = s.Close() })
 				} else {
 					h.router.RouteConnectionEx(ctx, s, metadata, func(error) { _ = s.Close() })
 				}
-			}, h.authority, hub)
+			}, protocol.TCPServerOptions{Authority: h.authority, Hub: hub, Shaping: h.shaping})
 			if h.ctx.Err() == nil {
 				h.logger.Error("OProto native TCP listener stopped: ", err)
 			}
@@ -207,6 +214,7 @@ func (h *in) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		err := h.server.Serve(h.ctx, quicListener, func(ctx context.Context, s *protocol.Stream, r protocol.Request) {
 			h.router.RouteConnectionEx(context.WithValue(ctx, hopLimitKey{}, r.HopLimit), s, adapter.InboundContext{
 				Inbound: h.Tag(), InboundType: Type, InboundDetour: h.detour,
+				User:   r.RouteTag,
 				Source: M.SocksaddrFromNet(s.RemoteAddr()), Destination: M.ParseSocksaddr(r.Target),
 			}, func(error) { _ = s.Close() })
 		})
@@ -319,10 +327,17 @@ func newOutbound(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag
 		client := protocol.NewTCPClient(ctx, p, o.Mux == "off", func(ctx context.Context) (net.Conn, error) {
 			return d.DialContext(ctx, N.NetworkTCP, o.ServerOptions.Build())
 		}, udp)
+		if err := client.SetShaping(o.Shaping); err != nil {
+			_ = client.Close()
+			return nil, err
+		}
+		if o.MaxLinks > 0 {
+			client.SetMaxLinks(o.MaxLinks)
+		}
 		client.SetManagedAuthority(authority)
 		return &out{Adapter: outbound.NewAdapterWithDialerOptions(Type, tag, networks, o.DialerOptions), tcp: client, udpDisabled: udpDisabled, route: p.Route, grant: p.Grant}, nil
 	}
-	if o.Managed != nil || o.Transport != "" && o.Transport != "quic" {
+	if o.Managed != nil || o.Shaping != nil || o.Transport != "" && o.Transport != "quic" {
 		return nil, errors.New("unsupported OProto transport")
 	}
 	if o.Route == 0 || o.Grant == 0 {
@@ -355,6 +370,17 @@ func (h *out) request(ctx context.Context, destination M.Socksaddr) (protocol.Re
 	return protocol.Request{Route: h.route, Grant: h.grant, HopLimit: hops, Target: destination.String()}, nil
 }
 
+func (h *out) openPacketFlow(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	r, err := h.request(ctx, destination)
+	if err != nil {
+		return nil, err
+	}
+	if h.tcp != nil {
+		return h.tcp.OpenPacket(ctx, r)
+	}
+	return h.client.OpenDatagram(ctx, r)
+}
+
 func (h *out) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	r, err := h.request(ctx, destination)
 	if err != nil {
@@ -383,14 +409,317 @@ func (h *out) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.Pa
 	if h.udpDisabled {
 		return nil, net.UnknownNetworkError(N.NetworkUDP)
 	}
-	r, err := h.request(ctx, destination)
+	// When an explicit destination is provided, open it eagerly so handshake/authorization
+	// errors fail immediately and single-target UDP retains direct zero-overhead forwarding.
+	if destination.IsValid() && destination.Port > 0 {
+		initial, err := h.openPacketFlow(ctx, destination)
+		if err != nil {
+			return nil, err
+		}
+		canonical, err := protocol.CanonicalTarget(destination.String())
+		if err != nil {
+			_ = initial.Close()
+			return nil, err
+		}
+		return newMultiPacketConn(ctx, h, initial, canonical), nil
+	}
+	return newMultiPacketConn(ctx, h, nil, ""), nil
+}
+
+type receivedUDPPacket struct {
+	payload []byte
+	addr    net.Addr
+}
+
+type subPacketEntry struct {
+	conn     net.PacketConn
+	lastUsed time.Time
+}
+
+// multiPacketConn preserves direct single-flow performance when all packets go to the initial
+// destination, and transparently multiplexes per-destination OProto Datagram flows over the
+// same Mux link whenever a UDP association sends to additional targets.
+type multiPacketConn struct {
+	parentCtx          context.Context
+	out                *out
+	mu                 sync.Mutex
+	closed             bool
+	multiplexed        bool
+	directReaderActive bool
+	needInitialPump    bool
+	initialConn        net.PacketConn
+	initialKey         string
+	flows              map[string]*subPacketEntry
+	incoming           chan receivedUDPPacket
+	done               chan struct{}
+	readDeadline       pipe.Deadline
+	writeDead          pipe.Deadline
+	userReadDeadline   time.Time
+}
+
+func newMultiPacketConn(ctx context.Context, o *out, initial net.PacketConn, initialKey string) *multiPacketConn {
+	m := &multiPacketConn{
+		parentCtx:    ctx,
+		out:          o,
+		initialConn:  initial,
+		initialKey:   initialKey,
+		done:         make(chan struct{}),
+		readDeadline: pipe.MakeDeadline(),
+		writeDead:    pipe.MakeDeadline(),
+	}
+	if initial == nil {
+		m.multiplexed = true
+		m.flows = make(map[string]*subPacketEntry)
+		m.incoming = make(chan receivedUDPPacket, 128)
+		go m.reapIdle()
+	}
+	return m
+}
+
+// Upstream exposes the initial underlying OProto flow to sing-box/OProto handshake helpers
+// (such as PacketConnHandshakeSuccess MTU limit propagation).
+func (m *multiPacketConn) Upstream() any {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.initialConn
+}
+
+func (m *multiPacketConn) promoteLocked() {
+	if m.multiplexed {
+		return
+	}
+	m.multiplexed = true
+	m.flows = make(map[string]*subPacketEntry)
+	m.incoming = make(chan receivedUDPPacket, 128)
+	if m.initialConn != nil {
+		m.flows[m.initialKey] = &subPacketEntry{conn: m.initialConn, lastUsed: time.Now()}
+		if m.directReaderActive {
+			m.needInitialPump = true
+			// Interrupt the active direct ReadFrom so it hands off cleanly to pump().
+			_ = m.initialConn.SetReadDeadline(time.Now())
+		} else {
+			_ = m.initialConn.SetReadDeadline(time.Time{})
+			go m.pump(m.initialKey, m.initialConn)
+		}
+	}
+	go m.reapIdle()
+}
+
+func (m *multiPacketConn) pump(key string, conn net.PacketConn) {
+	buf := make([]byte, 65535)
+	for {
+		n, addr, err := conn.ReadFrom(buf)
+		if err != nil {
+			m.mu.Lock()
+			if cur := m.flows[key]; cur != nil && cur.conn == conn {
+				delete(m.flows, key)
+			}
+			m.mu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		payload := make([]byte, n)
+		copy(payload, buf[:n])
+		select {
+		case m.incoming <- receivedUDPPacket{payload: payload, addr: addr}:
+		case <-m.done:
+			return
+		default:
+			// Drop under receive backpressure per UDP datagram semantics.
+		}
+	}
+}
+
+func (m *multiPacketConn) reapIdle() {
+	tick := time.NewTicker(15 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-m.done:
+			return
+		case now := <-tick.C:
+			var stale []net.PacketConn
+			m.mu.Lock()
+			for key, entry := range m.flows {
+				if key != m.initialKey && now.Sub(entry.lastUsed) >= 60*time.Second {
+					stale = append(stale, entry.conn)
+					delete(m.flows, key)
+				}
+			}
+			m.mu.Unlock()
+			for _, c := range stale {
+				_ = c.Close()
+			}
+		}
+	}
+}
+
+func (m *multiPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	for {
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return 0, nil, net.ErrClosed
+		}
+		if !m.multiplexed && m.initialConn != nil {
+			conn := m.initialConn
+			m.directReaderActive = true
+			m.mu.Unlock()
+			n, addr, err := conn.ReadFrom(p)
+			m.mu.Lock()
+			m.directReaderActive = false
+			promoted := m.needInitialPump
+			if promoted {
+				m.needInitialPump = false
+				_ = conn.SetReadDeadline(time.Time{})
+				if !m.closed {
+					go m.pump(m.initialKey, conn)
+				}
+			}
+			userDeadline := m.userReadDeadline
+			m.mu.Unlock()
+			if promoted && errors.Is(err, os.ErrDeadlineExceeded) && (userDeadline.IsZero() || time.Now().Before(userDeadline)) {
+				continue
+			}
+			return n, addr, err
+		}
+		incoming := m.incoming
+		m.mu.Unlock()
+		select {
+		case pkt := <-incoming:
+			return copy(p, pkt.payload), pkt.addr, nil
+		case <-m.done:
+			return 0, nil, net.ErrClosed
+		case <-m.readDeadline.Wait():
+			return 0, nil, os.ErrDeadlineExceeded
+		}
+	}
+}
+
+func (m *multiPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if addr == nil {
+		m.mu.Lock()
+		conn := m.initialConn
+		closed := m.closed
+		m.mu.Unlock()
+		if closed || conn == nil {
+			return 0, net.ErrClosed
+		}
+		return conn.WriteTo(p, nil)
+	}
+	canonical, err := protocol.CanonicalTarget(addr.String())
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
-	if h.tcp != nil {
-		return h.tcp.OpenPacket(ctx, r)
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return 0, net.ErrClosed
 	}
-	return h.client.OpenDatagram(ctx, r)
+	if !m.multiplexed && m.initialConn != nil && canonical == m.initialKey {
+		conn := m.initialConn
+		m.mu.Unlock()
+		return conn.WriteTo(p, addr)
+	}
+	m.promoteLocked()
+	if entry := m.flows[canonical]; entry != nil {
+		entry.lastUsed = time.Now()
+		conn := entry.conn
+		m.mu.Unlock()
+		return conn.WriteTo(p, addr)
+	}
+	if len(m.flows) >= 64 {
+		m.mu.Unlock()
+		return 0, errors.New("OProto multi-target UDP flow limit reached")
+	}
+	m.mu.Unlock()
+
+	flow, err := m.out.openPacketFlow(m.parentCtx, M.ParseSocksaddr(canonical))
+	if err != nil {
+		return 0, err
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		_ = flow.Close()
+		return 0, net.ErrClosed
+	}
+	if existing := m.flows[canonical]; existing != nil {
+		existing.lastUsed = time.Now()
+		conn := existing.conn
+		m.mu.Unlock()
+		_ = flow.Close()
+		return conn.WriteTo(p, addr)
+	}
+	m.flows[canonical] = &subPacketEntry{conn: flow, lastUsed: time.Now()}
+	go m.pump(canonical, flow)
+	m.mu.Unlock()
+	return flow.WriteTo(p, addr)
+}
+
+func (m *multiPacketConn) Close() error {
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil
+	}
+	m.closed = true
+	close(m.done)
+	var closers []net.PacketConn
+	if m.multiplexed {
+		for _, entry := range m.flows {
+			closers = append(closers, entry.conn)
+		}
+		m.flows = nil
+	} else if m.initialConn != nil {
+		closers = append(closers, m.initialConn)
+	}
+	m.mu.Unlock()
+	var result error
+	for _, c := range closers {
+		result = errors.Join(result, c.Close())
+	}
+	return result
+}
+
+func (m *multiPacketConn) LocalAddr() net.Addr {
+	m.mu.Lock()
+	conn := m.initialConn
+	m.mu.Unlock()
+	if conn != nil {
+		return conn.LocalAddr()
+	}
+	return &net.UDPAddr{}
+}
+
+func (m *multiPacketConn) SetDeadline(t time.Time) error {
+	_ = m.SetReadDeadline(t)
+	return m.SetWriteDeadline(t)
+}
+
+func (m *multiPacketConn) SetReadDeadline(t time.Time) error {
+	m.readDeadline.Set(t)
+	m.mu.Lock()
+	m.userReadDeadline = t
+	if !m.multiplexed && m.initialConn != nil {
+		conn := m.initialConn
+		m.mu.Unlock()
+		return conn.SetReadDeadline(t)
+	}
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *multiPacketConn) SetWriteDeadline(t time.Time) error {
+	m.writeDead.Set(t)
+	m.mu.Lock()
+	if !m.multiplexed && m.initialConn != nil {
+		conn := m.initialConn
+		m.mu.Unlock()
+		return conn.SetWriteDeadline(t)
+	}
+	m.mu.Unlock()
+	return nil
 }
 
 type packetFlow interface {

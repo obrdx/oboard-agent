@@ -165,6 +165,11 @@ func (f *DatagramFlow) PacketConnHandshakeSuccess(downstream net.PacketConn) err
 	if !f.server {
 		return nil
 	}
+	if u, ok := downstream.(interface{ Upstream() any }); ok {
+		if inner, ok := u.Upstream().(net.PacketConn); ok && inner != nil {
+			downstream = inner
+		}
+	}
 	if next, ok := downstream.(*DatagramFlow); ok {
 		f.updateLimit(next.limit.Load())
 	}

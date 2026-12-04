@@ -19,7 +19,7 @@ func TestColdTCPExecutesOnlyAfterAuthorityAccept(t *testing.T) {
 	var admitted atomic.Bool
 	epoch := [16]byte{9}
 	p := PSKCredential{Handle: [8]byte{1}, Key: [16]byte{2}, ClientID: [16]byte{3}, ServerID: [16]byte{4}, Route: 1, Grant: 2}
-	req := Request{1, 2, 8, "127.0.0.1:18080"}
+	req := Request{Route: 1, Grant: 2, HopLimit: 8, Target: "127.0.0.1:18080"}
 	early, err := makeEarlyOpen(req, []byte("first"))
 	if err != nil {
 		t.Fatal(err)

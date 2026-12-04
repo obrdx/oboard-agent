@@ -3,6 +3,7 @@
 package oproto
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -20,6 +21,7 @@ type NativeUDPOptions struct {
 
 type TCPClient struct {
 	authority  *ManagedAuthority
+	shaping    resolvedShaping
 	native     NativeUDPOptions
 	dial       func(context.Context) (net.Conn, error)
 	credential PSKCredential
@@ -28,11 +30,13 @@ type TCPClient struct {
 	mu         sync.Mutex
 	links      []*TCPLink
 	muxOff     bool
+	maxLinks   int
 }
 
 func NewTCPClient(ctx context.Context, p PSKCredential, muxOff bool, dial func(context.Context) (net.Conn, error), native ...NativeUDPOptions) *TCPClient {
 	ctx, cancel := context.WithCancel(ctx)
-	client := &TCPClient{dial: dial, credential: p, ctx: ctx, cancel: cancel, muxOff: muxOff}
+	shaping, _ := resolveShaping(nil)
+	client := &TCPClient{dial: dial, credential: p, ctx: ctx, cancel: cancel, muxOff: muxOff, maxLinks: 4, shaping: shaping}
 	if len(native) != 0 {
 		client.native = native[0]
 	}
@@ -44,18 +48,57 @@ func (c *TCPClient) SetManagedAuthority(authority *ManagedAuthority) {
 	c.authority = authority
 }
 
+// SetShaping configures Snell-inspired dynamic record sizing, optional padding, and pacing.
+func (c *TCPClient) SetShaping(cfg *ShapingConfig) error {
+	resolved, err := resolveShaping(cfg)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.shaping = resolved
+	c.mu.Unlock()
+	return nil
+}
+
+// SetMaxLinks overrides the per-adjacency TCP link pool limit (1..16, default 4).
+func (c *TCPClient) SetMaxLinks(n int) {
+	if n > 0 && n <= 16 {
+		c.mu.Lock()
+		c.maxLinks = n
+		c.mu.Unlock()
+	}
+}
+
 func (c *TCPClient) Start() {
 	if c.authority != nil {
 		c.authority.start(c.ctx, c.credential.Handle)
 	}
 }
 
+// Stats aggregates payload, wire, and padding byte counters across active links.
+func (c *TCPClient) Stats() LinkStats {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var total LinkStats
+	for _, link := range c.links {
+		st := link.Stats()
+		total.PayloadBytesSent += st.PayloadBytesSent
+		total.WireBytesSent += st.WireBytesSent
+		total.PaddingBytesSent += st.PaddingBytesSent
+		total.RecordsSent += st.RecordsSent
+		total.ShapedRecords += st.ShapedRecords
+	}
+	return total
+}
+
 func (c *TCPClient) Open(ctx context.Context, r Request) (*TCPFlow, error) {
 	return c.open(ctx, r, false)
 }
+
 func (c *TCPClient) OpenPacket(ctx context.Context, r Request) (*TCPFlow, error) {
 	return c.open(ctx, r, true)
 }
+
 func (c *TCPClient) open(ctx context.Context, r Request, packet bool) (*TCPFlow, error) {
 	for attempts := 0; attempts < 4; attempts++ {
 		var request *Request
@@ -100,26 +143,42 @@ func (c *TCPClient) getLink(ctx context.Context, request *Request) (*TCPLink, *T
 		return nil, nil, err
 	}
 	var selected *TCPLink
+	bestLoad := maxFlows + 1
 	kept := c.links[:0]
 	for _, link := range c.links {
 		link.mu.Lock()
 		closed := link.closed
-		available := !closed && !link.draining && len(link.flows) < link.capacity
+		totalFlows := len(link.flows)
+		load := 0
+		for _, f := range link.flows {
+			if !f.aborted && !f.localFinal && !f.remoteFinal {
+				load++
+			}
+		}
+		available := !closed && !link.draining && totalFlows < link.capacity
 		link.mu.Unlock()
 		if closed {
 			continue
 		}
 		kept = append(kept, link)
-		if selected == nil && available {
+		// Prefer the link with the lowest active flow load when multiplexing across the pool.
+		if available && load < bestLoad {
 			selected = link
+			bestLoad = load
 		}
 	}
 	clear(c.links[len(kept):])
 	c.links = kept
-	if selected != nil {
+	// In auto Mux mode, spread high-concurrency STREAM traffic across the bounded pool
+	// once existing links each carry multiple active flows, reducing head-of-line blocking
+	// and lock contention while keeping sequential and paired flows on a single warm link.
+	if selected != nil && (request == nil || c.muxOff || bestLoad < 2 || len(c.links) >= c.maxLinks) {
 		return selected, nil, nil
 	}
-	if len(c.links) >= 4 {
+	if len(c.links) >= c.maxLinks {
+		if selected != nil {
+			return selected, nil, nil
+		}
 		return nil, nil, errors.New("OProto TCP link pool capacity exhausted")
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -148,6 +207,7 @@ func (c *TCPClient) getLink(ctx context.Context, request *Request) (*TCPLink, *T
 			return nil, nil, udpErr
 		}
 	}
+	shaper := newTrafficShaper(c.shaping)
 	var link *TCPLink
 	var flow *TCPFlow
 	var epoch [16]byte
@@ -155,18 +215,25 @@ func (c *TCPClient) getLink(ctx context.Context, request *Request) (*TCPLink, *T
 		epoch = c.authority.currentEpoch()
 	}
 	if epoch == [16]byte{} {
-		link, err = openTCPLink(c.ctx, socket, c.credential, hub, expected)
+		link, err = openTCPLink(c.ctx, socket, c.credential, hub, expected, c.muxOff, request, shaper)
+		if err == nil && request != nil {
+			link.mu.Lock()
+			flow = link.flows[1]
+			link.mu.Unlock()
+			if flow == nil {
+				_ = link.Close()
+				err = net.ErrClosed
+			}
+		}
 	} else {
 		var early []byte
 		early, err = makeEarlyOpen(*request, nil, hub != nil)
 		if err == nil {
+			br := bufio.NewReaderSize(socket, tcpReadBufferSize)
 			var keys tcpKeys
-			keys, err = negotiateTCPClient(socket, c.credential, early, epoch)
-			if errors.Is(err, errColdReplayDisabled) {
-				c.authority.clearEpoch(epoch)
-			}
+			keys, err = startEarlyTCPClient(socket, br, c.credential, early, epoch, c.authority.clearEpoch)
 			if err == nil {
-				link, err = startTCPLink(c.ctx, socket, keys, nil, nil, hub, expected, hub != nil)
+				link, err = startTCPLinkEx(c.ctx, socket, keys, nil, nil, hub, expected, hub != nil, c.muxOff, false, shaper)
 			}
 		}
 		if err != nil {
@@ -190,11 +257,6 @@ func (c *TCPClient) getLink(ctx context.Context, request *Request) (*TCPLink, *T
 	}
 	if err != nil {
 		return nil, nil, err
-	}
-	if c.muxOff {
-		link.mu.Lock()
-		link.capacity = min(link.capacity, 1)
-		link.mu.Unlock()
 	}
 	c.links = append(c.links, link)
 	return link, flow, nil
@@ -234,8 +296,16 @@ func ParsePSKCredential(value string) (PSKCredential, error) {
 }
 
 type TCPPeerConfig struct {
-	Credential string `json:"credential"`
-	Target     string `json:"target"`
+	Credential   string             `json:"credential"`
+	Target       string             `json:"target,omitempty"`
+	Targets      []string           `json:"targets,omitempty"`
+	DenyTargets  []string           `json:"deny_targets,omitempty"`
+	AllowPrivate bool               `json:"allow_private,omitempty"`
+	RouteTag     string             `json:"route_tag,omitempty"`
+	AllowTCP     *bool              `json:"allow_tcp,omitempty"`
+	AllowUDP     *bool              `json:"allow_udp,omitempty"`
+	ExpiresAt    int64              `json:"expires_at,omitempty"`
+	Routes       []RoutePolicyEntry `json:"routes,omitempty"`
 }
 
 func ParseTCPPeers(config []TCPPeerConfig) (map[[8]byte]TCPPeer, error) {
@@ -245,14 +315,41 @@ func ParseTCPPeers(config []TCPPeerConfig) (map[[8]byte]TCPPeer, error) {
 		if err != nil {
 			return nil, err
 		}
-		target, err := CanonicalTarget(item.Target)
-		if err != nil {
-			return nil, err
-		}
 		if _, exists := peers[p.Handle]; exists {
 			return nil, errors.New("duplicate OProto key handle")
 		}
-		peers[p.Handle] = TCPPeer{p, target}
+		policies := make(map[routeGrantKey]TargetPolicy, 1+len(item.Routes))
+		if item.Target != "" || len(item.Targets) > 0 {
+			primary, err := compileTargetPolicy(item.Target, item.Targets, item.DenyTargets, item.AllowPrivate, item.AllowTCP, item.AllowUDP, item.RouteTag, item.ExpiresAt)
+			if err != nil {
+				return nil, err
+			}
+			policies[routeGrantKey{p.Route, p.Grant}] = primary
+		}
+		for _, route := range item.Routes {
+			if route.Route == 0 || route.Grant == 0 {
+				return nil, errors.New("OProto peer route requires nonzero route_id and grant_ref")
+			}
+			key := routeGrantKey{route.Route, route.Grant}
+			if _, dup := policies[key]; dup {
+				return nil, errors.New("duplicate OProto route_id/grant_ref policy")
+			}
+			compiled, err := compileTargetPolicy(route.Target, route.Targets, route.DenyTargets, route.AllowPrivate, route.AllowTCP, route.AllowUDP, route.RouteTag, route.ExpiresAt)
+			if err != nil {
+				return nil, err
+			}
+			policies[key] = compiled
+		}
+		if len(policies) == 0 {
+			return nil, errors.New("OProto native TCP peer requires target, targets, or routes")
+		}
+		var canonicalSingle string
+		if item.Target != "" && len(item.Targets) == 0 && len(item.Routes) == 0 {
+			if c, err := CanonicalTarget(item.Target); err == nil {
+				canonicalSingle = c
+			}
+		}
+		peers[p.Handle] = TCPPeer{Credential: p, Target: canonicalSingle, Policies: policies}
 	}
 	if len(peers) == 0 {
 		return nil, errors.New("OProto native TCP requires an explicit peer policy")
@@ -260,14 +357,39 @@ func ParseTCPPeers(config []TCPPeerConfig) (map[[8]byte]TCPPeer, error) {
 	return peers, nil
 }
 
+type TCPServerOptions struct {
+	Authority *ManagedAuthority
+	Hub       *NativeUDPHub
+	Shaping   *ShapingConfig
+}
+
 func ServeTCP(ctx context.Context, listener net.Listener, peers map[[8]byte]TCPPeer, handler TCPHandler, hubs ...*NativeUDPHub) error {
 	return ServeManagedTCP(ctx, listener, peers, handler, nil, hubs...)
 }
 
 func ServeManagedTCP(ctx context.Context, listener net.Listener, peers map[[8]byte]TCPPeer, handler TCPHandler, authority *ManagedAuthority, hubs ...*NativeUDPHub) error {
+	var hub *NativeUDPHub
+	if len(hubs) != 0 {
+		hub = hubs[0]
+	}
+	return ServeTCPWithOptions(ctx, listener, peers, handler, TCPServerOptions{Authority: authority, Hub: hub})
+}
+
+func ServeTCPWithOptions(ctx context.Context, listener net.Listener, peers map[[8]byte]TCPPeer, handler TCPHandler, opts TCPServerOptions) error {
+	resolvedShaping, err := resolveShaping(opts.Shaping)
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	var links sync.WaitGroup
 	defer func() { cancel(); links.Wait() }()
+	if opts.Authority != nil {
+		handles := make([][8]byte, 0, len(peers))
+		for handle := range peers {
+			handles = append(handles, handle)
+		}
+		opts.Authority.StartReceiver(ctx, handles)
+	}
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
 	defer stop()
 	slots := make(chan struct{}, 128)
@@ -282,7 +404,12 @@ func ServeManagedTCP(ctx context.Context, listener net.Listener, peers map[[8]by
 				defer func() { <-slots }()
 				stop := context.AfterFunc(ctx, func() { _ = c.Close() })
 				defer stop()
-				_ = serveTCPLink(ctx, c, peers, handler, authority, hubs...)
+				shaper := newTrafficShaper(resolvedShaping)
+				if opts.Hub != nil {
+					_ = serveTCPLink(ctx, c, peers, handler, opts.Authority, shaper, opts.Hub)
+				} else {
+					_ = serveTCPLink(ctx, c, peers, handler, opts.Authority, shaper)
+				}
 			})
 		default:
 			_ = c.Close()

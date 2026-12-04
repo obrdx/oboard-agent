@@ -59,7 +59,7 @@ func TestAuthenticatedMux(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	serverTLS, clientTLS, fingerprint := testTLS(t)
-	peer := Policy{fingerprint, 1, 2, "127.0.0.1:18080"}
+	peer := Policy{Fingerprint: fingerprint, Route: 1, Grant: 2, Target: "127.0.0.1:18080"}
 	server, err := NewServer(serverTLS, []Policy{peer})
 	if err != nil {
 		t.Fatal(err)
@@ -95,7 +95,7 @@ func TestAuthenticatedMux(t *testing.T) {
 	}
 	defer client.Close()
 	openFlow := func(grant uint64) *Stream {
-		flow, err := client.Open(ctx, Request{1, grant, 8, peer.Target})
+		flow, err := client.Open(ctx, Request{Route: 1, Grant: grant, HopLimit: 8, Target: peer.Target})
 		if err != nil {
 			t.Fatal(err)
 		}

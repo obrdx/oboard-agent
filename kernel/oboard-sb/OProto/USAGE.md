@@ -1,6 +1,6 @@
 # OProto transport development builds
 
-The data plane implements native PSK TCP with multiplexed STREAM and UoT, plus QUIC STREAM and QUIC DATAGRAM using mutually verified TLS 1.3. Both transports validate a provisioned peer, grant, route and exact destination before routing. Manually configured native TCP opens after the authenticated challenge. QUIC STREAM supports server-first traffic when both peers advertise stream activation. Earlier implementations continue to use client-first streams.
+The data plane implements native PSK TCP with multiplexed STREAM and UoT, optional attached native UDP with authenticated path validation and key rotation, and mutually authenticated QUIC STREAM and QUIC DATAGRAM using TLS 1.3. Both transports validate a provisioned peer, grant, route, protocol, and destination policy before routing — supporting fixed targets as well as multi-target/dynamic rules (`targets`, `deny_targets`, `allow_private`) and multi-route policies with `route_tag` propagation. Manually configured native TCP pipelines the challenge handshake with SETTINGS and the first OPEN. QUIC STREAM supports server-first traffic when both peers advertise stream activation. Native TCP and native UDP support dynamic record sizing (enabled by default) and optional bounded padding/pacing traffic shaping.
 
 Native UDP channels use the TCP control link for negotiation and rotation. Channel negotiation and authenticated probe replies advance startup immediately. The maintenance timer covers probe retries and key rotation. Both peers still validate the path and confirm a base MTU before carrying application datagrams. The URI codec validates both draft methods and the demo can import a self-contained PSK share as a native TCP client configuration. The demo and kernel outbound can also import an mTLS reference using a locally provisioned certificate profile.
 
@@ -58,7 +58,30 @@ Use `type: "oproto"` in manual kernel JSON. On the inbound use `listen`, `listen
 
 ## Native TCP and UoT
 
-Use `"transport": "tcp"` on both ends. For the server add `"tcp_peers": [{"credential":"<98-character PSK credential token>","target":"127.0.0.1:8080"}]`. The credential token is the userinfo value after `op1-aes128gcm:` in a provisioned OProto share URI. It contains the PSK and is secret. The same token goes in the client's `credential` field. The route and grant come from the token. Set `mux: "off"` to restrict the outbound to a single concurrent flow per link. The native client reuses established links and opens at most four when existing links reach capacity.
+Use `"transport": "tcp"` on both ends. For the server add `"tcp_peers": [{"credential":"<98-character PSK credential token>","target":"127.0.0.1:8080"}]`. The credential token is the userinfo value after `op1-aes128gcm:` in a provisioned OProto share URI. It contains the PSK and is secret. The same token goes in the client's `credential` field. The route and grant come from the token.
+
+To authorize multiple or dynamic destinations on a peer, specify `"targets"` (exact `host:port`, `cidr:port`, `cidr:start-end`, `domain:port`, `*.domain:port`, `*:*`, or portless forms), optional `"deny_targets"` (evaluated before allow rules), and `"allow_private": false` (default — blocks loopback, RFC1918, link-local, and CGNAT destinations on wildcard rules unless explicitly matched or enabled). A single peer credential can also carry `"routes"` entries (`route_id`, `grant_ref`, `route_tag`, `targets`, `deny_targets`, `allow_private`, `allow_tcp`, `allow_udp`, `expires_at`); the matched `route_tag` is propagated into `oboard-sb` `metadata.User` for downstream routing rules.
+
+Set `mux: "off"` to restrict the outbound to a single concurrent flow per link. In default `mux: "auto"` mode, the native client reuses established links and spreads concurrent streams across a bounded pool (`max_links`, default `4`) when existing links carry multiple flows. Multi-destination UDP `PacketConn` clients automatically reuse one Mux link with per-destination OProto datagram flows.
+
+Optional `"shaping"` settings control record sizing, bounded padding frames (`0x14`), and pacing on both TCP and native UDP:
+
+```json
+{
+  "shaping": {
+    "dynamic_record": true,
+    "min_record_size": 4096,
+    "max_record_size": 65400,
+    "padding_mode": "off",
+    "max_pad_bytes": 128,
+    "max_overhead_percent": 15,
+    "pacing_max_delay_ms": 0,
+    "target_rate_kbps": 0
+  }
+}
+```
+
+Dynamic record sizing is enabled by default (`4 KiB` ramp up to `65400 B` under sustained writes, resetting after `100 ms` idle). Padding (`"random"` or `"bucket"`) and pacing default off and remain bounded by `max_overhead_percent` and MTU.
 
 A demo client can instead set `share_uri` to the PSK share URI and supply a local `target` and loopback `listen`. The application still uses a normal local TCP socket. The server demo can also accept OProto UDP flows, and the kernel adapter exposes UDP outbound support.
 
@@ -104,15 +127,24 @@ Set `oproto_links` through the Controller settings API or the MCP `settings.upda
     "sender_server_id": 4,
     "receiver_server_id": 8,
     "source_port": 18800,
+    "source_inbounds": ["socks-in"],
     "receiver": "192.0.2.8:9443",
     "receive_listen": "0.0.0.0",
-    "target": "127.0.0.1:8080"
+    "targets": ["*:80", "*:443", "example.com:*"],
+    "deny_targets": ["*.internal:*"],
+    "allow_private": false,
+    "next_link": "exit-hop",
+    "mux": "auto",
+    "max_links": 4,
+    "udp": "auto",
+    "shaping": {
+      "dynamic_record": true,
+      "padding_mode": "off"
+    }
   }]
 }
 ```
 
-The sender binds TCP and UDP on `127.0.0.1:source_port` and forwards to the fixed target from the receiver. The receiver binds the configured listen IP and receiver port for TCP and native UDP. The sender prefers native UDP and falls back to UoT. A receiver target matching a managed sender’s loopback entry on the same node is routed in process to that next link, retaining the hop limit. The Controller rejects cycles in the managed links. Each managed link has a separate receiver grant and authority token. The Controller derives the two endpoints' PSK configuration and omits the credentials from system settings responses. Saving a link set issues a new generation for that set, so deploy both endpoints after every such save. A separately persisted receive-generation floor rejects a rolled-back Controller database. If desired state is restored from an older generation, review and save the links to reissue credentials before deployment.
+A managed link supports fixed-target loopback forwarding (`source_port` + `target`) as well as dynamic multi-target proxy routing (`source_inbounds` without `override_address`, `targets`, `deny_targets`, `allow_private`, and multi-hop chaining via `next_link` or same-node loopback matching). The receiver binds the configured listen IP and receiver port for TCP and native UDP. The sender defaults to `udp: "auto"` (native UDP with UoT fallback) and `mux: "auto"` with up to `max_links` pooled links. The Controller rejects cycles across `next_link` and loopback hops. Each managed link has a separate receiver grant and authority token. The Controller derives the two endpoints' PSK configuration and omits credentials from system settings responses. Saving a link set issues a new generation for that set, so deploy both endpoints after every save. A separately persisted receive-generation floor rejects a rolled-back Controller database. If desired state is restored from an older generation, review and save the links to reissue credentials before deployment.
 
-The panel switch **OProto 链路 → 冷链路 0-RTT** defaults off. The sender periodically retrieves the live policy over HTTPS. A sender without a fresh epoch uses the challenge path. With a fresh epoch it can send the first TCP OPEN in the authenticated ClientHello flight. The native TCP wire encodes this with ClientHello flag bit 0 and a single encrypted record holding the 16-byte authority epoch followed by SETTINGS and STREAM OPEN on flow 1. OPEN permits at most 4096 bytes of initial data. The current kernel sends early OPEN and streams application bytes after link setup.
-
-The receiver validates the configured grant and target before asking the Controller to admit the early OPEN. The Controller serializes claims by handle and ClientHello salt within the 30-second timestamp skew window. Restart, switch or generation changes invalidate the epoch before further admissions. The receiver must obtain a successful claim before it acknowledges early execution or routes the flow. Early errors and ambiguous outcomes end the attempt without an automatic retry. Managed cold challenge links also verify the credential generation over HTTPS. Existing authenticated Mux links reuse their session for new flows without contacting the Controller. A relay can forward the upload while a downstream OPEN is pending. It sends its own OPEN_OK before response data or a graceful close. The setting affects native TCP cold STREAM opens. UDP and QUIC use their negotiated paths.
+The panel switch **OProto 链路 → 冷链路 0-RTT** defaults off. Cold-link authority uses background long-poll leases instead of synchronous per-link Controller RPCs: each receiver generates an ephemeral in-memory `boot_epoch` and registers it via background `sync`, receiving a bounded lease (`lease_ttl`) and instant invalidation on policy/toggle/generation change or database rollback; each sender fetches the receiver-bound `link_epoch = HMAC(sessionSecret, controller_epoch || boot_epoch || handle)[:16]` via background `epoch`. On a cold challenge link (pipelined 1.5 RTT: `ServerHello + SETTINGS` followed by `FINISH + SETTINGS + OPEN`) or a cold 0-RTT link (`ClientHello + EarlyRecord`), the receiver verifies the active lease, policy, `link_epoch`, `±30s` timestamp window, and local replay table completely in RAM with zero online Controller RTT. Receiver restart, local wall-clock rollback, Controller restart, toggle changes, or generation/policy changes invalidate the epoch before further admissions. Early errors and ambiguous outcomes end the attempt without an automatic retry. Existing authenticated Mux links reuse their session for new flows without re-handshaking. The setting affects native TCP cold STREAM opens; UDP and QUIC use their negotiated paths.

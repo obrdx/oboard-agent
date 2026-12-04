@@ -109,7 +109,7 @@ func TestQUICDatagramAndStreamSameLink(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	serverTLS, clientTLS, fp := testTLS(t)
-	peer := Policy{fp, 1, 2, "127.0.0.1:18080"}
+	peer := Policy{Fingerprint: fp, Route: 1, Grant: 2, Target: "127.0.0.1:18080"}
 	server, err := NewServer(serverTLS, []Policy{peer}, func(_ context.Context, flow *DatagramFlow, _ Request) {
 		defer flow.Close()
 		if flow.PacketConnHandshakeSuccess(nil) != nil {
@@ -156,7 +156,7 @@ func TestQUICDatagramAndStreamSameLink(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	request := Request{1, 2, 8, peer.Target}
+	request := Request{Route: 1, Grant: 2, HopLimit: 8, Target: peer.Target}
 	udp, err := client.OpenDatagram(ctx, request)
 	if err != nil {
 		t.Fatal(err)
@@ -204,7 +204,7 @@ func TestNativeTCPMuxAndUoT(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	p := PSKCredential{Handle: [8]byte{1}, Key: [16]byte{2}, ClientID: [16]byte{3}, ServerID: [16]byte{4}, Route: 1, Grant: 2}
-	request := Request{1, 2, 8, "127.0.0.1:18080"}
+	request := Request{Route: 1, Grant: 2, HopLimit: 8, Target: "127.0.0.1:18080"}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -213,7 +213,7 @@ func TestNativeTCPMuxAndUoT(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = ServeTCP(ctx, ln, map[[8]byte]TCPPeer{p.Handle: {p, request.Target}}, func(_ context.Context, f *TCPFlow, _ Request) {
+		_ = ServeTCP(ctx, ln, map[[8]byte]TCPPeer{p.Handle: {Credential: p, Target: request.Target}}, func(_ context.Context, f *TCPFlow, _ Request) {
 			defer f.Close()
 			if f.IsDatagram() {
 				if f.PacketConnHandshakeSuccess(nil) != nil {
