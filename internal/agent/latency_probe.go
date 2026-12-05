@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -290,6 +291,7 @@ func icmpProbeSamplesWithWarmup(ctx context.Context, host string, count, warmup 
 	latencies := make([]int64, 0, count)
 	failures := make([]string, 0, count)
 	totalAttempts := count + warmup
+	buffer := make([]byte, 1500)
 	for i := 0; i < totalAttempts; i++ {
 		isWarmup := i < warmup
 		if ctx.Err() != nil {
@@ -333,7 +335,6 @@ func icmpProbeSamplesWithWarmup(ctx context.Context, host string, count, warmup 
 			}
 			continue
 		}
-		buffer := make([]byte, 1500)
 		matched := false
 		for !matched {
 			n, peer, readErr := conn.ReadFrom(buffer)
@@ -352,6 +353,9 @@ func icmpProbeSamplesWithWarmup(ctx context.Context, host string, count, warmup 
 				continue
 			}
 			if reply.Type == ipv4.ICMPTypeDestinationUnreachable || reply.Type == ipv6.ICMPTypeDestinationUnreachable {
+				if !icmpErrorMatchesProbe(reply, target, id, sequence, unprivileged) {
+					continue
+				}
 				if isWarmup {
 					return latencies, append(failures, "目标不可达（ICMP Destination Unreachable）")
 				}
@@ -359,6 +363,9 @@ func icmpProbeSamplesWithWarmup(ctx context.Context, host string, count, warmup 
 				break
 			}
 			if reply.Type == ipv4.ICMPTypeTimeExceeded || reply.Type == ipv6.ICMPTypeTimeExceeded {
+				if !icmpErrorMatchesProbe(reply, target, id, sequence, unprivileged) {
+					continue
+				}
 				if isWarmup {
 					return latencies, append(failures, "ICMP 探测超时（Time Exceeded）")
 				}
@@ -394,6 +401,62 @@ func icmpProbeSamplesWithWarmup(ctx context.Context, host string, count, warmup 
 		}
 	}
 	return latencies, failures
+}
+
+// icmpErrorMatchesProbe verifies that an ICMP Destination Unreachable or Time
+// Exceeded packet received on a raw ICMP socket quotes the Echo Request we
+// actually sent (target IP, protocol, echo type, ID, and sequence). Without
+// this check, unrelated host traffic errors (such as UDP port unreachable from
+// proxy flows) falsely abort latency probes.
+func icmpErrorMatchesProbe(reply *icmp.Message, target netip.Addr, id, sequence int, unprivileged bool) bool {
+	if reply == nil {
+		return false
+	}
+	var quoted []byte
+	switch body := reply.Body.(type) {
+	case *icmp.DstUnreach:
+		quoted = body.Data
+	case *icmp.TimeExceeded:
+		quoted = body.Data
+	default:
+		return false
+	}
+	if target.Is6() {
+		if len(quoted) < 48 || (quoted[0]>>4) != 6 || quoted[6] != 58 {
+			return false
+		}
+		dst := target.As16()
+		for i := 0; i < 16; i++ {
+			if quoted[24+i] != dst[i] {
+				return false
+			}
+		}
+		if quoted[40] != 128 {
+			return false
+		}
+		origID := int(binary.BigEndian.Uint16(quoted[44:46]))
+		origSeq := int(binary.BigEndian.Uint16(quoted[46:48]))
+		return origSeq == sequence && (unprivileged || origID == id)
+	}
+	if len(quoted) < 28 || (quoted[0]>>4) != 4 {
+		return false
+	}
+	ihl := int(quoted[0]&0x0f) * 4
+	if ihl < 20 || len(quoted) < ihl+8 || quoted[9] != 1 {
+		return false
+	}
+	dst := target.As4()
+	for i := 0; i < 4; i++ {
+		if quoted[16+i] != dst[i] {
+			return false
+		}
+	}
+	if quoted[ihl] != 8 {
+		return false
+	}
+	origID := int(binary.BigEndian.Uint16(quoted[ihl+4 : ihl+6]))
+	origSeq := int(binary.BigEndian.Uint16(quoted[ihl+6 : ihl+8]))
+	return origSeq == sequence && (unprivileged || origID == id)
 }
 
 func tcpProbeSamplesContext(ctx context.Context, host string, port, count int, interval, timeout time.Duration) ([]int64, []string) {
@@ -667,7 +730,7 @@ func latencyProbeTargetInterval(target model.LatencyProbeTarget, plan model.Late
 
 func (r *Runner) startLatencyProbeLoop(ctx context.Context) {
 	go func() {
-		ticker := time.NewTicker(time.Second)
+		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {

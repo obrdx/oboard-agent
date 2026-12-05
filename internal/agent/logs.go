@@ -117,7 +117,7 @@ func (r *Runner) startLogMaintenance(ctx context.Context) {
 					interval = next
 					ticker.Reset(interval)
 				}
-				r.enforceLogLimits(false)
+				r.enforceLogLimitsWithPrune(false, false)
 			case <-pressureTicker.C:
 				if r.storageDiskInfo().Pressure == "critical" {
 					r.enforceEmergencyDiskCleanup()
@@ -131,15 +131,21 @@ func (r *Runner) startLogMaintenance(ctx context.Context) {
 }
 
 func (r *Runner) enforceLogLimits(force bool) []LogFileState {
+	return r.enforceLogLimitsWithPrune(force, true)
+}
+
+func (r *Runner) enforceLogLimitsWithPrune(force, prune bool) []LogFileState {
 	r.logMu.Lock()
 	defer r.logMu.Unlock()
 	items := make([]LogFileState, 0, 2)
 	for _, policy := range r.managedLogs() {
 		state := logFileState{Service: policy.Service, Path: policy.Path, MaxBytes: policy.MaxBytes, Backups: policy.Backups}
-		if err := pruneLogBackups(policy.Path, policy.Backups); err != nil {
-			state.Error = err.Error()
-			items = append(items, state)
-			continue
+		if prune {
+			if err := pruneLogBackups(policy.Path, policy.Backups); err != nil {
+				state.Error = err.Error()
+				items = append(items, state)
+				continue
+			}
 		}
 		info, err := os.Stat(policy.Path)
 		if err != nil {

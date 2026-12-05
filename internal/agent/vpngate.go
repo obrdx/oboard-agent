@@ -38,11 +38,12 @@ var vpngateTagPattern = regexp.MustCompile(`^vpngate-[1-9][0-9]{0,18}$`)
 var errVPNGatePoolNotLoaded = errors.New("vpngate pool is not loaded by the kernel yet")
 
 type vpngateState struct {
-	mu       sync.Mutex
-	plans    map[string]model.VPNGatePoolPlan
-	wake     chan struct{}
-	status   []model.VPNGatePoolStatus
-	statusAt time.Time
+	mu            sync.Mutex
+	plans         map[string]model.VPNGatePoolPlan
+	wake          chan struct{}
+	status        []model.VPNGatePoolStatus
+	statusAt      time.Time
+	emptyObserved bool
 }
 
 const vpngateStatusFreshness = 90 * time.Second
@@ -257,8 +258,9 @@ func (r *Runner) reconcileVPNGate(ctx context.Context) {
 	for _, plan := range state.plans {
 		plans = append(plans, plan)
 	}
+	emptyObserved := state.emptyObserved
 	state.mu.Unlock()
-	if len(plans) == 0 && !r.kernelAdvertises(kernelCapabilityVPNGate) {
+	if len(plans) == 0 && (!r.kernelAdvertises(kernelCapabilityVPNGate) || emptyObserved) {
 		return
 	}
 	pools, err := r.readVPNGateStatus(ctx)
@@ -268,6 +270,7 @@ func (r *Runner) reconcileVPNGate(ctx context.Context) {
 	state.mu.Lock()
 	state.status = pools
 	state.statusAt = time.Now()
+	state.emptyObserved = len(plans) == 0 && len(pools) == 0
 	state.mu.Unlock()
 	loaded := map[string]model.VPNGatePoolStatus{}
 	for _, pool := range pools {
@@ -289,8 +292,12 @@ func (r *Runner) reconcileVPNGate(ctx context.Context) {
 }
 
 func (r *Runner) wakeVPNGate() {
+	state := r.vpngate()
+	state.mu.Lock()
+	state.emptyObserved = false
+	state.mu.Unlock()
 	select {
-	case r.vpngate().wake <- struct{}{}:
+	case state.wake <- struct{}{}:
 	default:
 	}
 }

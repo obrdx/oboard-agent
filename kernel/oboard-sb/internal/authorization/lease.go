@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/stealth"
@@ -184,6 +185,42 @@ type Status struct {
 // snapshot, and never lets a snapshot at or below a denial's revision re-admit
 // the denied key. Only a strictly newer snapshot that grants the key again
 // lifts its denial.
+type compiledOfflineGrant struct {
+	unlimited bool
+	expires   time.Time
+}
+
+// compiledAuthState is an immutable, pre-parsed view of Store's lease and deny
+// watermark published atomically for lock-free per-connection/per-packet checks.
+type compiledAuthState struct {
+	hasErr                   bool
+	disconnected             bool
+	hasLease                 bool
+	issued                   time.Time
+	expires                  time.Time
+	continueWhenDisconnected bool
+	grants                   map[string]time.Time
+	offlineGrants            map[string]compiledOfflineGrant
+	denied                   map[string]struct{}
+}
+
+func (c *compiledAuthState) offlineAllows(key string, now time.Time) bool {
+	if !c.continueWhenDisconnected || now.Before(c.issued) {
+		return false
+	}
+	if _, ok := c.grants[key]; !ok {
+		return false
+	}
+	og, ok := c.offlineGrants[key]
+	if !ok {
+		return false
+	}
+	if og.unlimited {
+		return true
+	}
+	return now.Before(og.expires)
+}
+
 type Store struct {
 	mu   sync.Mutex
 	path string
@@ -191,13 +228,64 @@ type Store struct {
 	key          []byte
 	disconnected bool
 	loaded       bool
+	deniedOnDisk bool
 	err          error
 	lease        *Lease
 	denied       map[string]deniedEntry
+	compiled     atomic.Pointer[compiledAuthState]
 	bootID       string
 	now          func() time.Time
 	// onChange is invoked (outside the lock) after the installed state changed.
 	onChange func()
+}
+
+func (s *Store) publishCompiledLocked() {
+	state := &compiledAuthState{
+		hasErr:       s.err != nil,
+		disconnected: s.disconnected,
+	}
+	if len(s.denied) > 0 {
+		state.denied = make(map[string]struct{}, len(s.denied))
+		for k := range s.denied {
+			state.denied[k] = struct{}{}
+		}
+	}
+	if s.err == nil && s.lease != nil {
+		if issued, expires, err := s.lease.window(); err == nil {
+			state.hasLease = true
+			state.issued = issued
+			state.expires = expires
+			state.continueWhenDisconnected = s.lease.ContinueWhenDisconnected
+			state.grants = make(map[string]time.Time, len(s.lease.Grants))
+			for k, raw := range s.lease.Grants {
+				if end, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+					state.grants[k] = end
+				}
+			}
+			if len(s.lease.OfflineGrants) > 0 {
+				state.offlineGrants = make(map[string]compiledOfflineGrant, len(s.lease.OfflineGrants))
+				for k, raw := range s.lease.OfflineGrants {
+					if raw == "" {
+						state.offlineGrants[k] = compiledOfflineGrant{unlimited: true}
+					} else if end, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+						state.offlineGrants[k] = compiledOfflineGrant{expires: end}
+					}
+				}
+			}
+		}
+	}
+	s.compiled.Store(state)
+}
+
+func (s *Store) loadCompiled() *compiledAuthState {
+	if state := s.compiled.Load(); state != nil {
+		return state
+	}
+	s.mu.Lock()
+	s.load()
+	state := s.compiled.Load()
+	s.mu.Unlock()
+	return state
 }
 
 // NewStore creates a lease store at path. A non-empty key stores the lease
@@ -267,6 +355,7 @@ func (s *Store) load() {
 		return
 	}
 	s.loaded = true
+	defer s.publishCompiledLocked()
 	if s.path == "" {
 		return
 	}
@@ -306,6 +395,7 @@ func (s *Store) load() {
 		return
 	}
 	s.denied = denied
+	s.deniedOnDisk = true
 }
 
 func (s *Store) Snapshot() (*Lease, error) {
@@ -337,37 +427,44 @@ func (s *Store) Allows(key string, now time.Time) bool {
 	if key == "" {
 		return false
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.load()
-	if s.err != nil {
+	state := s.loadCompiled()
+	if state == nil || state.hasErr || !state.hasLease {
 		return false
 	}
-	if _, denied := s.denied[key]; denied {
+	if _, denied := state.denied[key]; denied {
 		return false
 	}
-	return s.lease.Allows(key, now)
+	if now.Before(state.issued) {
+		return false
+	}
+	if !now.Before(state.expires) {
+		return state.offlineAllows(key, now)
+	}
+	end, ok := state.grants[key]
+	return ok && !end.After(state.expires) && now.Before(end)
 }
 
 // OfflineAllows permits local quota fallback only for explicitly authorized keys
 // while the control link is down or its signed snapshot can no longer renew.
 func (s *Store) OfflineAllows(key string, now time.Time) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.load()
-	if s.err != nil || s.lease == nil {
+	if key == "" {
 		return false
 	}
-	if _, denied := s.denied[key]; denied {
+	state := s.loadCompiled()
+	if state == nil || state.hasErr || !state.hasLease {
 		return false
 	}
-	_, expires, err := s.lease.window()
-	return err == nil && (s.disconnected || !now.Before(expires)) && s.lease.offlineAllows(key, now)
+	if _, denied := state.denied[key]; denied {
+		return false
+	}
+	return (state.disconnected || !now.Before(state.expires)) && state.offlineAllows(key, now)
 }
 
 func (s *Store) SetDisconnected(disconnected bool) {
 	s.mu.Lock()
+	s.load()
 	s.disconnected = disconnected
+	s.publishCompiledLocked()
 	hook := s.onChange
 	s.mu.Unlock()
 	if hook != nil {
@@ -377,10 +474,14 @@ func (s *Store) SetDisconnected(disconnected bool) {
 
 // Denied reports whether key is on the deny watermark.
 func (s *Store) Denied(key string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.load()
-	_, denied := s.denied[key]
+	if key == "" {
+		return false
+	}
+	state := s.loadCompiled()
+	if state == nil {
+		return false
+	}
+	_, denied := state.denied[key]
 	return denied
 }
 
@@ -468,6 +569,7 @@ func (s *Store) updateLocked(incoming *Lease) (UpdateResult, func(), error) {
 			}
 		}
 	}
+	deniedChanged := false
 	for _, key := range candidate.Denied {
 		if _, granted := candidate.Grants[key]; granted {
 			// A key both granted and denied in one snapshot is a Controller
@@ -477,6 +579,7 @@ func (s *Store) updateLocked(incoming *Lease) (UpdateResult, func(), error) {
 		}
 		if len(s.denied) < maxDeniedKeys {
 			s.denied[key] = deniedEntry{Revision: candidate.Revision, At: now.Format(time.RFC3339Nano)}
+			deniedChanged = true
 		}
 		revoked[key] = struct{}{}
 	}
@@ -489,12 +592,14 @@ func (s *Store) updateLocked(incoming *Lease) (UpdateResult, func(), error) {
 		if _, granted := candidate.Grants[key]; granted {
 			if entry.Revision < candidate.Revision {
 				delete(s.denied, key)
+				deniedChanged = true
 			}
 			continue
 		}
 		at, err := time.Parse(time.RFC3339Nano, entry.At)
 		if err == nil && entry.Revision < candidate.Revision && now.Sub(at) > MaxLifetime {
 			delete(s.denied, key)
+			deniedChanged = true
 		}
 	}
 	if s.path != "" {
@@ -504,18 +609,24 @@ func (s *Store) updateLocked(incoming *Lease) (UpdateResult, func(), error) {
 		}
 		if err := s.writeState(s.path, data); err != nil {
 			s.err = err
+			s.publishCompiledLocked()
 			return UpdateResult{}, nil, err
 		}
-		deniedData, err := json.Marshal(s.denied)
-		if err != nil {
-			return UpdateResult{}, nil, err
-		}
-		if err := s.writeState(s.deniedPath(), deniedData); err != nil {
-			s.err = err
-			return UpdateResult{}, nil, err
+		if deniedChanged || (len(s.denied) > 0 && !s.deniedOnDisk) {
+			deniedData, err := json.Marshal(s.denied)
+			if err != nil {
+				return UpdateResult{}, nil, err
+			}
+			if err := s.writeState(s.deniedPath(), deniedData); err != nil {
+				s.err = err
+				s.publishCompiledLocked()
+				return UpdateResult{}, nil, err
+			}
+			s.deniedOnDisk = true
 		}
 	}
 	s.lease = candidate
+	s.publishCompiledLocked()
 	out := UpdateResult{Installed: true}
 	for key := range revoked {
 		out.Revoked = append(out.Revoked, key)
@@ -570,10 +681,13 @@ func (s *Store) Deny(keys []string, revision int64) error {
 			}
 			if err := s.writeState(s.deniedPath(), data); err != nil {
 				s.err = err
+				s.publishCompiledLocked()
 				s.mu.Unlock()
 				return err
 			}
+			s.deniedOnDisk = true
 		}
+		s.publishCompiledLocked()
 		hook = s.onChange
 	}
 	s.mu.Unlock()

@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -10,8 +11,10 @@ import (
 )
 
 const (
-	coreWatchdogInterval    = 5 * time.Second
-	coreWatchdogStableReset = 2 * time.Minute
+	coreWatchdogInterval        = 5 * time.Second
+	coreWatchdogHealthyInterval = 15 * time.Second
+	coreWatchdogStableReset     = 2 * time.Minute
+	coreWatchdogWriteRefresh    = 5 * time.Minute
 )
 
 const (
@@ -74,16 +77,23 @@ func coreWatchdogBackoff(consecutive int) time.Duration {
 }
 
 func (r *Runner) startCoreWatchdog(ctx context.Context) {
-	ticker := time.NewTicker(coreWatchdogInterval)
-	defer ticker.Stop()
 	status := coreWatchdogStatus{Service: r.coreService(), ConfigPath: r.statePath(singBoxConfigFile)}
 	r.runCoreWatchdogCheck(ctx, &status, time.Now().UTC())
+	nextDelay := func() time.Duration {
+		if status.State == coreWatchdogStateRunning {
+			return coreWatchdogHealthyInterval
+		}
+		return coreWatchdogInterval
+	}
+	timer := time.NewTimer(nextDelay())
+	defer timer.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case now := <-ticker.C:
+		case now := <-timer.C:
 			r.runCoreWatchdogCheck(ctx, &status, now.UTC())
+			timer.Reset(nextDelay())
 		}
 	}
 }
@@ -98,8 +108,8 @@ func (r *Runner) runCoreWatchdogCheck(ctx context.Context, status *coreWatchdogS
 	}
 	status.Service = r.coreService()
 	status.LastCheckedAt = now
-	desired, readErr := r.stateReadPath(status.ConfigPath)
-	if readErr != nil || len(desired) == 0 {
+	configMeta, missingConfig := r.cachedCoreConfigMeta(status.ConfigPath)
+	if missingConfig {
 		status.State = coreWatchdogStateWaitingForConfig
 		status.LastError = ""
 		status.DesiredDigest = ""
@@ -123,9 +133,32 @@ func (r *Runner) runCoreWatchdogCheck(ctx context.Context, status *coreWatchdogS
 		return
 	}
 	defer hostLock.release()
-	if err := r.coreServiceActive(); err == nil {
+
+	var (
+		serviceActive bool
+		check         coreRuntimeCheck
+		checked       bool
+	)
+	if r.coreServiceActiveCheck == nil {
+		// Probe the local Unix API first so healthy ticks avoid spawning
+		// systemctl/rc-service every cycle. Only fall back to the service
+		// manager when the local API does not confirm a live process.
+		check = r.checkCoreRuntimeConfigWithDigest(ctx, configMeta.digest, configMeta.digestErr)
+		checked = true
+		if check.verified() || errors.Is(check.Err, errCoreRuntimeStarting) {
+			serviceActive = true
+		} else {
+			serviceActive = r.coreServiceActive() == nil
+		}
+	} else {
+		serviceActive = r.coreServiceActive() == nil
+	}
+
+	if serviceActive {
 		wasRunning := status.State == coreWatchdogStateRunning
-		check := r.checkCoreRuntimeConfig(ctx, desired)
+		if !checked {
+			check = r.checkCoreRuntimeConfigWithDigest(ctx, configMeta.digest, configMeta.digestErr)
+		}
 		status.LastRuntimeCheckAt = now
 		status.DesiredDigest = check.DesiredDigest
 		status.LoadedDigest = check.LoadedDigest
@@ -133,6 +166,7 @@ func (r *Runner) runCoreWatchdogCheck(ctx context.Context, status *coreWatchdogS
 		status.RuntimeVerification = check.Verification
 		status.applyBuildIdentity(check)
 		if check.drift() {
+			desired, _ := r.stateReadPath(status.ConfigPath)
 			r.recoverCoreRuntimeDrift(ctx, status, desired, now)
 			return
 		}
@@ -148,6 +182,7 @@ func (r *Runner) runCoreWatchdogCheck(ctx context.Context, status *coreWatchdogS
 			return
 		}
 		if check.binaryDrift() {
+			desired, _ := r.stateReadPath(status.ConfigPath)
 			r.recoverCoreBinaryDrift(ctx, status, desired, now, check)
 			return
 		}
@@ -194,6 +229,7 @@ func (r *Runner) runCoreWatchdogCheck(ctx context.Context, status *coreWatchdogS
 		r.writeCoreWatchdogStatus(*status)
 		return
 	}
+	desired, _ := r.stateReadPath(status.ConfigPath)
 	r.restartCoreFromWatchdog(ctx, status, desired, now, "service_stopped")
 }
 
@@ -317,10 +353,35 @@ func (r *Runner) restartCoreFromWatchdog(ctx context.Context, status *coreWatchd
 	r.writeCoreWatchdogStatus(*status)
 }
 
+func coreWatchdogStatusSubstantivelyEqual(a, b coreWatchdogStatus) bool {
+	a.LastCheckedAt = time.Time{}
+	a.LastRuntimeCheckAt = time.Time{}
+	b.LastCheckedAt = time.Time{}
+	b.LastRuntimeCheckAt = time.Time{}
+	return a == b
+}
+
 func (r *Runner) writeCoreWatchdogStatus(status coreWatchdogStatus) {
+	now := status.LastCheckedAt
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	r.coreWatchdogWriteMu.Lock()
+	if r.coreWatchdogHasLast && coreWatchdogStatusSubstantivelyEqual(r.coreWatchdogLast, status) && now.Sub(r.coreWatchdogLastWrite) < coreWatchdogWriteRefresh {
+		r.coreWatchdogWriteMu.Unlock()
+		return
+	}
+	r.coreWatchdogWriteMu.Unlock()
+
 	data, err := json.MarshalIndent(status, "", "  ")
 	if err != nil {
 		return
 	}
-	_ = r.stateWrite("core-watchdog.json", data, 0o600)
+	if err := r.stateWrite("core-watchdog.json", data, 0o600); err == nil {
+		r.coreWatchdogWriteMu.Lock()
+		r.coreWatchdogLast = status
+		r.coreWatchdogHasLast = true
+		r.coreWatchdogLastWrite = now
+		r.coreWatchdogWriteMu.Unlock()
+	}
 }

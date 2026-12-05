@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/OboardProject/oboard-agent/internal/agentlink"
@@ -41,10 +42,33 @@ type terminalSession struct {
 	conn        *agentlink.MessageConn
 	spec        terminal.SessionSpec
 	created     time.Time
-	last        time.Time
+	lastUnix    atomic.Int64
 	once        sync.Once
 	stop        chan struct{}
+	closeMu     sync.Mutex
 	closeReason string
+}
+
+func (s *terminalSession) touch() {
+	s.lastUnix.Store(time.Now().UnixNano())
+}
+
+func (s *terminalSession) lastActivity() time.Time {
+	return time.Unix(0, s.lastUnix.Load())
+}
+
+func (s *terminalSession) setCloseReason(reason string) {
+	s.closeMu.Lock()
+	if s.closeReason == "" {
+		s.closeReason = reason
+	}
+	s.closeMu.Unlock()
+}
+
+func (s *terminalSession) getCloseReason() string {
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
+	return s.closeReason
 }
 
 func (r *Runner) handleInteractivePrepare(env model.InteractivePrepareEnvelope) error {
@@ -258,12 +282,14 @@ func (r *Runner) runTerminalSession(env model.InteractivePrepareEnvelope, cols, 
 		return
 	}
 	conn := &agentlink.MessageConn{Session: link}
-	session := &terminalSession{id: env.SessionID, pty: ptmx, spec: spec, conn: conn, created: time.Now(), last: time.Now(), stop: make(chan struct{})}
+	now := time.Now()
+	session := &terminalSession{id: env.SessionID, pty: ptmx, spec: spec, conn: conn, created: now, stop: make(chan struct{})}
+	session.lastUnix.Store(now.UnixNano())
 	r.interactiveMu.Lock()
 	r.terminalSessions[env.SessionID] = session
 	r.interactiveMu.Unlock()
 	defer func() {
-		reason := session.closeReason
+		reason := session.getCloseReason()
 		if reason == "" {
 			reason = "agent_cleanup"
 		}
@@ -275,14 +301,14 @@ func (r *Runner) runTerminalSession(env model.InteractivePrepareEnvelope, cols, 
 		for {
 			n, readErr := ptmx.Read(buf)
 			if n > 0 {
-				session.last = time.Now()
+				session.touch()
 				if writeErr := conn.WriteMessage(agentlink.BinaryMessage, append([]byte(nil), buf[:n]...)); writeErr != nil {
 					session.signalStop()
 					return
 				}
 			}
 			if readErr != nil {
-				session.closeReason = interactiveReasonShellExited
+				session.setCloseReason(interactiveReasonShellExited)
 				session.signalStop()
 				return
 			}
@@ -291,7 +317,7 @@ func (r *Runner) runTerminalSession(env model.InteractivePrepareEnvelope, cols, 
 	_ = conn.WriteJSON(map[string]any{"type": "ready", "info": spec.Diagnostic()})
 	r.reportInteractiveReady(env.SessionID)
 	for {
-		deadline := session.last.Add(interactiveIdleTimeout)
+		deadline := session.lastActivity().Add(interactiveIdleTimeout)
 		absolute := session.created.Add(interactiveAbsoluteTTL)
 		if absolute.Before(deadline) {
 			deadline = absolute
@@ -301,7 +327,7 @@ func (r *Runner) runTerminalSession(env model.InteractivePrepareEnvelope, cols, 
 		if err != nil {
 			return
 		}
-		session.last = time.Now()
+		session.touch()
 		switch mt {
 		case agentlink.BinaryMessage:
 			if _, err := ptmx.Write(data); err != nil {

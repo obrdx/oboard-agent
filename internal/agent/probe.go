@@ -155,6 +155,14 @@ func diskTotalBytes(blocks uint64, blockSize int64) uint64 {
 }
 
 func linuxConnectionCounts(procNet string) (tcp, udp uint64) {
+	if tcp4, udp4, ok := parseLinuxSockstat(filepath.Join(procNet, "sockstat"), false); ok {
+		tcp, udp = tcp4, udp4
+		if tcp6, udp6, ok6 := parseLinuxSockstat(filepath.Join(procNet, "sockstat6"), true); ok6 {
+			tcp += tcp6
+			udp += udp6
+		}
+		return tcp, udp
+	}
 	for _, name := range []string{"tcp", "tcp6"} {
 		tcp += linuxSocketCount(filepath.Join(procNet, name))
 	}
@@ -162,6 +170,46 @@ func linuxConnectionCounts(procNet string) (tcp, udp uint64) {
 		udp += linuxSocketCount(filepath.Join(procNet, name))
 	}
 	return tcp, udp
+}
+
+func parseLinuxSockstat(path string, ipv6 bool) (tcp, udp uint64, ok bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0, 0, false
+	}
+	tcpPrefix, udpPrefix := "TCP:", "UDP:"
+	if ipv6 {
+		tcpPrefix, udpPrefix = "TCP6:", "UDP6:"
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		switch fields[0] {
+		case tcpPrefix:
+			if v, parsed := sockstatFieldValue(fields[1:], "inuse"); parsed {
+				tcp = v
+				ok = true
+			}
+		case udpPrefix:
+			if v, parsed := sockstatFieldValue(fields[1:], "inuse"); parsed {
+				udp = v
+				ok = true
+			}
+		}
+	}
+	return tcp, udp, ok
+}
+
+func sockstatFieldValue(pairs []string, key string) (uint64, bool) {
+	for i := 0; i+1 < len(pairs); i += 2 {
+		if pairs[i] == key {
+			v, err := strconv.ParseUint(pairs[i+1], 10, 64)
+			return v, err == nil
+		}
+	}
+	return 0, false
 }
 
 func linuxSocketCount(path string) uint64 {
@@ -177,7 +225,12 @@ func linuxSocketCount(path string) uint64 {
 }
 
 func linuxProcessCount(procRoot string) uint64 {
-	entries, err := os.ReadDir(procRoot)
+	f, err := os.Open(procRoot)
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	entries, err := f.ReadDir(-1)
 	if err != nil {
 		return 0
 	}
@@ -186,11 +239,23 @@ func linuxProcessCount(procRoot string) uint64 {
 		if !entry.IsDir() {
 			continue
 		}
-		if _, err := strconv.ParseUint(entry.Name(), 10, 64); err == nil {
+		if isASCIIDigits(entry.Name()) {
 			count++
 		}
 	}
 	return count
+}
+
+func isASCIIDigits(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func linuxCPUInfo() (name string, cores int) {

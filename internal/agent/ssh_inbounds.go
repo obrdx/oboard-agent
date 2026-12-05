@@ -1947,6 +1947,12 @@ func minInt64(left, right int64) int64 {
 	return right
 }
 
+func (c *sshInboundCounter) snapshotState() (periodKey, epoch string, upload, download int64) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.policy.PeriodKey, c.epoch, c.upload.Load(), c.download.Load()
+}
+
 func (m *sshInboundManager) snapshot() []trafficSnapshotItem {
 	if m == nil {
 		return nil
@@ -1960,13 +1966,11 @@ func (m *sshInboundManager) snapshot() []trafficSnapshotItem {
 	items := make([]trafficSnapshotItem, 0)
 	for _, inbound := range inbounds {
 		for userID, counter := range inbound.counters {
-			policy := counter.currentPolicy()
-			upload, download := counter.upload.Load(), counter.download.Load()
+			periodKey, epoch, upload, download := counter.snapshotState()
 			if upload == 0 && download == 0 {
 				continue
 			}
-			periodKey := policy.PeriodKey
-			items = append(items, trafficSnapshotItem{Key: fmt.Sprintf("ssh-inbound:%d:user:%d", inbound.plan.InboundID, userID), Source: trafficSourceSSH, CounterEpoch: counter.epoch, UserID: userID, InboundID: inbound.plan.InboundID, PeriodKey: periodKey, Upload: upload, Download: download})
+			items = append(items, trafficSnapshotItem{Key: fmt.Sprintf("ssh-inbound:%d:user:%d", inbound.plan.InboundID, userID), Source: trafficSourceSSH, CounterEpoch: epoch, UserID: userID, InboundID: inbound.plan.InboundID, PeriodKey: periodKey, Upload: upload, Download: download})
 		}
 	}
 	return items

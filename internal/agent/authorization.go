@@ -10,7 +10,6 @@ import (
 	"io"
 	"math/big"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -256,16 +255,12 @@ func (r *Runner) applyAuthorization(ctx context.Context, lease *model.Authorizat
 	}
 	revision, count = latest.Revision, len(latest.Grants)
 	stage = "read_kernel_config"
-	raw, err := r.stateRead(singBoxConfigFile)
-	if os.IsNotExist(err) {
+	hasUsers, missingConfig, err := r.cachedCoreConfigHasAuthorizationUsers(r.statePath(singBoxConfigFile))
+	if missingConfig {
 		outcome.Runtimes["kernel"] = "no_config"
 		outcome.RuntimeVerified = true
 		return outcome, nil
 	}
-	if err != nil {
-		return outcome, err
-	}
-	hasUsers, err := configHasAuthorizationUsers(raw)
 	if err != nil {
 		return outcome, err
 	}

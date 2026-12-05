@@ -97,6 +97,100 @@ type coreBinaryIdentityCache struct {
 	err      error
 }
 
+// coreConfigMetaCache avoids decrypting and JSON-normalizing sing-box.json on
+// every watchdog tick and authorization lease renewal when the file on disk has
+// not changed.
+type coreConfigMetaCache struct {
+	path           string
+	size           int64
+	modTime        time.Time
+	digest         string
+	digestErr      error
+	hasAuthUsers   bool
+	hasAuthUsersOK bool
+	hasAuthErr     error
+}
+
+func (r *Runner) cachedCoreConfigMeta(path string) (coreConfigMetaCache, bool) {
+	info, statErr := os.Stat(path)
+	if statErr != nil || info.Size() == 0 {
+		r.coreConfigMetaMu.Lock()
+		if r.coreConfigMeta.path == path {
+			r.coreConfigMeta = coreConfigMetaCache{}
+		}
+		r.coreConfigMetaMu.Unlock()
+		return coreConfigMetaCache{}, true
+	}
+	r.coreConfigMetaMu.Lock()
+	cached := r.coreConfigMeta
+	if cached.path == path && cached.size == info.Size() && cached.modTime.Equal(info.ModTime()) && (cached.digest != "" || cached.digestErr != nil) {
+		r.coreConfigMetaMu.Unlock()
+		return cached, false
+	}
+	r.coreConfigMetaMu.Unlock()
+
+	raw, readErr := r.stateReadPath(path)
+	if readErr != nil || len(raw) == 0 {
+		return coreConfigMetaCache{}, true
+	}
+	digest, digestErr := operationalCoreConfigDigest(raw)
+	hasUsers, hasUsersErr := configHasAuthorizationUsers(raw)
+	entry := coreConfigMetaCache{
+		path:           path,
+		size:           info.Size(),
+		modTime:        info.ModTime(),
+		digest:         digest,
+		digestErr:      digestErr,
+		hasAuthUsers:   hasUsers,
+		hasAuthUsersOK: true,
+		hasAuthErr:     hasUsersErr,
+	}
+	r.coreConfigMetaMu.Lock()
+	r.coreConfigMeta = entry
+	r.coreConfigMetaMu.Unlock()
+	return entry, false
+}
+
+func (r *Runner) cachedCoreConfigHasAuthorizationUsers(path string) (hasUsers bool, missing bool, err error) {
+	info, statErr := os.Stat(path)
+	if statErr != nil {
+		if os.IsNotExist(statErr) {
+			return false, true, nil
+		}
+		return false, false, statErr
+	}
+	r.coreConfigMetaMu.Lock()
+	cached := r.coreConfigMeta
+	if cached.path == path && cached.size == info.Size() && cached.modTime.Equal(info.ModTime()) && cached.hasAuthUsersOK {
+		r.coreConfigMetaMu.Unlock()
+		return cached.hasAuthUsers, false, cached.hasAuthErr
+	}
+	r.coreConfigMetaMu.Unlock()
+
+	raw, readErr := r.stateReadPath(path)
+	if readErr != nil {
+		if os.IsNotExist(readErr) {
+			return false, true, nil
+		}
+		return false, false, readErr
+	}
+	hasUsers, hasUsersErr := configHasAuthorizationUsers(raw)
+	digest, digestErr := operationalCoreConfigDigest(raw)
+	r.coreConfigMetaMu.Lock()
+	r.coreConfigMeta = coreConfigMetaCache{
+		path:           path,
+		size:           info.Size(),
+		modTime:        info.ModTime(),
+		digest:         digest,
+		digestErr:      digestErr,
+		hasAuthUsers:   hasUsers,
+		hasAuthUsersOK: true,
+		hasAuthErr:     hasUsersErr,
+	}
+	r.coreConfigMetaMu.Unlock()
+	return hasUsers, false, hasUsersErr
+}
+
 func parseCoreBuildIdentity(out string) (coreBuildIdentity, error) {
 	trimmed := strings.TrimSpace(out)
 	if !strings.HasPrefix(trimmed, "{") {
@@ -522,10 +616,14 @@ func (r *Runner) resolveCoreBuildState(check *coreRuntimeCheck) {
 // checkCoreRuntimeConfig compares the running kernel against the desired
 // operational configuration exactly once.
 func (r *Runner) checkCoreRuntimeConfig(ctx context.Context, desired []byte) coreRuntimeCheck {
-	check := coreRuntimeCheck{Verification: coreRuntimeVerificationUnavailable, BuildState: coreBuildStateUnknown}
 	digest, err := operationalCoreConfigDigest(desired)
-	if err != nil {
-		check.Err = err
+	return r.checkCoreRuntimeConfigWithDigest(ctx, digest, err)
+}
+
+func (r *Runner) checkCoreRuntimeConfigWithDigest(ctx context.Context, digest string, digestErr error) coreRuntimeCheck {
+	check := coreRuntimeCheck{Verification: coreRuntimeVerificationUnavailable, BuildState: coreBuildStateUnknown}
+	if digestErr != nil {
+		check.Err = digestErr
 		return check
 	}
 	check.DesiredDigest = digest

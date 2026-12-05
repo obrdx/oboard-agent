@@ -33,6 +33,8 @@ const (
 	trafficStatusStale             = "stale"
 	trafficStatusStateCorrupt      = "state_corrupt"
 	trafficStatusCounterRegression = "counter_regression"
+	trafficIdleSyncInterval        = 2 * time.Minute
+	trafficIdleStreamWireMaxAge    = 10 * time.Minute
 	trafficStatusCheckpointGap     = "checkpoint_gap"
 	trafficStatusCheckpointOverlap = "checkpoint_overlap"
 	trafficStatusEpochConflict     = "epoch_conflict"
@@ -271,12 +273,14 @@ func (r *Runner) runTrafficLoop(loopCtx context.Context) {
 	next := anchor.Add(trafficInitialDelay(anchor, period, trafficPhase(cfg.AgentID, cfg.ServerID, period)))
 	timer := time.NewTimer(time.Until(next))
 	defer timer.Stop()
+	woke := true
 	for {
 		// A failed cycle means the Controller returned no policies, so no
 		// lease was renewed. Swallowing that error is how a node goes
 		// quiet: it keeps serving until every user's current lease is
 		// spent, then refuses connections with nothing recorded anywhere.
-		r.noteTrafficReportOutcome(r.collectAndReportTraffic(loopCtx))
+		r.noteTrafficReportOutcome(r.collectAndReportTrafficScheduled(loopCtx, !woke))
+		woke = false
 		if r.Config().ConnectionAuditEnabled {
 			_ = r.collectAndReportAccountActivity(loopCtx)
 			r.collectDiagnosticActivity(loopCtx)
@@ -307,6 +311,7 @@ func (r *Runner) runTrafficLoop(loopCtx context.Context) {
 			cancel()
 			return
 		case <-r.trafficReportWake:
+			woke = true
 		// Recovery is serialized with periodic reports and does not move their phase.
 		case <-timer.C:
 		}
@@ -357,11 +362,16 @@ func (r *Runner) wakeTrafficReport() {
 }
 
 func (r *Runner) collectAndReportTraffic(ctx context.Context) error {
+	return r.collectAndReportTrafficScheduled(ctx, false)
+}
+
+func (r *Runner) collectAndReportTrafficScheduled(ctx context.Context, allowIdleSkip bool) error {
 	r.trafficMu.Lock()
 	defer r.trafficMu.Unlock()
 	state := r.trafficStateLocked()
 	r.convertLegacyPendingToRangesLocked(state)
-	pruned := pruneTrafficStreamsLocked(state, time.Now())
+	nowTime := time.Now()
+	pruned := pruneTrafficStreamsLocked(state, nowTime)
 	items, err := r.snapshotTrafficItems(ctx)
 	if err != nil && len(items) == 0 {
 		if pruned {
@@ -371,6 +381,9 @@ func (r *Runner) collectAndReportTraffic(ctx context.Context) error {
 		}
 		if state.RecoveryRequired {
 			return r.reportTrafficLedger(ctx, state, nil)
+		}
+		if allowIdleSkip && !trafficStateNeedsImmediateSync(state, nowTime) {
+			return nil
 		}
 		return r.syncTrafficPolicies(ctx, state)
 	}
@@ -402,6 +415,9 @@ func (r *Runner) collectAndReportTraffic(ctx context.Context) error {
 			return err
 		}
 	}
+	if allowIdleSkip && !changed && !converted && len(state.PendingReports) == 0 && !trafficStateNeedsImmediateSync(state, nowTime) {
+		return nil
+	}
 	if err := r.reportTrafficLedger(ctx, state, items); err != nil {
 		return err
 	}
@@ -417,6 +433,31 @@ func (r *Runner) collectAndReportTraffic(ctx context.Context) error {
 		return err
 	}
 	return r.reportTrafficLedger(ctx, state, items)
+}
+
+func trafficStateNeedsImmediateSync(state *trafficLocalState, nowTime time.Time) bool {
+	if state == nil || state.RecoveryRequired || len(state.PendingReports) > 0 || state.PolicyRevision == 0 {
+		return true
+	}
+	if state.Sync.Status != "" && state.Sync.Status != trafficStatusHealthy {
+		return true
+	}
+	lastSuccess, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(state.Sync.LastSuccess))
+	if err != nil || nowTime.Sub(lastSuccess) >= trafficIdleSyncInterval {
+		return true
+	}
+	for _, stream := range state.Streams {
+		if stream == nil {
+			continue
+		}
+		if stream.Status != "" && stream.Status != trafficStatusHealthy {
+			return true
+		}
+		if stream.ObservedUpload != stream.AcceptedUpload || stream.ObservedDownload != stream.AcceptedDownload {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Runner) snapshotTrafficItems(ctx context.Context) ([]trafficSnapshotItem, error) {
@@ -884,12 +925,15 @@ func (r *Runner) reportTrafficLedger(ctx context.Context, state *trafficLocalSta
 		return err
 	}
 	stage = "checkpoint_persist"
-	applyTrafficLedgerResponse(state, resp)
+	durableChanged := applyTrafficLedgerResponse(state, resp)
 	if rebaseRegressedTrafficStreamsLocked(state, reportedRegressions) {
+		durableChanged = true
 		summarizeTrafficSyncStatus(state)
 	}
-	if err := r.saveTrafficState(*state); err != nil {
-		return err
+	if durableChanged {
+		if err := r.saveTrafficState(*state); err != nil {
+			return err
+		}
 	}
 	policies := applyStaleLeasePolicies(resp.Policies, state)
 	typed := trafficPoliciesFromWire(policies)
@@ -1106,6 +1150,25 @@ func trafficLedgerReportBatch(pending map[string]*trafficPendingRange) []traffic
 func trafficStreamWireBatch(state *trafficLocalState, items []trafficSnapshotItem) []trafficStreamWire {
 	out := make([]trafficStreamWire, 0)
 	seen := map[string]bool{}
+	activeItemStreams := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		source := item.Source
+		if source == "" {
+			source = trafficSourceCore
+		}
+		if item.Key != "" {
+			activeItemStreams[trafficStreamID(source, item.Key)] = struct{}{}
+		}
+	}
+	pendingStreams := map[string]struct{}{}
+	if state != nil {
+		for _, report := range state.PendingReports {
+			if report != nil && report.StreamID != "" {
+				pendingStreams[report.StreamID] = struct{}{}
+			}
+		}
+	}
+	nowUTC := time.Now().UTC()
 	add := func(source, key, epoch, period string, userID, inboundID, pathID, upload, download int64, status string) {
 		if source == "" {
 			source = trafficSourceCore
@@ -1136,16 +1199,57 @@ func trafficStreamWireBatch(state *trafficLocalState, items []trafficSnapshotIte
 			if stream == nil {
 				continue
 			}
+			source := stream.Source
+			if source == "" {
+				source = trafficSourceCore
+			}
+			streamID := trafficStreamID(source, stream.SnapshotKey)
+			_, isActive := activeItemStreams[streamID]
+			_, hasPending := pendingStreams[streamID]
+			isSettledHealthy := (stream.Status == "" || stream.Status == trafficStatusHealthy) &&
+				stream.ObservedUpload == stream.AcceptedUpload && stream.ObservedDownload == stream.AcceptedDownload
+			if !state.RecoveryRequired && isSettledHealthy && !isActive && !hasPending && stream.LastObservedAt != "" {
+				if observedAt, err := time.Parse(time.RFC3339Nano, stream.LastObservedAt); err == nil && nowUTC.Sub(observedAt) > trafficIdleStreamWireMaxAge {
+					continue
+				}
+			}
 			add(stream.Source, stream.SnapshotKey, stream.ledgerEpoch(), stream.PeriodKey, stream.UserID, stream.InboundID, stream.PathID, stream.ObservedUpload, stream.ObservedDownload, stream.Status)
 		}
 	}
 	for _, item := range items {
 		add(item.Source, item.Key, item.CounterEpoch, item.PeriodKey, item.UserID, item.InboundID, item.PathID, item.Upload, item.Download, "")
 	}
+	slices.SortFunc(out, func(a, b trafficStreamWire) int {
+		aPri := trafficStreamWirePriority(a.Status, pendingStreams[a.StreamID] == struct{}{})
+		bPri := trafficStreamWirePriority(b.Status, pendingStreams[b.StreamID] == struct{}{})
+		if aPri != bPri {
+			if aPri < bPri {
+				return -1
+			}
+			return 1
+		}
+		if c := strings.Compare(a.StreamID, b.StreamID); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.CounterEpoch, b.CounterEpoch); c != 0 {
+			return c
+		}
+		return strings.Compare(a.PeriodKey, b.PeriodKey)
+	})
 	if len(out) > 1000 {
 		out = out[:1000]
 	}
 	return out
+}
+
+func trafficStreamWirePriority(status string, hasPending bool) int {
+	if status != "" && status != trafficStatusHealthy {
+		return 0
+	}
+	if hasPending {
+		return 1
+	}
+	return 2
 }
 
 func acknowledgeAcceptedTrafficReports(state *trafficLocalState, acceptedIDs []string) {
@@ -1178,18 +1282,23 @@ func acknowledgeAcceptedTrafficReports(state *trafficLocalState, acceptedIDs []s
 	}
 }
 
-func applyTrafficLedgerResponse(state *trafficLocalState, resp trafficReportResponse) {
+func applyTrafficLedgerResponse(state *trafficLocalState, resp trafficReportResponse) bool {
 	if state.Acknowledged == nil {
 		state.Acknowledged = map[string]trafficCounterCheckpoint{}
 	}
 	if state.Streams == nil {
 		state.Streams = map[string]*trafficStreamState{}
 	}
+	durableChanged := false
+	prevStatus := state.Sync.Status
+	prevLastErr := state.Sync.LastError
+	prevRecovery := state.RecoveryRequired
 	for _, checkpoint := range resp.StreamCheckpoints {
 		stream := state.Streams[checkpoint.StreamID]
 		if stream == nil {
 			stream = &trafficStreamState{Source: checkpoint.Source}
 			state.Streams[checkpoint.StreamID] = stream
+			durableChanged = true
 		}
 		if checkpoint.CounterEpoch != "" && stream.CounterEpoch != "" && checkpoint.CounterEpoch != stream.ledgerEpoch() {
 			// A checkpoint for another counter segment (an earlier kernel
@@ -1197,6 +1306,9 @@ func applyTrafficLedgerResponse(state *trafficLocalState, resp trafficReportResp
 			// one this stream counts now.
 			continue
 		}
+		prevEpoch, prevPeriod := stream.CounterEpoch, stream.PeriodKey
+		prevUp, prevDown := stream.AcceptedUpload, stream.AcceptedDownload
+		prevStreamStatus, prevStreamErr := stream.Status, stream.LastError
 		sameIdentity := checkpoint.CounterEpoch != "" && stream.CounterEpoch != "" &&
 			checkpoint.PeriodKey != "" && checkpoint.PeriodKey == stream.PeriodKey && stream.SnapshotKey != ""
 		counterRegressed := stream.Status == trafficStatusCounterRegression
@@ -1230,8 +1342,15 @@ func applyTrafficLedgerResponse(state *trafficLocalState, resp trafficReportResp
 			// The Controller does not end a regression; only the rebase does.
 			stream.Status = trafficStatusCounterRegression
 		}
+		if stream.CounterEpoch != prevEpoch || stream.PeriodKey != prevPeriod || stream.AcceptedUpload != prevUp || stream.AcceptedDownload != prevDown || stream.Status != prevStreamStatus || stream.LastError != prevStreamErr {
+			durableChanged = true
+		}
 		if stream.SnapshotKey != "" {
-			state.Acknowledged[stream.SnapshotKey] = stream.kernelAcknowledgement()
+			ack := stream.kernelAcknowledgement()
+			if state.Acknowledged[stream.SnapshotKey] != ack {
+				state.Acknowledged[stream.SnapshotKey] = ack
+				durableChanged = true
+			}
 		}
 	}
 	for _, accepted := range resp.AcceptedReports {
@@ -1239,6 +1358,7 @@ func applyTrafficLedgerResponse(state *trafficLocalState, resp trafficReportResp
 		if report == nil {
 			continue
 		}
+		durableChanged = true
 		stream := state.Streams[report.StreamID]
 		// A range from an earlier segment drains, but its checkpoint belongs
 		// to that segment and must not move the current one.
@@ -1284,6 +1404,10 @@ func applyTrafficLedgerResponse(state *trafficLocalState, resp trafficReportResp
 	}
 	state.Sync.LastSuccess = time.Now().UTC().Format(time.RFC3339Nano)
 	summarizeTrafficSyncStatus(state)
+	if state.RecoveryRequired != prevRecovery || state.Sync.Status != prevStatus || state.Sync.LastError != prevLastErr {
+		durableChanged = true
+	}
+	return durableChanged
 }
 
 // summarizeTrafficSyncStatus derives the diagnostic sync status. Only a lost

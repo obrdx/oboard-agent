@@ -143,9 +143,10 @@ func (s *Session) AcceptPayload() []byte { return s.acceptPayload }
 // exactly like the WebSocket channel delivered them.
 func (s *Session) Run(onMessage func(map[string]json.RawMessage)) error {
 	s.msgHandler = onMessage
+	reader := s.reader()
 	for {
 		_ = s.conn.SetReadDeadline(time.Now().Add(90 * time.Second))
-		f, err := readFrame(s.conn)
+		f, err := readFrame(reader)
 		if err != nil {
 			s.shutdown(err)
 			return err

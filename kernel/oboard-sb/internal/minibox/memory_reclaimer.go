@@ -126,15 +126,59 @@ func (r *MemoryReclaimer) Snapshot() MemoryReclaimerSnapshot {
 }
 
 func currentCgroupMemory() uint64 {
-	for _, path := range []string{"/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory/memory.usage_in_bytes"} {
-		// #nosec G304 -- paths are fixed cgroup control files.
-		data, err := os.ReadFile(path)
-		if err != nil {
-			continue
+	return readCgroupWorkingSetMemory(
+		"/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.stat", "inactive_file",
+		"/sys/fs/cgroup/memory/memory.usage_in_bytes", "/sys/fs/cgroup/memory/memory.stat", "total_inactive_file",
+	)
+}
+
+// readCgroupWorkingSetMemory returns non-reclaimable working-set memory
+// (memory.current - inactive_file) so Linux page cache does not trigger
+// false memory pressure in MemoryReclaimer or SocketBufferGovernor.
+func readCgroupWorkingSetMemory(v2Current, v2Stat, v2Key, v1Current, v1Stat, v1Key string) uint64 {
+	if current, ok := readUint64File(v2Current); ok {
+		inactive := readCgroupStatField(v2Stat, v2Key)
+		if inactive < current {
+			return current - inactive
 		}
-		value, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
-		if err == nil {
-			return value
+		return 0
+	}
+	if current, ok := readUint64File(v1Current); ok {
+		inactive := readCgroupStatField(v1Stat, v1Key)
+		if inactive == 0 {
+			inactive = readCgroupStatField(v1Stat, "inactive_file")
+		}
+		if inactive < current {
+			return current - inactive
+		}
+		return 0
+	}
+	return 0
+}
+
+func readUint64File(path string) (uint64, bool) {
+	// #nosec G304 -- paths are fixed cgroup control files or test fixtures.
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, false
+	}
+	value, err := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
+	return value, err == nil
+}
+
+func readCgroupStatField(path, key string) uint64 {
+	// #nosec G304 -- paths are fixed cgroup control files or test fixtures.
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+	prefix := key + " "
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, prefix) {
+			if value, err := strconv.ParseUint(strings.TrimSpace(line[len(prefix):]), 10, 64); err == nil {
+				return value
+			}
+			return 0
 		}
 	}
 	return 0

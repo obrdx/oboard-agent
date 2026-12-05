@@ -158,6 +158,8 @@ type Runner struct {
 	activityPendingLoaded       bool
 	auditPolicyMu               sync.Mutex
 	auditPolicySynced           atomic.Bool
+	periodicDNSRunning          atomic.Bool
+	periodicForwardRunning      atomic.Bool
 	latencyProbeState           latencyProbeLocalState
 	latencyProbeStateLoaded     bool
 	metricReportState           metricReportLocalState
@@ -197,6 +199,12 @@ type Runner struct {
 	coreServiceCache            string
 	coreBinaryIdentityMu        sync.Mutex
 	coreBinaryIdentity          coreBinaryIdentityCache
+	coreConfigMetaMu            sync.Mutex
+	coreConfigMeta              coreConfigMetaCache
+	coreWatchdogWriteMu         sync.Mutex
+	coreWatchdogLast            coreWatchdogStatus
+	coreWatchdogHasLast         bool
+	coreWatchdogLastWrite       time.Time
 	forwardProbeRules           []model.PortForward
 	lastForwardProbe            map[int64]time.Time
 	clock                       *runtimeClock
@@ -458,7 +466,11 @@ func (r *Runner) stateWritePathUnlocked(path string, data []byte, perm os.FileMo
 		}
 		data = encrypted
 	}
-	return atomicWriteFile(path, data, perm)
+	if err := atomicWriteFile(path, data, perm); err != nil {
+		return err
+	}
+	r.invalidateCoreConfigMeta(path)
+	return nil
 }
 
 // stateWritePathSynced writes a state file by physical path with an fsync
@@ -482,7 +494,19 @@ func (r *Runner) stateWritePathSyncedUnlocked(path string, data []byte, perm os.
 		}
 		data = encrypted
 	}
-	return atomicWriteFileWithSync(path, data, perm)
+	if err := atomicWriteFileWithSync(path, data, perm); err != nil {
+		return err
+	}
+	r.invalidateCoreConfigMeta(path)
+	return nil
+}
+
+func (r *Runner) invalidateCoreConfigMeta(path string) {
+	r.coreConfigMetaMu.Lock()
+	if r.coreConfigMeta.path == path {
+		r.coreConfigMeta = coreConfigMetaCache{}
+	}
+	r.coreConfigMetaMu.Unlock()
 }
 
 // agentService returns the agent's own service name.
@@ -1403,8 +1427,22 @@ func (r *Runner) runControlSession(ctx context.Context, conn controlConn) error 
 					}()
 				}
 				health := r.taskResultHealth()
-				if err := r.ReportTaskResult(ctx, item.task.ID, status, result, health); err != nil {
-					logging.Errorf("report task %d result: %v", item.task.ID, err)
+				var reportErr error
+				for attempt := 0; attempt < 3; attempt++ {
+					reportErr = r.ReportTaskResult(ctx, item.task.ID, status, result, health)
+					if reportErr == nil || ctx.Err() != nil {
+						break
+					}
+					if attempt < 2 {
+						select {
+						case <-ctx.Done():
+							reportErr = ctx.Err()
+						case <-time.After(time.Duration(attempt+1) * time.Second):
+						}
+					}
+				}
+				if reportErr != nil {
+					logging.Errorf("report task %d result: %v", item.task.ID, reportErr)
 					cancelConnection()
 					return
 				}
@@ -1547,8 +1585,18 @@ func (r *Runner) runControlSession(ctx context.Context, conn controlConn) error 
 			r.applyControllerLatencyProbePlan(typed.LatencyProbePlan)
 			r.setConnectionAuditPolicy(typed.ConnectionAuditEnabled)
 			r.setAuditCollectionPolicy(typed.AuditCollection)
-			_ = r.maybeRunPeriodicDNSBenchmark(ctx)
-			_ = r.maybeRunPeriodicForwardProbes(ctx)
+			if r.periodicDNSRunning.CompareAndSwap(false, true) {
+				go func() {
+					defer r.periodicDNSRunning.Store(false)
+					_ = r.maybeRunPeriodicDNSBenchmark(connectionCtx)
+				}()
+			}
+			if r.periodicForwardRunning.CompareAndSwap(false, true) {
+				go func() {
+					defer r.periodicForwardRunning.Store(false)
+					_ = r.maybeRunPeriodicForwardProbes(connectionCtx)
+				}()
+			}
 			_ = writeMessage(map[string]any{"type": "health_report", "health_report": r.Probe(false)}, false)
 		case "interactive_prepare":
 			var env model.InteractivePrepareEnvelope
@@ -2959,6 +3007,11 @@ func (r *Runner) applyCoreConfigUnlocked(version int64, config string, forceRest
 }
 
 func (r *Runner) applyCoreConfigWithSSH(version int64, config string, forceRestart bool, plan *model.SSHInboundPlan) (out map[string]any, applyErr error) {
+	defer func() {
+		if applyErr == nil {
+			r.wakeVPNGate()
+		}
+	}()
 	r.coreLifecycleMu.Lock()
 	defer r.coreLifecycleMu.Unlock()
 	// An operator running the shell update at the same moment is replacing the
@@ -3826,10 +3879,6 @@ func (r *Runner) commandTimeout() time.Duration {
 }
 
 func buildHealthReport(binary string, timeout time.Duration, host hostStaticInfo, probe systemProbe, publicIPv4, publicIPv6, coreVersion string, kernelCapabilities []string) model.HealthReport {
-	if publicIPv4 == "" && publicIPv6 == "" {
-		// First-run paths detect public addresses here before the probe cache is warm.
-		publicIPv4, publicIPv6 = detectPublicIPs(timeout)
-	}
 	if coreVersion == "" {
 		coreVersion, kernelCapabilities = singBoxIdentity(binary, timeout)
 	}

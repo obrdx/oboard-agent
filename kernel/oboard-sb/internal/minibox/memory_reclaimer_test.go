@@ -1,9 +1,27 @@
 package minibox
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
+
+func TestReadCgroupWorkingSetMemorySubtractsInactiveFile(t *testing.T) {
+	dir := t.TempDir()
+	v2Curr := filepath.Join(dir, "memory.current")
+	v2Stat := filepath.Join(dir, "memory.stat")
+	if err := os.WriteFile(v2Curr, []byte("500000000\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(v2Stat, []byte("anon 120000000\nfile 350000000\ninactive_file 300000000\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	got := readCgroupWorkingSetMemory(v2Curr, v2Stat, "inactive_file", filepath.Join(dir, "missing"), filepath.Join(dir, "missing2"), "total_inactive_file")
+	if got != 200000000 {
+		t.Fatalf("working set = %d, want 200000000", got)
+	}
+}
 
 func TestMemoryReclaimThresholdAdaptsToMemoryClass(t *testing.T) {
 	tests := []struct {

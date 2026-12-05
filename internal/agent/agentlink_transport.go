@@ -33,7 +33,7 @@ type agentlinkControlConn struct {
 func newAgentlinkControlConn(session *agentlink.Session) *agentlinkControlConn {
 	return &agentlinkControlConn{
 		session:  session,
-		messages: make(chan []byte, 32),
+		messages: make(chan []byte, 128),
 		runErr:   make(chan error, 1),
 	}
 }
@@ -208,11 +208,14 @@ func (r *Runner) transportRequest(ctx context.Context, path string, body json.Ra
 		return nil, errors.New("AgentLink is not configured; reinstall with a current Controller enrollment command")
 	}
 	if session := r.liveAgentLinkSession(); session != nil {
-		return session.RequestWithHeaders(ctx, path, body, nil, headers)
+		resp, err := session.RequestWithHeaders(ctx, path, body, nil, headers)
+		if err == nil || !errors.Is(err, agentlink.ErrClosed) || ctx.Err() != nil {
+			return resp, err
+		}
 	}
-	// No live session: a short-lived authenticated session serves the
-	// callback. This mirrors HTTP callbacks that work while the WebSocket is
-	// down.
+	// No live session or the live control session closed mid-RPC: a short-lived
+	// authenticated RPC session serves the callback so transient link flaps or
+	// post-update reconnects do not lose task results.
 	session, err := agentlink.Dial(ctx, agentlink.ClientConfig{
 		Address:    cfg.ControllerAddr,
 		CertSHA256: cfg.ControllerCertSHA256,
@@ -245,10 +248,45 @@ func (r *Runner) liveAgentLinkSession() *agentlink.Session {
 	return nil
 }
 
+func (r *Runner) dialTransportRPCSession(ctx context.Context) (*agentlink.Session, context.CancelFunc, error) {
+	cfg := r.Config()
+	session, err := agentlink.Dial(ctx, agentlink.ClientConfig{
+		Address:    cfg.ControllerAddr,
+		CertSHA256: cfg.ControllerCertSHA256,
+		AgentID:    cfg.AgentID,
+		Token:      cfg.AgentToken,
+		Purpose:    "rpc",
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	pingCtx, cancelPing := context.WithCancel(ctx)
+	go func() { _ = session.Run(func(map[string]json.RawMessage) {}) }()
+	go func() {
+		ticker := time.NewTicker(25 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-pingCtx.Done():
+				return
+			case <-session.Closed():
+				return
+			case <-ticker.C:
+				if err := session.Ping(); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	return session, cancelPing, nil
+}
+
 // transportDownload fetches one release artifact over the binary transport
-// in bounded chunks with resume, replacing the HTTP download path for all Agent layouts. Integrity stays end-to-end: the caller still verifies the signed
-// manifest after assembly, exactly as with HTTP downloads.
-func (r *Runner) transportDownload(ctx context.Context, session *agentlink.Session, name, destination string, expectedSize, maxBytes int64) error {
+// in bounded chunks with resume and automatic session redial on transient
+// disconnects, replacing the HTTP download path for all Agent layouts.
+// Integrity stays end-to-end: the caller still verifies the signed manifest
+// after assembly, exactly as with HTTP downloads.
+func (r *Runner) transportDownload(ctx context.Context, sessionPtr **agentlink.Session, cancelPingPtr *context.CancelFunc, name, destination string, expectedSize, maxBytes int64) error {
 	if expectedSize > 0 {
 		if info, err := os.Stat(destination); err == nil && info.Size() == expectedSize {
 			return nil // already complete from a previous attempt
@@ -270,7 +308,11 @@ func (r *Runner) transportDownload(ctx context.Context, session *agentlink.Sessi
 			return err
 		}
 	}
-	const chunkSize = 512 << 10
+	const (
+		chunkSize         = 512 << 10
+		maxDownloadRedial = 4
+	)
+	redials := 0
 	for {
 		want := int64(chunkSize)
 		if expectedSize > 0 && offset+want > expectedSize {
@@ -279,10 +321,40 @@ func (r *Runner) transportDownload(ctx context.Context, session *agentlink.Sessi
 		if want <= 0 {
 			return nil
 		}
+		if *sessionPtr == nil {
+			nextSession, nextCancel, dialErr := r.dialTransportRPCSession(ctx)
+			if dialErr != nil {
+				return dialErr
+			}
+			*sessionPtr = nextSession
+			*cancelPingPtr = nextCancel
+		}
 		req := map[string]any{"stream": name, "offset": offset, "length": want}
-		resp, err := session.Request(ctx, "/download", req, nil)
+		resp, err := (*sessionPtr).Request(ctx, "/download", req, nil)
 		if err != nil {
-			return err
+			if ctx.Err() != nil || redials >= maxDownloadRedial {
+				return err
+			}
+			var authErr *agentlink.AuthError
+			if errors.As(err, &authErr) {
+				return err
+			}
+			redials++
+			if *cancelPingPtr != nil {
+				(*cancelPingPtr)()
+				*cancelPingPtr = nil
+			}
+			if *sessionPtr != nil {
+				_ = (*sessionPtr).Close()
+				*sessionPtr = nil
+			}
+			backoff := time.Duration(redials) * time.Second
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(backoff):
+			}
+			continue
 		}
 		if resp.Status != 200 {
 			return fmt.Errorf("transport download %s: %s", name, resp.Error)
@@ -303,6 +375,7 @@ func (r *Runner) transportDownload(ctx context.Context, session *agentlink.Sessi
 			return err
 		}
 		offset += int64(len(chunk))
+		redials = 0
 		if expectedSize > 0 && offset >= expectedSize {
 			return nil
 		}
@@ -317,36 +390,71 @@ func (r *Runner) downloadAndInstallSignedReleaseOverTransport(ctx context.Contex
 	var outcome releaseInstallOutcome
 	ctx, cancel := context.WithTimeout(ctx, releaseUpdateTimeout)
 	defer cancel()
-	cfg := r.Config()
-	session, err := agentlink.Dial(ctx, agentlink.ClientConfig{
-		Address:    cfg.ControllerAddr,
-		CertSHA256: cfg.ControllerCertSHA256,
-		AgentID:    cfg.AgentID,
-		Token:      cfg.AgentToken,
-		Purpose:    "rpc",
-	})
+	session, cancelPing, err := r.dialTransportRPCSession(ctx)
 	if err != nil {
 		return outcome, err
 	}
-	go func() { _ = session.Run(func(map[string]json.RawMessage) {}) }()
-	defer session.Close()
-	tmpDir, err := os.MkdirTemp("", "oboard-signed-update.*")
-	if err != nil {
-		return outcome, err
+	defer func() {
+		if cancelPing != nil {
+			cancelPing()
+		}
+		if session != nil {
+			_ = session.Close()
+		}
+	}()
+	// Stage next to the target binary when possible so large updates stay off
+	// tiny /tmp tmpfs partitions and partial chunks can resume across retries.
+	tmpDir := ""
+	cleanTmpDir := true
+	if dir := filepath.Dir(targets.Agent); dir != "" && dir != "." {
+		candidate := filepath.Join(dir, ".oboard-signed-update-stage")
+		if mkErr := os.MkdirAll(candidate, 0o700); mkErr == nil {
+			tmpDir = candidate
+			cleanTmpDir = false
+		}
 	}
-	defer os.RemoveAll(tmpDir)
-	// Fetch and verify the manifest exactly as the HTTP path does.
+	if tmpDir == "" {
+		tmpDir, err = os.MkdirTemp("", "oboard-signed-update.*")
+		if err != nil {
+			return outcome, err
+		}
+	}
+	defer func() {
+		if cleanTmpDir {
+			_ = os.RemoveAll(tmpDir)
+		}
+	}()
+	// Always fetch a fresh manifest and signature so resumed binaries are
+	// checked against the current release rather than a stale staging copy.
 	manifestPath := filepath.Join(tmpDir, "release-manifest.json")
 	signaturePath := filepath.Join(tmpDir, "release-manifest.json.sig")
-	if err := r.transportDownload(ctx, session, "release-manifest.json", manifestPath, 0, maxReleaseManifestBytes); err != nil {
+	_ = os.Remove(manifestPath)
+	_ = os.Remove(signaturePath)
+	if err := r.transportDownload(ctx, &session, &cancelPing, "release-manifest.json", manifestPath, 0, maxReleaseManifestBytes); err != nil {
 		return outcome, err
 	}
-	if err := r.transportDownload(ctx, session, "release-manifest.json.sig", signaturePath, 0, maxReleaseSignatureBytes); err != nil {
+	if err := r.transportDownload(ctx, &session, &cancelPing, "release-manifest.json.sig", signaturePath, 0, maxReleaseSignatureBytes); err != nil {
 		return outcome, err
 	}
 	manifest, err := verifyDownloadedManifest(manifestPath, signaturePath, strings.TrimSpace(repo), strings.TrimSpace(expectedBuild))
 	if err != nil {
+		cleanTmpDir = true
 		return outcome, err
+	}
+	// If the staging directory holds files from a different build, wipe them
+	// before downloading so resume only reuses chunks from this exact build.
+	buildMarkerPath := filepath.Join(tmpDir, ".build-marker")
+	if prevBuild, err := os.ReadFile(buildMarkerPath); err != nil || strings.TrimSpace(string(prevBuild)) != manifest.Build {
+		if entries, readErr := os.ReadDir(tmpDir); readErr == nil {
+			for _, entry := range entries {
+				name := entry.Name()
+				if name == "release-manifest.json" || name == "release-manifest.json.sig" {
+					continue
+				}
+				_ = os.RemoveAll(filepath.Join(tmpDir, name))
+			}
+		}
+		_ = os.WriteFile(buildMarkerPath, []byte(manifest.Build), 0o600)
 	}
 	agentName := "oboard-agent-" + runtime.GOOS + "-" + runtime.GOARCH
 	coreName := "oboard-sb-" + runtime.GOOS + "-" + runtime.GOARCH
@@ -364,7 +472,7 @@ func (r *Runner) downloadAndInstallSignedReleaseOverTransport(ctx context.Contex
 		return outcome, err
 	}
 	for _, file := range []security.ReleaseManifestFile{agentFile, coreFile, realmFile} {
-		if err := r.transportDownload(ctx, session, file.Name, filepath.Join(tmpDir, file.Name), file.Size, maxReleaseBinaryBytes); err != nil {
+		if err := r.transportDownload(ctx, &session, &cancelPing, file.Name, filepath.Join(tmpDir, file.Name), file.Size, maxReleaseBinaryBytes); err != nil {
 			return outcome, err
 		}
 	}
@@ -372,6 +480,7 @@ func (r *Runner) downloadAndInstallSignedReleaseOverTransport(ctx context.Contex
 		return outcome, fmt.Errorf("release update stopped before verification: %w", err)
 	}
 	if err := VerifyReleaseFiles(manifestPath, signaturePath, tmpDir, runtime.GOOS, runtime.GOARCH, []string{agentName, coreName, realmName}); err != nil {
+		cleanTmpDir = true
 		return outcome, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -396,6 +505,7 @@ func (r *Runner) downloadAndInstallSignedReleaseOverTransport(ctx context.Contex
 	}); err != nil {
 		return outcome, err
 	}
+	cleanTmpDir = true
 	outcome.Manifest = manifest
 	return outcome, nil
 }

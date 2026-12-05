@@ -1,9 +1,12 @@
 package agentlink
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"sync"
 	"time"
@@ -13,6 +16,7 @@ import (
 // channel (the WS-equivalent stream), RPC-style requests, and data streams.
 type Session struct {
 	conn      net.Conn
+	br        *bufio.Reader
 	certPin   string
 	writeMu   sync.Mutex
 	nextReqID int64
@@ -33,6 +37,24 @@ type Session struct {
 
 // ErrClosed is returned once the session has ended.
 var ErrClosed = errors.New("agentlink session closed")
+
+func (s *Session) reader() io.Reader {
+	if s.br == nil && s.conn != nil {
+		s.br = bufio.NewReaderSize(s.conn, 16<<10)
+	}
+	if s.br != nil {
+		return s.br
+	}
+	return s.conn
+}
+
+func (s *Session) closedErr() error {
+	err := s.writeErrValue()
+	if err == nil || errors.Is(err, ErrClosed) {
+		return ErrClosed
+	}
+	return fmt.Errorf("%w: %v", ErrClosed, err)
+}
 
 // WriteMessage sends one JSON message envelope, padded to the minimum frame
 // size.
@@ -89,7 +111,7 @@ func (s *Session) RequestWithHeaders(ctx context.Context, path string, body any,
 		return nil, ctx.Err()
 	case resp, ok := <-ch:
 		if !ok || resp == nil {
-			return nil, ErrClosed
+			return nil, s.closedErr()
 		}
 		if out != nil && len(resp.Body) > 0 {
 			if err := json.Unmarshal(resp.Body, out); err != nil {
@@ -98,7 +120,7 @@ func (s *Session) RequestWithHeaders(ctx context.Context, path string, body any,
 		}
 		return resp, nil
 	case <-s.closed:
-		return nil, ErrClosed
+		return nil, s.closedErr()
 	}
 }
 
@@ -109,7 +131,14 @@ func (s *Session) WriteFrame(f frame) error {
 	if err := s.writeErrValue(); err != nil {
 		return err
 	}
-	if err := s.conn.SetWriteDeadline(time.Now().Add(20 * time.Second)); err != nil {
+	timeout := 20 * time.Second
+	if extra := time.Duration(len(f.payload)/(64<<10)) * time.Second; extra > 0 {
+		timeout += extra
+		if timeout > 120*time.Second {
+			timeout = 120 * time.Second
+		}
+	}
+	if err := s.conn.SetWriteDeadline(time.Now().Add(timeout)); err != nil {
 		return err
 	}
 	if err := writeFrame(s.conn, f); err != nil {
