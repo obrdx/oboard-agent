@@ -951,6 +951,10 @@ func (r *Runner) reportTrafficLedger(ctx context.Context, state *trafficLocalSta
 			return nil
 		}
 	}
+	if state.PolicyRevision > 0 && !durableChanged && trafficPolicyContentID(state.Policies) == trafficPolicyContentID(typed) {
+		state.PolicyRevision = revision
+		return nil
+	}
 	stage = "runtime_apply"
 	if err := r.pushTrafficPolicies(ctx, policies, state.Acknowledged); err != nil {
 		return err
@@ -1399,7 +1403,7 @@ func applyTrafficLedgerResponse(state *trafficLocalState, resp trafficReportResp
 			delete(state.PendingReports, accepted.ReportID)
 		}
 	}
-	if len(resp.StreamCheckpoints) > 0 {
+	if len(resp.StreamCheckpoints) > 0 || (len(state.Streams) == 0 && len(state.PendingReports) == 0 && (resp.StreamCheckpoints != nil || resp.PolicyRevision > 0)) {
 		state.RecoveryRequired = false
 	}
 	state.Sync.LastSuccess = time.Now().UTC().Format(time.RFC3339Nano)

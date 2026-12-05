@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -255,3 +256,72 @@ func TestTrafficStreamWireBatchFiltersOldSettledStreamsAndSortsDeterministically
 			[]string{batch[0].StreamID, batch[1].StreamID, batch[2].StreamID}, wantRec, firstHealthy, secondHealthy)
 	}
 }
+
+func TestIdleEmptyServerClearsRecoveryRequiredAndSkipsUnchangedPolicyPush(t *testing.T) {
+	var policyPushes atomic.Int64
+	coreServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/traffic/policy" {
+			policyPushes.Add(1)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer coreServer.Close()
+
+	var controllerRev atomic.Int64
+	controllerRev.Store(100)
+	ctrlServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rev := controllerRev.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"stream_checkpoints":[],"policies":{"user:1":{"user_id":1,"period_key":"2026-12","limit_bytes":1000000,"used_bytes":0,"lease_bytes":1000000,"lease_enforced":true}},"policy_revision":` + strconv.FormatInt(rev, 10) + `}`))
+	}))
+	defer ctrlServer.Close()
+
+	stateDir := t.TempDir()
+	r := newTestRunner(t, Config{ControllerURL: ctrlServer.URL, StateDir: stateDir, AgentID: "idle-agent", AgentToken: "tok"})
+	r.coreClient = &http.Client{Transport: roundTripFunc(func(q *http.Request) (*http.Response, error) {
+		q.URL.Scheme = "http"
+		q.URL.Host = coreServer.Listener.Addr().String()
+		return http.DefaultTransport.RoundTrip(q)
+	})}
+
+	state := r.trafficStateLocked()
+	if !state.RecoveryRequired {
+		t.Fatal("fresh traffic state must start with RecoveryRequired=true")
+	}
+	if err := r.reportTrafficLedger(context.Background(), state, nil); err != nil {
+		t.Fatalf("first reportTrafficLedger: %v", err)
+	}
+	if state.RecoveryRequired {
+		t.Fatal("empty server with zero local streams must clear RecoveryRequired after healthy ledger response")
+	}
+	if trafficStateNeedsImmediateSync(state, time.Now()) {
+		t.Fatal("healthy empty server with fresh LastSuccess and cleared RecoveryRequired must allow idle skip")
+	}
+	if got := policyPushes.Load(); got != 1 {
+		t.Fatalf("initial policy pushes = %d, want 1", got)
+	}
+	statePath := r.trafficStatePath()
+	info1, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatalf("traffic-state.json missing after initial sync: %v", err)
+	}
+	time.Sleep(15 * time.Millisecond)
+	// Second ledger report where Controller advances global policy_revision (e.g.
+	// because another server reported traffic) with identical policies must not
+	// push redundant policies to the kernel or fsync traffic-state.json.
+	if err := r.reportTrafficLedger(context.Background(), state, nil); err != nil {
+		t.Fatalf("second reportTrafficLedger: %v", err)
+	}
+	if got := policyPushes.Load(); got != 1 {
+		t.Fatalf("unchanged global policy_revision bump caused redundant kernel policy push: got %d, want 1", got)
+	}
+	info2, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info1.ModTime().Equal(info2.ModTime()) {
+		t.Fatalf("traffic-state.json rewritten on unchanged global policy_revision bump: %v -> %v", info1.ModTime(), info2.ModTime())
+	}
+}
+
