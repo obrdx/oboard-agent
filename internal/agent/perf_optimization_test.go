@@ -156,19 +156,21 @@ func TestCoreWatchdogSkipsUnchangedStatusWriteAndCachesDigest(t *testing.T) {
 		t.Fatalf("first check failed: %#v", status)
 	}
 	watchdogPath := r.statePath("core-watchdog.json")
-	info1, err := os.Stat(watchdogPath)
-	if err != nil {
+	if _, err := os.Stat(watchdogPath); err != nil {
 		t.Fatalf("watchdog status not written on first check: %v", err)
 	}
+	past := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	if err := os.Chtimes(watchdogPath, past, past); err != nil {
+		t.Fatal(err)
+	}
 	// Second check 15s later with identical state must not rewrite core-watchdog.json.
-	time.Sleep(15 * time.Millisecond)
 	r.runCoreWatchdogCheck(context.Background(), status, t0.Add(15*time.Second))
 	info2, err := os.Stat(watchdogPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !info1.ModTime().Equal(info2.ModTime()) {
-		t.Fatalf("core-watchdog.json rewritten despite unchanged state: %v -> %v", info1.ModTime(), info2.ModTime())
+	if !info2.ModTime().Equal(past) {
+		t.Fatalf("core-watchdog.json rewritten despite unchanged state: %v != %v", info2.ModTime(), past)
 	}
 	// Check after refresh interval (5m+) rewrites with updated timestamp.
 	r.runCoreWatchdogCheck(context.Background(), status, t0.Add(6*time.Minute))
@@ -176,8 +178,8 @@ func TestCoreWatchdogSkipsUnchangedStatusWriteAndCachesDigest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info3.ModTime().Equal(info1.ModTime()) {
-		t.Fatal("core-watchdog.json was not refreshed after coreWatchdogWriteRefresh")
+	if !info3.ModTime().After(past) {
+		t.Fatalf("core-watchdog.json was not refreshed after coreWatchdogWriteRefresh: %v <= %v", info3.ModTime(), past)
 	}
 }
 
@@ -302,11 +304,13 @@ func TestIdleEmptyServerClearsRecoveryRequiredAndSkipsUnchangedPolicyPush(t *tes
 		t.Fatalf("initial policy pushes = %d, want 1", got)
 	}
 	statePath := r.trafficStatePath()
-	info1, err := os.Stat(statePath)
-	if err != nil {
+	if _, err := os.Stat(statePath); err != nil {
 		t.Fatalf("traffic-state.json missing after initial sync: %v", err)
 	}
-	time.Sleep(15 * time.Millisecond)
+	past := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	if err := os.Chtimes(statePath, past, past); err != nil {
+		t.Fatal(err)
+	}
 	// Second ledger report where Controller advances global policy_revision (e.g.
 	// because another server reported traffic) with identical policies must not
 	// push redundant policies to the kernel or fsync traffic-state.json.
@@ -320,8 +324,8 @@ func TestIdleEmptyServerClearsRecoveryRequiredAndSkipsUnchangedPolicyPush(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !info1.ModTime().Equal(info2.ModTime()) {
-		t.Fatalf("traffic-state.json rewritten on unchanged global policy_revision bump: %v -> %v", info1.ModTime(), info2.ModTime())
+	if !info2.ModTime().Equal(past) {
+		t.Fatalf("traffic-state.json rewritten on unchanged global policy_revision bump: %v != %v", info2.ModTime(), past)
 	}
 }
 
