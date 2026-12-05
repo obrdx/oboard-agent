@@ -182,4 +182,5 @@ func (r *testDNSRouter) Lookup(_ context.Context, _ string, options adapter.DNSQ
 }
 func (r *testDNSRouter) ClearCache()                                    {}
 func (r *testDNSRouter) LookupReverseMapping(netip.Addr) (string, bool) { return "", false }
+func (r *testDNSRouter) LookupECHPublicName(string) string              { return "" }
 func (r *testDNSRouter) ResetNetwork()                                  {}

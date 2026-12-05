@@ -37,6 +37,7 @@ func RegisterInbound(registry *inbound.Registry) {
 
 var (
 	_ adapter.TCPInjectableInbound = (*Inbound)(nil)
+	_ adapter.Referrer             = (*Inbound)(nil)
 	_ runtimeuser.Inbound          = (*Inbound)(nil)
 )
 
@@ -191,8 +192,8 @@ func (h *Inbound) Close() error {
 	return common.Close(h.service, h.listener, h.tlsConfig, h.transport)
 }
 
-func (h *Inbound) References() []string {
-	return h.references
+func (h *Inbound) References() ([]string, []string) {
+	return h.references, nil
 }
 
 func (h *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {

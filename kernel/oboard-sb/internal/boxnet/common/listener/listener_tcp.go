@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Derived from sing-box v1.14.4; see internal/boxnet/UPSTREAM.
+// Derived from sing-box v1.14.7; see internal/boxnet/UPSTREAM.
 
 package listener
 
 import (
-	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/proxydscp"
 	"net"
 	"net/netip"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/proxydscp"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/redir"
 	C "github.com/sagernet/sing-box/constant"
@@ -19,7 +19,6 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
-	"github.com/sagernet/sing/service"
 
 	"github.com/database64128/tfo-go/v2"
 )
@@ -31,10 +30,15 @@ func (l *Listener) ListenTCP() (net.Listener, error) {
 	}
 	var err error
 	bindAddr := M.SocksaddrFrom(l.listenOptions.Listen.Build(netip.AddrFrom4([4]byte{127, 0, 0, 1})), l.listenOptions.ListenPort)
-	var listenConfig net.ListenConfig
+	var (
+		listenConfig    net.ListenConfig
+		followInterface func(conn syscall.Conn)
+	)
 	listenConfig.Control = control.Append(listenConfig.Control, proxydscp.From(l.ctx).Control)
 	if l.listenOptions.BindInterface != "" {
-		listenConfig.Control = control.Append(listenConfig.Control, control.BindToInterface(service.FromContext[adapter.NetworkManager](l.ctx).InterfaceFinder(), l.listenOptions.BindInterface, -1))
+		var bindFunc control.Func
+		bindFunc, followInterface = l.followBindInterface()
+		listenConfig.Control = control.Append(listenConfig.Control, bindFunc)
 	}
 	if l.listenOptions.RoutingMark != 0 {
 		listenConfig.Control = control.Append(listenConfig.Control, control.RoutingMark(uint32(l.listenOptions.RoutingMark)))
@@ -81,6 +85,9 @@ func (l *Listener) ListenTCP() (net.Listener, error) {
 	})
 	if err != nil {
 		return nil, err
+	}
+	if followInterface != nil {
+		followInterface(tcpListener.(syscall.Conn))
 	}
 	l.logger.Info("tcp server started at ", tcpListener.Addr())
 	proxydscp.From(l.ctx).Track(tcpListener)

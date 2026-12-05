@@ -1,4 +1,4 @@
-Source: github.com/sagernet/sing-box v1.14.4
+Source: github.com/sagernet/sing-box v1.14.7
 License: GPL-3.0-or-later (repository LICENSE)
 Scope: selected socket factories and protocol adapters.
 Local changes: socket DSCP hooks, SOCKS outbound remote_dns mode, and import redirection; upstream DNS, QUIC and WireGuard factories are unchanged.
