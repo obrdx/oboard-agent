@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -1274,6 +1275,98 @@ func TestProbeMeshLinkLatencyMode(t *testing.T) {
 		}
 		if !strings.Contains(strings.Join(gotArgs, " "), "-c 3") {
 			t.Fatalf("expected ping to send samples+1 (3) packets for warmup, got args=%v", gotArgs)
+		}
+	})
+}
+
+func TestCFMeshInstallerClosesConnectionsPerRequest(t *testing.T) {
+	t.Run("client disables keep-alives and closes unix connections against keep-alive server", func(t *testing.T) {
+		client := cfMeshInstallerHTTPClient("/tmp/unused.sock", 5*time.Second)
+		tr, ok := client.Transport.(*http.Transport)
+		if !ok || !tr.DisableKeepAlives {
+			t.Fatalf("expected cfMeshInstallerHTTPClient transport to set DisableKeepAlives=true, got %#v", client.Transport)
+		}
+
+		sockDir, err := os.MkdirTemp("/tmp", "ob-cfmesh-ka-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sockPath := filepath.Join(sockDir, "i.sock")
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		var openConns atomic.Int64
+		var totalConns atomic.Int64
+		srv := NewCFMeshInstallerServer(&Runner{}, 30*time.Second)
+		httpServer := &http.Server{
+			Handler: srv.Handler(),
+			ConnState: func(_ net.Conn, state http.ConnState) {
+				switch state {
+				case http.StateNew:
+					openConns.Add(1)
+					totalConns.Add(1)
+				case http.StateClosed, http.StateHijacked:
+					openConns.Add(-1)
+				}
+			},
+		}
+		serveDone := make(chan error, 1)
+		go func() {
+			serveDone <- httpServer.Serve(ln)
+		}()
+		t.Cleanup(func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = httpServer.Shutdown(shutCtx)
+			cancel()
+			<-serveDone
+		})
+
+		const probes = 30
+		for i := 0; i < probes; i++ {
+			ver, err := CheckCFMeshInstallerSocket(context.Background(), sockPath)
+			if err != nil {
+				t.Fatalf("probe %d failed: %v", i, err)
+			}
+			if ver.APIVersion != CFMeshInstallerAPIVersion {
+				t.Fatalf("probe %d unexpected api_version %q", i, ver.APIVersion)
+			}
+		}
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && openConns.Load() > 0 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := openConns.Load(); got != 0 {
+			t.Fatalf("expected 0 open unix connections after %d probes, got %d (total=%d)", probes, got, totalConns.Load())
+		}
+		if got := totalConns.Load(); got != probes {
+			t.Fatalf("expected %d total unix connections, got %d", probes, got)
+		}
+	})
+
+	t.Run("installer server disables keep-alives even for legacy keep-alive clients", func(t *testing.T) {
+		sockPath := startTestCFMeshInstaller(t, &Runner{})
+		dialer := &net.Dialer{Timeout: 3 * time.Second}
+		for i := 0; i < 10; i++ {
+			tr := &http.Transport{
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return dialer.DialContext(ctx, "unix", sockPath)
+				},
+			}
+			legacyClient := &http.Client{Timeout: 5 * time.Second, Transport: tr}
+			resp, err := legacyClient.Get("http://cf-mesh-installer/version")
+			if err != nil {
+				t.Fatalf("legacy request %d failed: %v", i, err)
+			}
+			_ = resp.Body.Close()
+			tr.CloseIdleConnections()
+			if !resp.Close {
+				t.Fatalf("request %d: expected installer server to reply with Connection: close", i)
+			}
 		}
 	})
 }

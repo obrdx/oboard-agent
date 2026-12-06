@@ -214,6 +214,8 @@ func cfMeshInstallerHTTPClient(socketPath string, timeout time.Duration) *http.C
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return dialer.DialContext(ctx, "unix", socketPath)
 			},
+			DisableKeepAlives:  true,
+			DisableCompression: true,
 		},
 	}
 }
@@ -552,7 +554,9 @@ func ServeCFMeshInstaller(ctx context.Context, r *Runner, socketPath string, idl
 	httpServer := &http.Server{
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       15 * time.Second,
 	}
+	httpServer.SetKeepAlivesEnabled(false)
 
 	errCh := make(chan error, 1)
 	go func() {
