@@ -53,21 +53,3 @@ func (p *CollectionPolicy) Allows(user int64, now time.Time) bool {
 	}
 	return false
 }
-
-// AllowsAny reports whether the policy currently enables detail/presence
-// collection for at least one account at time now.
-func (p *CollectionPolicy) AllowsAny(now time.Time) bool {
-	if p == nil {
-		return false
-	}
-	if p.Mode == "standard" {
-		return true
-	}
-	if p.Mode != "diagnostic" {
-		return false
-	}
-	if !now.Before(p.DiagnosticUntil) {
-		return p.BaseMode == "standard"
-	}
-	return true
-}

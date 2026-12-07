@@ -32,23 +32,6 @@ func ValidateControllerURL(raw string, devBuild bool, allowInsecure bool) (*url.
 	}
 }
 
-func ControllerWebSocketURL(raw string, devBuild bool, allowInsecure bool) (string, error) {
-	u, err := ValidateControllerURL(raw, devBuild, allowInsecure)
-	if err != nil {
-		return "", err
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "http":
-		u.Scheme = "ws"
-	case "https":
-		u.Scheme = "wss"
-	}
-	u.Path = strings.TrimRight(u.Path, "/") + "/api/v1/agent/connect"
-	u.RawQuery = ""
-	u.Fragment = ""
-	return u.String(), nil
-}
-
 func EnvBool(key string, fallback bool) bool {
 	switch os.Getenv(key) {
 	case "1", "true", "TRUE", "yes", "YES", "on", "ON":

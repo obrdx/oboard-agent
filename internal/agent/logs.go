@@ -277,8 +277,6 @@ func pruneLogBackups(path string, backups int) error {
 	return nil
 }
 
-func (r *Runner) enforceLogLimitsForMaintenance() []LogFileState { return r.enforceLogLimits(false) }
-
 func (r *Runner) manageLogs(payloadJSON string) (map[string]any, error) {
 	var payload model.ManageLogsTaskPayload
 	if err := json.Unmarshal([]byte(payloadJSON), &payload); err != nil {

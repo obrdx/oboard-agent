@@ -16,16 +16,6 @@ func TestValidateControllerURLProductionRejectsPublicHTTP(t *testing.T) {
 	}
 }
 
-func TestControllerWebSocketURLPreservesBasePath(t *testing.T) {
-	got, err := ControllerWebSocketURL("https://panel.example.com/hidden-panel/", false, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := "wss://panel.example.com/hidden-panel/api/v1/agent/connect"; got != want {
-		t.Fatalf("ControllerWebSocketURL() = %q; want %q", got, want)
-	}
-}
-
 func TestTaskEnvelopeSignatureCoversEnvelope(t *testing.T) {
 	task := TaskEnvelope{ID: 1, ServerID: 2, Type: "apply_core_config", ConfigVersion: 3, Nonce: "n", PayloadJSON: `{"x":1}`}
 	sig := SignTaskEnvelope("secret", task)

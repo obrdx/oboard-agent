@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -65,10 +64,10 @@ func TestDownloadAndInstallSignedRelease(t *testing.T) {
 		"/" + realmName:              realmData,
 	}
 	var mu sync.Mutex
-	requested := []string{}
+	requested := map[string]bool{}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		requested = append(requested, r.URL.Path)
+		requested[r.URL.Path] = true
 		mu.Unlock()
 		body, ok := assets[strings.TrimPrefix(r.URL.Path, "/hidden/downloads/github")]
 		if !ok {
@@ -86,7 +85,9 @@ func TestDownloadAndInstallSignedRelease(t *testing.T) {
 	if err := os.WriteFile(targets.Core, []byte("old-core"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	got, err := New(Config{StateDir: dir, UpdateRepo: manifest.Repo}).downloadAndInstallSignedRelease(context.Background(), server.Client(), server.URL+"/hidden/downloads/github", manifest.Repo, manifest.Build, targets, ".oboard-update")
+	r := newTestRunner(t, Config{ControllerURL: server.URL + "/hidden", StateDir: dir, UpdateRepo: manifest.Repo, UpdateSource: "github"})
+	r.client = server.Client()
+	got, err := r.downloadAndInstallSignedReleaseOverTransport(context.Background(), manifest.Repo, manifest.Build, targets, ".oboard-update")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,8 +100,11 @@ func TestDownloadAndInstallSignedRelease(t *testing.T) {
 	// disk must still end up with the signed binary in place.
 	assertFileContent(t, targets.Realm, realmData)
 	mu.Lock()
-	sort.Strings(requested)
-	gotPaths := append([]string(nil), requested...)
+	gotPaths := make([]string, 0, len(requested))
+	for p := range requested {
+		gotPaths = append(gotPaths, p)
+	}
+	sort.Strings(gotPaths)
 	mu.Unlock()
 	wantPaths := []string{"/" + agentName, "/" + coreName, "/" + realmName, "/release-manifest.json", "/release-manifest.json.sig"}
 	sort.Strings(wantPaths)
@@ -111,159 +115,6 @@ func TestDownloadAndInstallSignedRelease(t *testing.T) {
 		if gotPaths[i] != "/hidden/downloads/github"+wantPaths[i] {
 			t.Fatalf("requested paths = %#v", gotPaths)
 		}
-	}
-}
-
-func TestDownloadReleaseAssetResumesTruncatedResponse(t *testing.T) {
-	data := []byte("complete-signed-binary")
-	expected := security.ReleaseManifestFile{SHA256: sha256Hex(data), Size: int64(len(data))}
-	var requests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		request := requests.Add(1)
-		if request == 2 {
-			wantRange := fmt.Sprintf("bytes=%d-", len(data)/2)
-			if got := r.Header.Get("Range"); got != wantRange {
-				t.Errorf("resume range = %q, want %q", got, wantRange)
-			}
-			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", len(data)/2, len(data)-1, len(data)))
-			w.Header().Set("Content-Length", strconv.Itoa(len(data)-len(data)/2))
-			w.WriteHeader(http.StatusPartialContent)
-			_, _ = w.Write(data[len(data)/2:])
-			return
-		}
-		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-		_, _ = w.Write(data[:len(data)/2])
-	}))
-	defer server.Close()
-
-	path := filepath.Join(t.TempDir(), "oboard-agent-linux-amd64")
-	policy := releaseDownloadPolicy{attempts: 3}
-	if err := downloadReleaseAssetWithPolicy(context.Background(), server.Client(), server.URL, path, maxReleaseBinaryBytes, &expected, policy); err != nil {
-		t.Fatal(err)
-	}
-	if got := requests.Load(); got != 2 {
-		t.Fatalf("requests = %d, want 2", got)
-	}
-	assertFileContent(t, path, data)
-}
-
-func TestDownloadReleaseAssetReportsExhaustedRetries(t *testing.T) {
-	data := []byte("complete-signed-binary")
-	expected := security.ReleaseManifestFile{SHA256: sha256Hex(data), Size: int64(len(data))}
-	var requests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
-		start := int64(0)
-		if rawRange := r.Header.Get("Range"); rawRange != "" {
-			if _, err := fmt.Sscanf(rawRange, "bytes=%d-", &start); err != nil {
-				t.Errorf("invalid range %q: %v", rawRange, err)
-			}
-			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, len(data)-1, len(data)))
-			w.Header().Set("Content-Length", strconv.Itoa(len(data)-int(start)))
-			w.WriteHeader(http.StatusPartialContent)
-		} else {
-			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-		}
-		remaining := data[start:]
-		cut := len(remaining) / 2
-		if cut < 1 {
-			cut = 1
-		}
-		_, _ = w.Write(remaining[:cut])
-	}))
-	defer server.Close()
-
-	path := filepath.Join(t.TempDir(), "oboard-sb-linux-amd64")
-	policy := releaseDownloadPolicy{attempts: 3}
-	err := downloadReleaseAssetWithPolicy(context.Background(), server.Client(), server.URL, path, maxReleaseBinaryBytes, &expected, policy)
-	if err == nil || !strings.Contains(err.Error(), "download oboard-sb-linux-amd64 failed after 3 attempts") || !strings.Contains(err.Error(), "unexpected EOF") {
-		t.Fatalf("unexpected retry error: %v", err)
-	}
-	if got := requests.Load(); got != 3 {
-		t.Fatalf("requests = %d, want 3", got)
-	}
-	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("partial download remains at %s: %v", path, statErr)
-	}
-}
-
-func TestManualReleaseDownloadStopsAfterOneRequest(t *testing.T) {
-	var requests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
-		http.Error(w, "temporary", http.StatusServiceUnavailable)
-	}))
-	defer server.Close()
-	path := filepath.Join(t.TempDir(), "release-manifest.json")
-	err := downloadReleaseAssetUsingPolicy(context.Background(), server.Client(), server.URL, path, maxReleaseManifestBytes, nil, releaseDownloadPolicy{attempts: 1})
-	if err == nil || requests.Load() != 1 {
-		t.Fatalf("manual download error = %v, requests = %d", err, requests.Load())
-	}
-}
-
-func TestDownloadReleaseAssetLimitsChunkedResponseToSignedSize(t *testing.T) {
-	expectedData := []byte("signed")
-	expected := security.ReleaseManifestFile{SHA256: sha256Hex(expectedData), Size: int64(len(expectedData))}
-	var requests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		requests.Add(1)
-		w.WriteHeader(http.StatusOK)
-		w.(http.Flusher).Flush()
-		_, _ = w.Write([]byte("signed-with-untrusted-suffix"))
-	}))
-	defer server.Close()
-
-	path := filepath.Join(t.TempDir(), "oboard-agent-linux-amd64")
-	policy := releaseDownloadPolicy{attempts: 2}
-	err := downloadReleaseAssetWithPolicy(context.Background(), server.Client(), server.URL, path, maxReleaseBinaryBytes, &expected, policy)
-	if err == nil || !strings.Contains(err.Error(), "failed after 2 attempts: response exceeds signed size") {
-		t.Fatalf("unexpected signed size error: %v", err)
-	}
-	if got := requests.Load(); got != 2 {
-		t.Fatalf("requests = %d, want 2", got)
-	}
-	if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("oversized partial download remains at %s: %v", path, statErr)
-	}
-}
-
-func TestDownloadReleaseAssetDoesNotRetryPermanentStatus(t *testing.T) {
-	var requests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
-		http.NotFound(w, r)
-	}))
-	defer server.Close()
-
-	path := filepath.Join(t.TempDir(), "release-manifest.json")
-	policy := releaseDownloadPolicy{attempts: 3}
-	err := downloadReleaseAssetWithPolicy(context.Background(), server.Client(), server.URL, path, maxReleaseManifestBytes, nil, policy)
-	if err == nil || !strings.Contains(err.Error(), "download release-manifest.json: returned 404 Not Found") {
-		t.Fatalf("unexpected permanent error: %v", err)
-	}
-	if got := requests.Load(); got != 1 {
-		t.Fatalf("requests = %d, want 1", got)
-	}
-}
-
-func TestDownloadReleaseAssetStopsDuringBackoff(t *testing.T) {
-	var requests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		requests.Add(1)
-		http.Error(w, "temporary", http.StatusServiceUnavailable)
-	}))
-	defer server.Close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
-	path := filepath.Join(t.TempDir(), "release-manifest.json")
-	policy := releaseDownloadPolicy{attempts: 3, retryDelays: []time.Duration{time.Hour}}
-	err := downloadReleaseAssetWithPolicy(ctx, server.Client(), server.URL, path, maxReleaseManifestBytes, nil, policy)
-	if err == nil || !strings.Contains(err.Error(), "stopped after 1 attempts: context deadline exceeded") {
-		t.Fatalf("unexpected cancellation error: %v", err)
-	}
-	if got := requests.Load(); got != 1 {
-		t.Fatalf("requests = %d, want 1", got)
 	}
 }
 
@@ -294,15 +145,13 @@ func TestSignedReleaseRejectsTamperedBinaryBeforeInstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	manifestJSON, _ := security.CanonicalReleaseManifest(manifest)
-	var agentRequests atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
+		switch strings.TrimPrefix(r.URL.Path, "/downloads") {
 		case "/release-manifest.json":
 			_, _ = w.Write(manifestJSON)
 		case "/release-manifest.json.sig":
 			_, _ = w.Write([]byte(signature))
 		case "/" + agentName:
-			agentRequests.Add(1)
 			_, _ = w.Write([]byte("tampered-agent"))
 		case "/" + coreName:
 			_, _ = w.Write([]byte("good-core"))
@@ -318,12 +167,11 @@ func TestSignedReleaseRejectsTamperedBinaryBeforeInstall(t *testing.T) {
 	_ = os.WriteFile(targets.Agent, []byte("old-agent"), 0o755)
 	_ = os.WriteFile(targets.Core, []byte("old-core"), 0o755)
 	_ = os.WriteFile(targets.Realm, []byte("old-realm"), 0o755)
-	_, err = New(Config{StateDir: dir, UpdateRepo: manifest.Repo}).downloadAndInstallSignedRelease(context.Background(), server.Client(), server.URL, manifest.Repo, manifest.Build, targets, ".oboard-update")
-	if err == nil || !strings.Contains(err.Error(), "failed after 3 attempts") {
-		t.Fatalf("unexpected tampered release error: %v", err)
-	}
-	if got := agentRequests.Load(); got != 3 {
-		t.Fatalf("agent binary requests = %d, want 3", got)
+	r := newTestRunner(t, Config{ControllerURL: server.URL, StateDir: dir, UpdateRepo: manifest.Repo})
+	r.client = server.Client()
+	_, err = r.downloadAndInstallSignedReleaseOverTransport(context.Background(), manifest.Repo, manifest.Build, targets, ".oboard-update")
+	if err == nil {
+		t.Fatal("expected tampered release error")
 	}
 	assertFileContent(t, targets.Agent, []byte("old-agent"))
 	assertFileContent(t, targets.Core, []byte("old-core"))
@@ -352,7 +200,7 @@ func TestSignedReleaseRejectsMissingRealmAsset(t *testing.T) {
 	}
 	manifestJSON, _ := security.CanonicalReleaseManifest(manifest)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
+		switch strings.TrimPrefix(r.URL.Path, "/downloads") {
 		case "/release-manifest.json":
 			_, _ = w.Write(manifestJSON)
 		case "/release-manifest.json.sig":
@@ -370,7 +218,9 @@ func TestSignedReleaseRejectsMissingRealmAsset(t *testing.T) {
 	targets := signedReleaseTargets{Agent: filepath.Join(dir, "oboard-agent"), Core: filepath.Join(dir, "oboard-sb"), Realm: filepath.Join(dir, "oboard-realm")}
 	_ = os.WriteFile(targets.Agent, []byte("old-agent"), 0o755)
 	_ = os.WriteFile(targets.Core, []byte("old-core"), 0o755)
-	_, err = New(Config{StateDir: dir, UpdateRepo: manifest.Repo}).downloadAndInstallSignedRelease(context.Background(), server.Client(), server.URL, manifest.Repo, manifest.Build, targets, ".oboard-update")
+	r := newTestRunner(t, Config{ControllerURL: server.URL, StateDir: dir, UpdateRepo: manifest.Repo})
+	r.client = server.Client()
+	_, err = r.downloadAndInstallSignedReleaseOverTransport(context.Background(), manifest.Repo, manifest.Build, targets, ".oboard-update")
 	if err == nil || !strings.Contains(err.Error(), "oboard-realm-") {
 		t.Fatalf("unexpected missing realm error: %v", err)
 	}
@@ -638,43 +488,6 @@ func TestPreflightStagedCoreSkipsWhenBinaryCannotRun(t *testing.T) {
 	}
 	if state != corePreflightSkipped || note == "" {
 		t.Fatalf("preflight state = %q note = %q", state, note)
-	}
-}
-
-func TestDownloadReleaseAssetFallsBackToControllerWithSignedChecksum(t *testing.T) {
-	data := []byte("pinned-controller-binary")
-	expected := security.ReleaseManifestFile{SHA256: sha256Hex(data), Size: int64(len(data))}
-	for _, validFallback := range []bool{true, false} {
-		t.Run(fmt.Sprint(validFallback), func(t *testing.T) {
-			var fallbackRequests atomic.Int32
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/hidden/downloads/github/oboard-agent-linux-amd64" {
-					t.Errorf("unexpected path %s", r.URL.Path)
-				}
-				if r.URL.Query().Get("source") != "controller" {
-					http.Error(w, "GitHub resource unavailable", http.StatusNotFound)
-					return
-				}
-				fallbackRequests.Add(1)
-				if validFallback {
-					_, _ = w.Write(data)
-				} else {
-					_, _ = w.Write([]byte("wrong-version"))
-				}
-			}))
-			defer server.Close()
-			path := filepath.Join(t.TempDir(), "agent")
-			err := downloadReleaseAsset(context.Background(), server.Client(), server.URL+"/hidden/downloads/github/oboard-agent-linux-amd64", path, 1024, &expected)
-			if (err == nil) != validFallback {
-				t.Fatalf("fallback error = %v", err)
-			}
-			if fallbackRequests.Load() == 0 {
-				t.Fatal("did not retry Controller directly")
-			}
-			if validFallback {
-				assertFileContent(t, path, data)
-			}
-		})
 	}
 }
 

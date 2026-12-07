@@ -62,12 +62,6 @@ func (b *controllerAuthBackoff) remaining(now time.Time) time.Duration {
 	return b.until.Sub(now)
 }
 
-// arm starts or extends the pause. Prefer armWithResponse so Retry-After and
-// status-specific classes are applied.
-func (b *controllerAuthBackoff) arm(now time.Time) {
-	b.armWithResponse(now, http.StatusUnauthorized, nil)
-}
-
 func (b *controllerAuthBackoff) armWithStatus(now time.Time, status int) {
 	b.armWithResponse(now, status, nil)
 }

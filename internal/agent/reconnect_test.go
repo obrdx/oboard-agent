@@ -2,7 +2,6 @@ package agent
 
 import (
 	"errors"
-	"net/http"
 	"testing"
 	"time"
 )
@@ -55,9 +54,6 @@ func TestReconnectDelayClassifiesAuthVsNetwork(t *testing.T) {
 	}
 	if isAuthReconnectError(errors.New("dial tcp: connection refused")) {
 		t.Fatal("connection refused should use network jitter")
-	}
-	if websocketDialStatus(errors.New("401")) != http.StatusUnauthorized {
-		t.Fatal("expected 401 status")
 	}
 }
 

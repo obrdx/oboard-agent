@@ -248,10 +248,7 @@ type Runner struct {
 	coreClockPID int
 }
 
-const (
-	commandOutputLimit      = 64 << 10
-	controllerResponseLimit = 2 << 20
-)
+const commandOutputLimit = 64 << 10
 
 func coreSocketOrDefault(socket string) string {
 	if socket = strings.TrimSpace(socket); socket != "" {
@@ -1076,9 +1073,6 @@ func (r *Runner) Run(ctx context.Context) error {
 			var linkAuth *agentlink.AuthError
 			if errors.As(err, &linkAuth) {
 				r.controllerAuth.armAgentLink(time.Now())
-			} else {
-				_, _, status, _ := classifyControllerLinkError(err)
-				r.controllerAuth.armWithStatus(time.Now(), status)
 			}
 		} else if lived >= 60*time.Second {
 			// The same threshold the reconnect counter already treats as a
@@ -1812,8 +1806,6 @@ func (r *Runner) executeAgentTask(task model.AgentTask) (string, string) {
 			return "failed", jsonMap(result)
 		}
 		return "succeeded", jsonMap(result)
-	case model.AgentTaskTypeNetworkPing, model.AgentTaskTypeNetworkPingBatch, model.AgentTaskTypeNetworkTrace, model.AgentTaskTypeNetworkTCP, model.AgentTaskTypeNetworkDNS, model.AgentTaskTypeNetworkHTTP, model.AgentTaskTypeGoogleRegion, model.AgentTaskTypeLANRequest:
-		return r.executeNetworkDiagnosticTask(task)
 	case model.AgentTaskTypeDiagnoseNetwork:
 		result := r.runNetworkDiagnostics(task.PayloadJSON)
 		return "succeeded", jsonMap(result)
@@ -1993,6 +1985,9 @@ func (r *Runner) executeAgentTask(task model.AgentTask) (string, string) {
 		}
 		return "succeeded", string(raw)
 	default:
+		if isNetworkDiagnosticTask(task.Type) {
+			return r.executeNetworkDiagnosticTask(task)
+		}
 		return "failed", jsonResult("unknown task type")
 	}
 }
@@ -3000,10 +2995,6 @@ func (r *Runner) applyCoreConfigTask(version int64, payload model.ApplyCoreConfi
 		return result, fmt.Errorf("cleanup managed assets: %w", err)
 	}
 	return result, nil
-}
-
-func (r *Runner) applyCoreConfigUnlocked(version int64, config string, forceRestart bool) (map[string]any, error) {
-	return r.applyCoreConfigWithSSH(version, config, forceRestart, nil)
 }
 
 func (r *Runner) applyCoreConfigWithSSH(version int64, config string, forceRestart bool, plan *model.SSHInboundPlan) (out map[string]any, applyErr error) {
@@ -4181,11 +4172,6 @@ func parsePublicIP(value, family string) string {
 		return ""
 	}
 	return addr.String()
-}
-
-func singBoxVersion(binary string, timeout time.Duration) string {
-	version, _ := singBoxIdentity(binary, timeout)
-	return version
 }
 
 func singBoxIdentity(binary string, timeout time.Duration) (string, []string) {

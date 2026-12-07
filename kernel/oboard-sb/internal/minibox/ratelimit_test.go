@@ -22,7 +22,7 @@ func TestRateLimitTrackerWrapsKnownUser(t *testing.T) {
 	if !tracker.Enabled() {
 		t.Fatal("tracker should be enabled")
 	}
-	if limiter := tracker.LimiterForUser("alice"); limiter == nil || limiter.Limit() != 2_500_000 {
+	if limiter := tracker.stateForKey("user:alice").currentReadLimiter(); limiter == nil || limiter.Limit() != 2_500_000 {
 		t.Fatalf("unexpected limiter: %#v", limiter)
 	}
 	client, server := net.Pipe()
@@ -39,7 +39,7 @@ func TestRateLimitTrackerWrapsKnownUser(t *testing.T) {
 }
 
 func TestRuntimeLimitersAreDirectional(t *testing.T) {
-	state := newRuntimeState("user:alice", "alice", "", RuntimeUserLimit{SpeedLimitMbps: 20})
+	state := newRuntimeStateWithClock("user:alice", "alice", "", RuntimeUserLimit{SpeedLimitMbps: 20}, time.Now)
 	config := state.currentConfig()
 	if config.readLimiter == nil || config.writeLimiter == nil {
 		t.Fatal("both directional limiters should be configured")
@@ -53,7 +53,7 @@ func TestRuntimeLimitersAreDirectional(t *testing.T) {
 }
 
 func TestRuntimePolicyMigrationPreservesUnreportedCounters(t *testing.T) {
-	state := newRuntimeState("user:alice", "alice", "", RuntimeUserLimit{UserID: 7, Billable: true, PeriodKey: "old"})
+	state := newRuntimeStateWithClock("user:alice", "alice", "", RuntimeUserLimit{UserID: 7, Billable: true, PeriodKey: "old"}, time.Now)
 	state.addTraffic(9, 4)
 	state.updatePolicy(RuntimeUserLimit{UserID: 7, Billable: true, PeriodKey: "new", PreviousPeriodKey: "old"})
 	item, ok := state.snapshot()
@@ -154,7 +154,7 @@ func TestTrackedConnWriteHonorsCanceledRateLimitWait(t *testing.T) {
 	defer server.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	state := newRuntimeState("user:alice", "alice", "", RuntimeUserLimit{})
+	state := newRuntimeStateWithClock("user:alice", "alice", "", RuntimeUserLimit{}, time.Now)
 	state.config.Store(&runtimeConfig{writeLimiter: rate.NewLimiter(1, 1), counters: &runtimeCounters{}})
 	wrapped := &trackedConn{ExtendedConn: bufio.NewExtendedConn(client), ctx: ctx, state: state, admitted: true}
 	readDone := make(chan struct{})
@@ -186,10 +186,10 @@ func TestUpdatePoliciesRefreshesExistingLimitersAndPreservesIdentity(t *testing.
 	})
 	userState := tracker.stateForKey("user:alice")
 	inboundState := tracker.stateForKey("inbound:in-7")
-	if limiter := userState.currentLimiter(); limiter == nil || limiter.Limit() != 2_500_000 {
+	if limiter := userState.currentReadLimiter(); limiter == nil || limiter.Limit() != 2_500_000 {
 		t.Fatalf("user limiter = %#v, want 20 Mbps", limiter)
 	}
-	if limiter := inboundState.currentLimiter(); limiter == nil || limiter.Limit() != 2_500_000 {
+	if limiter := inboundState.currentReadLimiter(); limiter == nil || limiter.Limit() != 2_500_000 {
 		t.Fatalf("inbound limiter = %#v, want 20 Mbps", limiter)
 	}
 	updated := inboundState.loadedPolicy()
@@ -200,7 +200,7 @@ func TestUpdatePoliciesRefreshesExistingLimitersAndPreservesIdentity(t *testing.
 	tracker.UpdatePolicies(map[string]RuntimeUserLimit{
 		"user:7": {UserID: 7, Billable: true, TrafficLimitBytes: 120},
 	})
-	if userState.currentLimiter() != nil || inboundState.currentLimiter() != nil {
+	if userState.currentReadLimiter() != nil || inboundState.currentReadLimiter() != nil {
 		t.Fatal("removed speed limit should remove both runtime limiters")
 	}
 }
@@ -337,7 +337,7 @@ func TestZeroLeaseIsEnforcedBelowGlobalQuota(t *testing.T) {
 }
 
 func TestCounterEpochSurvivesPolicyRefreshAndChangesOnReset(t *testing.T) {
-	state := newRuntimeState("user:alice", "alice", "", RuntimeUserLimit{UserID: 7, Billable: true, PeriodKey: "2026-08"})
+	state := newRuntimeStateWithClock("user:alice", "alice", "", RuntimeUserLimit{UserID: 7, Billable: true, PeriodKey: "2026-08"}, time.Now)
 	state.addTraffic(8, 2)
 	first, ok := state.snapshot()
 	if !ok || first.CounterEpoch == "" {
@@ -361,7 +361,7 @@ func TestCounterEpochSurvivesPolicyRefreshAndChangesOnReset(t *testing.T) {
 }
 
 func TestStaleEpochAcknowledgementIsIgnored(t *testing.T) {
-	state := newRuntimeState("user:alice", "alice", "", RuntimeUserLimit{UserID: 7, Billable: true, PeriodKey: "2026-08", TrafficLimitBytes: 10})
+	state := newRuntimeStateWithClock("user:alice", "alice", "", RuntimeUserLimit{UserID: 7, Billable: true, PeriodKey: "2026-08", TrafficLimitBytes: 10}, time.Now)
 	state.addTraffic(6, 0)
 	first, _ := state.snapshot()
 	state.updatePolicy(RuntimeUserLimit{UserID: 7, Billable: true, PeriodKey: "2026-09", TrafficLimitBytes: 10})
@@ -523,7 +523,7 @@ func TestConcurrentTrafficPolicyUpdatesAndSnapshots(t *testing.T) {
 }
 
 func BenchmarkRuntimeStateAddTraffic(b *testing.B) {
-	state := newRuntimeState("user:alice", "alice", "", RuntimeUserLimit{UserID: 7, Billable: true})
+	state := newRuntimeStateWithClock("user:alice", "alice", "", RuntimeUserLimit{UserID: 7, Billable: true}, time.Now)
 	b.ReportAllocs()
 	b.RunParallel(func(pb *testing.PB) {
 		for pb.Next() {
@@ -533,7 +533,7 @@ func BenchmarkRuntimeStateAddTraffic(b *testing.B) {
 }
 
 func BenchmarkRuntimeStateQuotaCheck(b *testing.B) {
-	state := newRuntimeState("user:alice", "alice", "", RuntimeUserLimit{UserID: 7, Billable: true, TrafficLimitBytes: 1 << 40})
+	state := newRuntimeStateWithClock("user:alice", "alice", "", RuntimeUserLimit{UserID: 7, Billable: true, TrafficLimitBytes: 1 << 40}, time.Now)
 	b.ReportAllocs()
 	for b.Loop() {
 		_ = state.denied()

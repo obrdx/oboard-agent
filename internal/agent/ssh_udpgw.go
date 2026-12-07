@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/netip"
 	"strings"
 	"sync"
@@ -252,15 +251,6 @@ func (a *badVPNAssociation) close() {
 		_ = a.conn.Close()
 		a.auditSession.finish()
 	})
-}
-
-func dialBadVPNPacketConn(ctx context.Context, destination netip.AddrPort) (badVPNPacketConn, error) {
-	network := "udp4"
-	if destination.Addr().Is6() {
-		network = "udp6"
-	}
-	dialer := net.Dialer{Timeout: 10 * time.Second}
-	return dialer.DialContext(ctx, network, destination.String())
 }
 
 func readBadVPNFrame(reader io.Reader) (badVPNFrame, error) {

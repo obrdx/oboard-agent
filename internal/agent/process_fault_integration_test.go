@@ -55,7 +55,7 @@ func TestProcessFaultHelper(t *testing.T) {
 		return nil
 	}
 	if mode == "before-version" {
-		result, err := r.applyCoreConfigUnlocked(request.Version, request.Config, false)
+		result, err := r.applyCoreConfigWithSSH(request.Version, request.Config, false, nil)
 		if err != nil || result["runtime_verified"] != true {
 			t.Fatalf("apply before version barrier failed: %v", err)
 		}

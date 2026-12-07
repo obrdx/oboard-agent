@@ -36,7 +36,7 @@ func TestConnectionAuditDoesNotAllocateUntilEnabled(t *testing.T) {
 		t.Fatal("enabled audit did not record a connection")
 	}
 	tracker.recordConnectionEnd(key)
-	items := tracker.DrainConnectionAudits()
+	items := tracker.DrainConnectionAuditSnapshot().Items
 	if len(items) != 1 || items[0].UserID != 7 || items[0].SourceIP != "198.51.100.10" {
 		t.Fatalf("unexpected audit drain: %#v", items)
 	}
@@ -74,7 +74,7 @@ func TestFamilySelectorKeepsRoutingMetadataWithoutAuditOutbound(t *testing.T) {
 		t.Fatal("family selector audit did not start")
 	}
 	tracker.recordConnectionEnd(key)
-	items := tracker.DrainConnectionAudits()
+	items := tracker.DrainConnectionAuditSnapshot().Items
 	if len(items) != 1 || items[0].SourceIP != "198.51.100.10" {
 		t.Fatalf("family selector audit attribution = %#v", items)
 	}
@@ -101,7 +101,7 @@ func TestConnectionAuditAggregatesDestinationsBySource(t *testing.T) {
 	if first == nil || second == nil || first == second {
 		t.Fatalf("expected two connection handles, got %v and %v", first, second)
 	}
-	items := tracker.DrainConnectionAudits()
+	items := tracker.DrainConnectionAuditSnapshot().Items
 	if len(items) != 1 {
 		t.Fatalf("drain items = %d, want 1: %#v", len(items), items)
 	}
@@ -141,7 +141,7 @@ func TestConnectionAuditPeakIsScopedToDevice(t *testing.T) {
 	first := tracker.recordConnectionStart(tracker.states["user:alice-a"], metadata, nil, "tcp")
 	metadata.Source = M.Socksaddr{Addr: netip.MustParseAddr("198.51.100.11"), Port: 51001}
 	second := tracker.recordConnectionStart(tracker.states["user:alice-b"], metadata, nil, "tcp")
-	items := tracker.DrainConnectionAudits()
+	items := tracker.DrainConnectionAuditSnapshot().Items
 	if len(items) != 2 {
 		t.Fatalf("drain items = %d, want 2: %#v", len(items), items)
 	}
@@ -176,7 +176,7 @@ func TestConnectionAuditOldCloseDoesNotAffectReenabledGeneration(t *testing.T) {
 	}
 	tracker.recordConnectionEnd(oldKey)
 
-	items := tracker.DrainConnectionAudits()
+	items := tracker.DrainConnectionAuditSnapshot().Items
 	if len(items) != 1 || items[0].ActiveAtEnd != 1 {
 		t.Fatalf("old close affected re-enabled audit state: %#v", items)
 	}

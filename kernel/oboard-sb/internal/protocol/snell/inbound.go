@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -45,11 +44,8 @@ type Inbound struct {
 	logger     logger.ContextLogger
 	listener   *listener.Listener
 	service    snellprotocol.Service
-	usersMu    sync.RWMutex
-	users      []User
 	pskUpdater interface{ UpdatePSKs([]multipsk.User) error }
 	version    int
-	gate       runtimeuser.AdmissionGate
 	ctx        context.Context
 	lastError  atomic.Int64
 	lastBudget atomic.Int64
@@ -61,10 +57,8 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		Adapter: inbound.NewAdapter(C.TypeSnell, tag),
 		router:  uot.NewRouter(router, logger),
 		logger:  logger,
-		users:   options.Users,
 		version: options.Version,
 		ctx:     ctx,
-		gate:    service.FromContext[runtimeuser.AdmissionGate](ctx),
 	}
 	if options.AuthMode != "multi_psk" {
 		return nil, fmt.Errorf("snell inbound requires multi_psk")
@@ -134,12 +128,6 @@ func (h *Inbound) UpdateRuntimeUsers(users []runtimeuser.Spec) error {
 		if err := h.pskUpdater.UpdatePSKs(converted); err != nil {
 			return err
 		}
-		h.usersMu.Lock()
-		h.users = make([]User, 0, len(converted))
-		for _, u := range converted {
-			h.users = append(h.users, User{Name: u.Name, PSK: string(u.PSK)})
-		}
-		h.usersMu.Unlock()
 		return nil
 	}
 

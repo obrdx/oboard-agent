@@ -67,15 +67,9 @@ func shellExecutable(path string) bool {
 	return info.Mode().Perm()&0o111 != 0
 }
 
-func LoginShellArgs(shell string, mode Mode) []string {
+func LoginShellArgs(_ string, mode Mode) []string {
 	if mode != ModeLogin {
 		return nil
 	}
-	base := strings.ToLower(filepath.Base(strings.TrimSpace(shell)))
-	switch base {
-	case "bash", "sh", "dash", "ash", "zsh", "ksh", "mksh", "fish":
-		return []string{"-l"}
-	default:
-		return []string{"-l"}
-	}
+	return []string{"-l"}
 }
