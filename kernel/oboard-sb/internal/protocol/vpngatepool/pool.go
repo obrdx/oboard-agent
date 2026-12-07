@@ -24,6 +24,7 @@ import (
 	"github.com/sagernet/sing-box/log"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/ntp"
 )
 
 // ErrNoHealthyMember is returned when the pool cannot carry traffic. The
@@ -114,9 +115,11 @@ type Pool struct {
 	changed  chan struct{}
 	wake     chan struct{}
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	closed sync.Once
+	ctx       context.Context
+	cancel    context.CancelFunc
+	now       func() time.Time
+	startOnce sync.Once
+	closed    sync.Once
 }
 
 var _ adapter.Outbound = (*Pool)(nil)
@@ -136,14 +139,23 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger
 	connect := func(ctx context.Context, spec openvpn.Spec) (session, error) {
 		return openvpn.Connect(ctx, underlay, spec, logger)
 	}
-	pool := newPool(tag, options, logger, connect)
-	register(pool)
-	return pool, nil
+	return newPoolWithContext(ctx, tag, options, logger, connect), nil
 }
 
 func newPool(tag string, options OutboundOptions, logger log.ContextLogger, connect connectFunc) *Pool {
-	ctx, cancel := context.WithCancel(context.Background())
-	pool := &Pool{
+	return newPoolWithContext(context.Background(), tag, options, logger, connect)
+}
+
+func newPoolWithContext(parent context.Context, tag string, options OutboundOptions, logger log.ContextLogger, connect connectFunc) *Pool {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(context.WithoutCancel(parent))
+	nowFn := ntp.TimeFuncFromContext(parent)
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return &Pool{
 		Adapter:        outbound.NewAdapter(Type, tag, []string{N.NetworkTCP, N.NetworkUDP}, nil),
 		logger:         logger,
 		connect:        connect,
@@ -154,10 +166,30 @@ func newPool(tag string, options OutboundOptions, logger log.ContextLogger, conn
 		wake:           make(chan struct{}, 1),
 		ctx:            ctx,
 		cancel:         cancel,
+		now:            nowFn,
 	}
-	go pool.maintain()
-	go pool.healthLoop()
-	return pool
+}
+
+func (p *Pool) startLoops() {
+	p.startOnce.Do(func() {
+		go p.maintain()
+		go p.healthLoop()
+	})
+}
+
+func (p *Pool) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if stage != adapter.StartStateStart {
+		return nil
+	}
+	if p.ctx.Err() != nil {
+		return net.ErrClosed
+	}
+	register(p)
+	p.startLoops()
+	if scope != nil {
+		scope.Add(p.Close)
+	}
+	return nil
 }
 
 // Close stops every session the pool owns.
@@ -207,11 +239,22 @@ func (p *Pool) DialContext(ctx context.Context, network string, destination M.So
 }
 
 func (p *Pool) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	_, sess, err := p.activeSession(ctx)
-	if err != nil {
-		return nil, err
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		id, sess, err := p.activeSession(ctx)
+		if err != nil {
+			return nil, err
+		}
+		conn, err := sess.ListenPacket(ctx, destination)
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+		if !p.recordDialFailure(id, sess, err) {
+			return nil, err
+		}
 	}
-	return sess.ListenPacket(ctx, destination)
+	return nil, lastErr
 }
 
 // activeSession returns the session new connections should use. The current

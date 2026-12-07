@@ -464,3 +464,84 @@ func TestRuntimeUsersOProtoInstallValidateAndRestore(t *testing.T) {
 		t.Fatalf("restored status mismatch: %+v", restarted.Status())
 	}
 }
+
+func TestNormalizeOperationalConfigPreservesStaticRateLimitsWhenRuntimeInboundEmpty(t *testing.T) {
+	raw := []byte(`{
+		"inbounds": [
+			{"tag":"in-vless","type":"vless","users":[]},
+			{"tag":"in-static","type":"anytls","users":[{"name":"bob","password":"secret"}]}
+		],
+		"outbounds": [{"tag":"direct","type":"direct"},{"tag":"userselector-in-vless","type":"user-selector"}],
+		"_oboard": {
+			"runtime_users": {"inbounds":["in-vless"]},
+			"rate_limits": {"users":{"bob":{"user_id":8,"authorization_key":"k-bob","billable":true}}}
+		}
+	}`)
+	normalized, err := NormalizeOperationalConfig(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var object map[string]any
+	if err := json.Unmarshal(normalized, &object); err != nil {
+		t.Fatal(err)
+	}
+	metadata := object["_oboard"].(map[string]any)
+	limits := metadata["rate_limits"].(map[string]any)
+	users := limits["users"].(map[string]any)
+	if _, ok := users["bob"]; !ok {
+		t.Fatalf("static inbound user rate_limits entry was dropped when runtime inbound had zero inline users: %s", normalized)
+	}
+}
+
+func TestRuntimeUsersPreValidatesVLESSHysteria2AndShadowsocks2022(t *testing.T) {
+	raw, err := json.Marshal(map[string]any{
+		"inbounds": []map[string]any{
+			{"tag": "in-vless", "type": "vless", "listen": "127.0.0.1", "listen_port": 0, "users": []any{}},
+			{"tag": "in-ss", "type": "shadowsocks", "listen": "127.0.0.1", "listen_port": 0, "method": "2022-blake3-aes-128-gcm", "password": "AAAAAAAAAAAAAAAAAAAAAA==", "managed": true},
+		},
+		"outbounds": []map[string]any{{"type": "direct", "tag": "direct"}},
+		"_oboard":   map[string]any{"runtime_users": map[string]any{"inbounds": []string{"in-vless", "in-ss"}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfgPath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	opts, metadata, err := LoadConfig(cfgPath, nil, HY2Tuning{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := Context(context.Background())
+	b, err := box.New(box.Options{Context: ctx, Options: opts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = b.Close() })
+	tracker := AttachRuntimeTrackers(ctx, metadata)
+	if err := b.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ru := NewRuntimeUsers(filepath.Join(t.TempDir(), "kernel-users.json"), nil, b, tracker, []string{"in-vless", "in-ss"})
+
+	// VLESS entry with Password instead of UUID must fail pre-validation before any inbound mutates.
+	badVLESS := testUserEntry("in-vless", "alice", "k-a")
+	badVLESS.Credential = UserCredential{Password: "wrong-field"}
+	d1, _ := UsersDigest(1, []string{"in-vless", "in-ss"}, []UserInstallEntry{badVLESS})
+	if _, err := ru.Install(UserInstallRequest{Scope: []string{"in-vless", "in-ss"}, UsersRevision: 1, UsersDigest: d1, Mode: "full", Entries: []UserInstallEntry{badVLESS}}); !errors.Is(err, ErrUserInstallIllegal) {
+		t.Fatalf("expected ErrUserInstallIllegal for bad VLESS credential, got %v", err)
+	}
+
+	// Shadowsocks 2022 entry with invalid base64 password alongside valid VLESS must fail pre-validation before VLESS mutates.
+	goodVLESS := testUserEntry("in-vless", "alice", "k-a")
+	badSS := testUserEntry("in-ss", "bob", "k-b")
+	badSS.Credential = UserCredential{Password: "not-valid-base64!!!"}
+	d2, _ := UsersDigest(2, []string{"in-vless", "in-ss"}, []UserInstallEntry{goodVLESS, badSS})
+	if _, err := ru.Install(UserInstallRequest{Scope: []string{"in-vless", "in-ss"}, UsersRevision: 2, UsersDigest: d2, Mode: "full", Entries: []UserInstallEntry{goodVLESS, badSS}}); !errors.Is(err, ErrUserInstallIllegal) {
+		t.Fatalf("expected ErrUserInstallIllegal for bad SS 2022 password, got %v", err)
+	}
+	if tracker.stateForKey("user:alice") != nil {
+		t.Fatal("failed install mutated tracker for valid sibling inbound")
+	}
+}

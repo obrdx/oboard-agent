@@ -81,15 +81,20 @@ func (l *Lease) Validate() error {
 		return errors.New("invalid offline authorization")
 	}
 	for key, raw := range l.OfflineGrants {
-		if _, ok := l.Grants[key]; !ok {
+		grantRaw, ok := l.Grants[key]
+		if !ok {
 			return errors.New("offline grant without authorization")
 		}
-		if raw != "" {
-			end, err := time.Parse(time.RFC3339Nano, raw)
-			grantEnd, _ := time.Parse(time.RFC3339Nano, l.Grants[key])
-			if err != nil || end.Before(grantEnd) {
+		grantEnd, _ := time.Parse(time.RFC3339Nano, grantRaw)
+		if raw == "" {
+			if grantEnd.Before(expires) {
 				return errors.New("invalid offline grant deadline")
 			}
+			continue
+		}
+		end, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil || end.Before(grantEnd) || (grantEnd.Before(expires) && end.After(grantEnd)) {
+			return errors.New("invalid offline grant deadline")
 		}
 	}
 	for _, key := range l.Denied {
@@ -121,11 +126,15 @@ func (l *Lease) offlineAllows(key string, now time.Time) bool {
 	if l == nil || !l.ContinueWhenDisconnected {
 		return false
 	}
-	issued, _, err := l.window()
+	issued, expires, err := l.window()
 	if err != nil || now.Before(issued) {
 		return false
 	}
-	if _, ok := l.Grants[key]; !ok {
+	grantRaw, ok := l.Grants[key]
+	if !ok {
+		return false
+	}
+	if grantEnd, err := time.Parse(time.RFC3339Nano, grantRaw); err != nil || (grantEnd.Before(expires) && !now.Before(grantEnd)) {
 		return false
 	}
 	raw, ok := l.OfflineGrants[key]
@@ -208,7 +217,8 @@ func (c *compiledAuthState) offlineAllows(key string, now time.Time) bool {
 	if !c.continueWhenDisconnected || now.Before(c.issued) {
 		return false
 	}
-	if _, ok := c.grants[key]; !ok {
+	grantEnd, ok := c.grants[key]
+	if !ok || (grantEnd.Before(c.expires) && !now.Before(grantEnd)) {
 		return false
 	}
 	og, ok := c.offlineGrants[key]
@@ -229,7 +239,8 @@ type Store struct {
 	disconnected bool
 	loaded       bool
 	deniedOnDisk bool
-	err          error
+	loadErr      error
+	writeErr     error
 	lease        *Lease
 	denied       map[string]deniedEntry
 	compiled     atomic.Pointer[compiledAuthState]
@@ -239,9 +250,17 @@ type Store struct {
 	onChange func()
 }
 
+func (s *Store) currentErrLocked() error {
+	if s.loadErr != nil {
+		return s.loadErr
+	}
+	return s.writeErr
+}
+
 func (s *Store) publishCompiledLocked() {
+	hasErr := s.loadErr != nil || s.writeErr != nil
 	state := &compiledAuthState{
-		hasErr:       s.err != nil,
+		hasErr:       hasErr,
 		disconnected: s.disconnected,
 	}
 	if len(s.denied) > 0 {
@@ -250,7 +269,7 @@ func (s *Store) publishCompiledLocked() {
 			state.denied[k] = struct{}{}
 		}
 	}
-	if s.err == nil && s.lease != nil {
+	if !hasErr && s.lease != nil {
 		if issued, expires, err := s.lease.window(); err == nil {
 			state.hasLease = true
 			state.issued = issued
@@ -363,16 +382,16 @@ func (s *Store) load() {
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 	case err != nil:
-		s.err = err
+		s.loadErr = err
 		return
 	default:
 		var l Lease
 		if err := json.Unmarshal(data, &l); err != nil {
-			s.err = err
+			s.loadErr = err
 			return
 		}
 		if err := l.Validate(); err != nil {
-			s.err = err
+			s.loadErr = err
 			return
 		}
 		s.lease = clone(&l)
@@ -382,16 +401,16 @@ func (s *Store) load() {
 		return
 	}
 	if err != nil {
-		s.err = err
+		s.loadErr = err
 		return
 	}
 	denied := map[string]deniedEntry{}
 	if err := json.Unmarshal(deniedData, &denied); err != nil {
-		s.err = err
+		s.loadErr = err
 		return
 	}
 	if len(denied) > maxDeniedKeys {
-		s.err = errors.New("authorization deny watermark exceeds bounds")
+		s.loadErr = errors.New("authorization deny watermark exceeds bounds")
 		return
 	}
 	s.denied = denied
@@ -402,7 +421,7 @@ func (s *Store) Snapshot() (*Lease, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.load()
-	return clone(s.lease), s.err
+	return clone(s.lease), s.currentErrLocked()
 }
 
 // Status returns the installed identity without any grant content.
@@ -502,6 +521,10 @@ func (s *Store) DeniedKeys() []string {
 // different content. The caller must not treat it as a benign replay.
 var ErrConflict = errors.New("authorization snapshot identity reused with different content")
 
+// ErrDenyCapacityExceeded is returned when an emergency denial cannot be stored
+// because the deny watermark has reached maxDeniedKeys even after pruning.
+var ErrDenyCapacityExceeded = errors.New("authorization deny watermark capacity exceeded")
+
 // UpdateResult tells the caller what an Update did.
 type UpdateResult struct {
 	Installed  bool
@@ -533,12 +556,38 @@ func (s *Store) UpdateWithResult(incoming *Lease) (UpdateResult, error) {
 	return result, err
 }
 
+func cloneDenied(src map[string]deniedEntry) map[string]deniedEntry {
+	out := make(map[string]deniedEntry, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func pruneRedundantDenied(denied map[string]deniedEntry, minRevision int64, now time.Time) bool {
+	if minRevision <= 0 {
+		return false
+	}
+	pruned := false
+	for key, entry := range denied {
+		at, err := time.Parse(time.RFC3339Nano, entry.At)
+		if err == nil && entry.Revision < minRevision && now.Sub(at) > MaxLifetime {
+			delete(denied, key)
+			pruned = true
+		}
+	}
+	return pruned
+}
+
 func (s *Store) updateLocked(incoming *Lease) (UpdateResult, func(), error) {
 	s.load()
-	if s.err != nil {
-		return UpdateResult{}, nil, fmt.Errorf("authorization state unreadable: %w", s.err)
+	if s.loadErr != nil {
+		return UpdateResult{}, nil, fmt.Errorf("authorization state unreadable: %w", s.loadErr)
 	}
 	if incoming == nil {
+		if s.writeErr != nil {
+			return UpdateResult{}, nil, fmt.Errorf("authorization state unreadable: %w", s.writeErr)
+		}
 		return UpdateResult{Unchanged: true}, nil, nil
 	}
 	if err := incoming.Validate(); err != nil {
@@ -553,7 +602,7 @@ func (s *Store) updateLocked(incoming *Lease) (UpdateResult, func(), error) {
 			if !reflect.DeepEqual(candidate.Grants, s.lease.Grants) || candidate.Digest != s.lease.Digest || candidate.ContinueWhenDisconnected != s.lease.ContinueWhenDisconnected || !reflect.DeepEqual(candidate.OfflineGrants, s.lease.OfflineGrants) {
 				return UpdateResult{}, nil, ErrConflict
 			}
-			if len(candidate.Denied) == 0 && !s.hasLiftableDenialLocked(candidate) {
+			if s.writeErr == nil && len(candidate.Denied) == 0 && !s.hasLiftableDenialLocked(candidate) {
 				return UpdateResult{Unchanged: true}, nil, nil
 			}
 		case orderConflict:
@@ -569,7 +618,24 @@ func (s *Store) updateLocked(incoming *Lease) (UpdateResult, func(), error) {
 			}
 		}
 	}
+	nextDenied := cloneDenied(s.denied)
 	deniedChanged := false
+	// Lift superseded and expired denials before inserting new ones so space is
+	// reclaimed first if the watermark is near maxDeniedKeys.
+	for key, entry := range nextDenied {
+		if _, granted := candidate.Grants[key]; granted {
+			if entry.Revision < candidate.Revision {
+				delete(nextDenied, key)
+				deniedChanged = true
+			}
+			continue
+		}
+		at, err := time.Parse(time.RFC3339Nano, entry.At)
+		if err == nil && entry.Revision < candidate.Revision && now.Sub(at) > MaxLifetime {
+			delete(nextDenied, key)
+			deniedChanged = true
+		}
+	}
 	for _, key := range candidate.Denied {
 		if _, granted := candidate.Grants[key]; granted {
 			// A key both granted and denied in one snapshot is a Controller
@@ -577,55 +643,52 @@ func (s *Store) updateLocked(incoming *Lease) (UpdateResult, func(), error) {
 			delete(candidate.Grants, key)
 			delete(candidate.OfflineGrants, key)
 		}
-		if len(s.denied) < maxDeniedKeys {
-			s.denied[key] = deniedEntry{Revision: candidate.Revision, At: now.Format(time.RFC3339Nano)}
-			deniedChanged = true
+		if _, exists := nextDenied[key]; !exists && len(nextDenied) >= maxDeniedKeys {
+			return UpdateResult{}, nil, ErrDenyCapacityExceeded
 		}
+		nextDenied[key] = deniedEntry{Revision: candidate.Revision, At: now.Format(time.RFC3339Nano)}
+		deniedChanged = true
 		revoked[key] = struct{}{}
 	}
-	// A strictly newer snapshot that grants a denied key again supersedes the
-	// denial: every lease that could replay the older grant set is ordered
-	// below it and is refused. Denials older than the maximum lifetime and
-	// below the installed revision are redundant: no lease that could grant
-	// them can still exist.
-	for key, entry := range s.denied {
-		if _, granted := candidate.Grants[key]; granted {
-			if entry.Revision < candidate.Revision {
-				delete(s.denied, key)
-				deniedChanged = true
-			}
-			continue
-		}
-		at, err := time.Parse(time.RFC3339Nano, entry.At)
-		if err == nil && entry.Revision < candidate.Revision && now.Sub(at) > MaxLifetime {
-			delete(s.denied, key)
-			deniedChanged = true
-		}
-	}
 	if s.path != "" {
-		data, err := json.Marshal(candidate)
-		if err != nil {
-			return UpdateResult{}, nil, err
-		}
-		if err := s.writeState(s.path, data); err != nil {
-			s.err = err
-			s.publishCompiledLocked()
-			return UpdateResult{}, nil, err
-		}
-		if deniedChanged || (len(s.denied) > 0 && !s.deniedOnDisk) {
-			deniedData, err := json.Marshal(s.denied)
+		// Persist denials before the lease so a crash between the two writes
+		// can only lose grants, never a denial.
+		if deniedChanged || (len(nextDenied) > 0 && !s.deniedOnDisk) {
+			deniedData, err := json.Marshal(nextDenied)
 			if err != nil {
 				return UpdateResult{}, nil, err
 			}
 			if err := s.writeState(s.deniedPath(), deniedData); err != nil {
-				s.err = err
+				for _, key := range candidate.Denied {
+					if _, exists := s.denied[key]; exists || len(s.denied) < maxDeniedKeys {
+						s.denied[key] = deniedEntry{Revision: candidate.Revision, At: now.Format(time.RFC3339Nano)}
+					}
+				}
+				s.deniedOnDisk = false
+				s.writeErr = err
 				s.publishCompiledLocked()
 				return UpdateResult{}, nil, err
 			}
 			s.deniedOnDisk = true
 		}
+		data, err := json.Marshal(candidate)
+		if err != nil {
+			return UpdateResult{}, nil, err
+		}
+		if err := s.writeState(s.path, data); err != nil {
+			for _, key := range candidate.Denied {
+				if _, exists := s.denied[key]; exists || len(s.denied) < maxDeniedKeys {
+					s.denied[key] = deniedEntry{Revision: candidate.Revision, At: now.Format(time.RFC3339Nano)}
+				}
+			}
+			s.writeErr = err
+			s.publishCompiledLocked()
+			return UpdateResult{}, nil, err
+		}
 	}
+	s.denied = nextDenied
 	s.lease = candidate
+	s.writeErr = nil
 	s.publishCompiledLocked()
 	out := UpdateResult{Installed: true}
 	for key := range revoked {
@@ -652,27 +715,39 @@ func (s *Store) hasLiftableDenialLocked(candidate *Lease) bool {
 func (s *Store) Deny(keys []string, revision int64) error {
 	s.mu.Lock()
 	s.load()
-	if s.err != nil {
+	if s.loadErr != nil {
 		s.mu.Unlock()
-		return fmt.Errorf("authorization state unreadable: %w", s.err)
+		return fmt.Errorf("authorization state unreadable: %w", s.loadErr)
 	}
-	now := s.now().UTC().Format(time.RFC3339Nano)
+	nowTime := s.now().UTC()
+	now := nowTime.Format(time.RFC3339Nano)
+	nextDenied := cloneDenied(s.denied)
 	changed := false
 	for _, key := range keys {
 		if key == "" || len(key) > 256 {
 			continue
 		}
-		if existing, ok := s.denied[key]; ok && existing.Revision >= revision {
+		if existing, ok := nextDenied[key]; ok && existing.Revision >= revision {
 			continue
 		}
-		if len(s.denied) >= maxDeniedKeys {
-			break
+		if _, exists := nextDenied[key]; !exists && len(nextDenied) >= maxDeniedKeys {
+			minRev := revision
+			if s.lease != nil && s.lease.Revision > minRev {
+				minRev = s.lease.Revision
+			}
+			if !pruneRedundantDenied(nextDenied, minRev, nowTime) || len(nextDenied) >= maxDeniedKeys {
+				s.mu.Unlock()
+				return ErrDenyCapacityExceeded
+			}
 		}
-		s.denied[key] = deniedEntry{Revision: revision, At: now}
+		nextDenied[key] = deniedEntry{Revision: revision, At: now}
 		changed = true
 	}
 	var hook func()
-	if changed {
+	if changed || (s.path != "" && (!s.deniedOnDisk || s.writeErr != nil)) {
+		// Record denials in memory immediately so revoked keys stay refused
+		// even if disk persistence fails transiently.
+		s.denied = nextDenied
 		if s.path != "" {
 			data, err := json.Marshal(s.denied)
 			if err != nil {
@@ -680,13 +755,15 @@ func (s *Store) Deny(keys []string, revision int64) error {
 				return err
 			}
 			if err := s.writeState(s.deniedPath(), data); err != nil {
-				s.err = err
+				s.deniedOnDisk = false
+				s.writeErr = err
 				s.publishCompiledLocked()
 				s.mu.Unlock()
 				return err
 			}
 			s.deniedOnDisk = true
 		}
+		s.writeErr = nil
 		s.publishCompiledLocked()
 		hook = s.onChange
 	}

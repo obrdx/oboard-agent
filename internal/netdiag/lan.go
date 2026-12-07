@@ -107,6 +107,9 @@ func validateLANPath(path string) error {
 	if err != nil {
 		return invalid("path is not valid percent-encoding")
 	}
+	if strings.ContainsAny(decoded, "\\\r\n\x00") {
+		return invalid("path must not contain control characters or backslashes")
+	}
 	for _, segment := range strings.Split(decoded, "/") {
 		if segment == ".." || segment == "." {
 			return invalid("path must not contain . or .. segments")

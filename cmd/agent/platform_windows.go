@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"log"
+	"strings"
 
 	"golang.org/x/sys/windows/svc"
 )
@@ -15,6 +16,9 @@ import (
 // returned function must run after the Agent has stopped; it reports the
 // service as stopped only then.
 func runUnderServiceManager(ctx context.Context, name string) (context.Context, func()) {
+	if strings.TrimSpace(name) == "" {
+		name = "oboard-agent"
+	}
 	isService, err := svc.IsWindowsService()
 	if err != nil || !isService {
 		return ctx, func() {}

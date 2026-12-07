@@ -194,6 +194,9 @@ func (c *Collector) RecordFastWithConns(cache *atomic.Pointer[BucketCache], id I
 			atomicAddSat(&cached.b.upload, upload)
 			atomicAddSat(&cached.b.download, download)
 			atomicMaxUint32(&cached.b.maxConns, activeConns)
+			if c.epoch.Load() != cached.epoch {
+				c.markDirtyIfRetained(at)
+			}
 			return
 		}
 	}
@@ -261,6 +264,17 @@ func (c *Collector) RecordFastWithConns(cache *atomic.Pointer[BucketCache], id I
 	atomicAddSat(&b.upload, upload)
 	atomicAddSat(&b.download, download)
 	atomicMaxUint32(&b.maxConns, activeConns)
+}
+
+func (c *Collector) markDirtyIfRetained(at int64) {
+	c.mu.Lock()
+	if c.enabled && c.delivery.boot != "" && at < c.delivery.next {
+		s := &c.slots[(at/60)%RetainedMinutes]
+		if s.buckets != nil && s.at == at {
+			s.dirty = true
+		}
+	}
+	c.mu.Unlock()
 }
 
 // Snapshot is non-destructive. Its caller must not sum repeated snapshots.

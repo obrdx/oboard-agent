@@ -274,6 +274,10 @@ func (c *mieruPacketConn) ReadPacket(buffer *buf.Buffer) (M.Socksaddr, error) {
 }
 
 func (c *mieruPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	if buffer == nil {
+		return nil
+	}
+	defer buffer.Release()
 	header := buf.NewSize(3 + M.MaxSocksaddrLength)
 	defer header.Release()
 	boxcommon.Must(header.WriteZeroN(3))
@@ -281,7 +285,7 @@ func (c *mieruPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksadd
 	if destination.Fqdn != "" {
 		address.FQDN = destination.Fqdn
 	} else {
-		address.IP = destination.Addr.AsSlice()
+		address.IP = destination.Addr.Unmap().AsSlice()
 	}
 	if err := address.WriteToSocks5(header); err != nil {
 		return err

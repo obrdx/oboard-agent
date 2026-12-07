@@ -515,10 +515,10 @@ func TestDNSGroupFailoverOnOneKernel(t *testing.T) {
 		t.Fatalf("restricted view connected to private answer %q", got)
 	}
 	primary.mu.Lock()
-	primary.answerA = net.IPv4(203, 0, 113, 10)
+	primary.answerA = net.IPv4(93, 184, 216, 34)
 	primary.mu.Unlock()
 	// A public answer cannot be observed through SOCKS without reaching
-	// 203.0.113.10, so prove acceptance through the running kernel's DNS
+	// 93.184.216.34, so prove acceptance through the running kernel's DNS
 	// router using the same guarded transport the route rule references.
 	guarded, ok := service.FromContext[adapter.DNSTransportManager](f.kernelCtx).Transport("ssh-public-remote")
 	if !ok {
@@ -530,7 +530,7 @@ func TestDNSGroupFailoverOnOneKernel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("public answer rejected by the guarded group: %v", err)
 	}
-	if len(answer.Answer) != 1 || answer.Answer[0].(*mDNS.A).A.String() != "203.0.113.10" {
+	if len(answer.Answer) != 1 || answer.Answer[0].(*mDNS.A).A.String() != "93.184.216.34" {
 		t.Fatalf("unexpected guarded answer: %v", answer)
 	}
 }

@@ -14,8 +14,8 @@ var userinfo = regexp.MustCompile("([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\\s]+:[^/@\\s
 
 func Text(value string) string {
 	value = privateKey.ReplaceAllString(value, "[private key redacted]")
-	value = field.ReplaceAllStringFunc(value, func(match string) string { return field.FindStringSubmatch(match)[1] + "[redacted]" })
 	value = bearer.ReplaceAllString(value, "Bearer [redacted]")
+	value = field.ReplaceAllStringFunc(value, func(match string) string { return field.FindStringSubmatch(match)[1] + "[redacted]" })
 	return userinfo.ReplaceAllStringFunc(value, func(match string) string { return userinfo.FindStringSubmatch(match)[1] + "[redacted]@" })
 }
 

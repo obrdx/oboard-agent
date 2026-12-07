@@ -55,7 +55,7 @@ type DatagramFlow struct {
 	readDeadline, writeDeadline pipe.Deadline
 	lastActive                  atomic.Int64
 	limit                       atomic.Uint32
-	allowStreamFallback         bool
+	allowStreamFallback         atomic.Bool
 	ready                       atomic.Bool
 	closeOnce, reportOnce       sync.Once
 	reportErr                   error
@@ -70,8 +70,9 @@ func newDatagramFlow(conn *quic.Conn, id uint32, target string, packetAddr bool,
 		conn: conn, id: id, target: packetAddress(target), packetAddr: packetAddr, packetAllow: packetAllow,
 		receive: make(chan queuedDatagram, 64), done: make(chan struct{}),
 		openResult: make(chan error, 1), readDeadline: pipe.MakeDeadline(), writeDeadline: pipe.MakeDeadline(),
-		allowStreamFallback: allowFallback, send: send, sendFallback: sendFallback, remove: remove, server: server,
+		send: send, sendFallback: sendFallback, remove: remove, server: server,
 	}
+	f.allowStreamFallback.Store(allowFallback)
 	f.lastActive.Store(time.Now().UnixNano())
 	f.limit.Store(quicDatagramPayload)
 	return f
@@ -102,7 +103,7 @@ func (f *DatagramFlow) ReadFrom(p []byte) (int, net.Addr, error) {
 			if time.Since(packet.queued) > 250*time.Millisecond {
 				continue
 			}
-			if !f.allowStreamFallback && len(packet.body) > int(f.limit.Load()) {
+			if !f.allowStreamFallback.Load() && len(packet.body) > int(f.limit.Load()) {
 				continue
 			}
 			if f.packetAddr {
@@ -160,7 +161,7 @@ func (f *DatagramFlow) WriteTo(p []byte, addr net.Addr) (int, error) {
 	}
 	limit := int(f.limit.Load())
 	if len(wire) > limit {
-		if f.allowStreamFallback && f.sendFallback != nil {
+		if f.allowStreamFallback.Load() && f.sendFallback != nil {
 			if err := f.sendFallback(frame{datagramFrame, f.id, wire}); err != nil {
 				return 0, err
 			}
@@ -183,7 +184,7 @@ func (f *DatagramFlow) WriteTo(p []byte, addr net.Addr) (int, error) {
 			}
 			// Seamlessly carry oversized packets (such as 1200-byte inner QUIC Initials before PMTUD)
 			// over the dedicated unidirectional fallback stream without blocking control frames.
-			if f.allowStreamFallback && f.sendFallback != nil {
+			if f.allowStreamFallback.Load() && f.sendFallback != nil {
 				if fbErr := f.sendFallback(frame{datagramFrame, f.id, wire}); fbErr != nil {
 					return 0, fbErr
 				}
@@ -207,7 +208,7 @@ func (f *DatagramFlow) ReadPackets(max int, alloc func(int) *buf.Buffer) ([]*buf
 		if time.Since(packet.queued) > 250*time.Millisecond {
 			return nil, nil, false
 		}
-		if !f.allowStreamFallback && len(packet.body) > int(f.limit.Load()) {
+		if !f.allowStreamFallback.Load() && len(packet.body) > int(f.limit.Load()) {
 			return nil, nil, false
 		}
 		var addr net.Addr = f.target
@@ -273,9 +274,15 @@ func (f *DatagramFlow) finish(reply bool) error {
 	return err
 }
 
-func (f *DatagramFlow) Close() error                       { return f.finish(true) }
-func (f *DatagramFlow) LocalAddr() net.Addr                { return f.conn.LocalAddr() }
-func (f *DatagramFlow) RemoteAddr() net.Addr               { return f.target }
+func (f *DatagramFlow) Close() error        { return f.finish(true) }
+func (f *DatagramFlow) LocalAddr() net.Addr { return f.conn.LocalAddr() }
+func (f *DatagramFlow) RemoteAddr() net.Addr { return f.target }
+func (f *DatagramFlow) PeerAddr() net.Addr {
+	if f.conn != nil {
+		return f.conn.RemoteAddr()
+	}
+	return nil
+}
 func (f *DatagramFlow) Read(p []byte) (int, error)         { n, _, err := f.ReadFrom(p); return n, err }
 func (f *DatagramFlow) Write(p []byte) (int, error)        { return f.WriteTo(p, nil) }
 func (f *DatagramFlow) SetReadDeadline(t time.Time) error  { f.readDeadline.Set(t); return nil }
@@ -301,7 +308,7 @@ func (f *DatagramFlow) PacketConnHandshakeSuccess(downstream net.PacketConn) err
 		next.link.mu.Unlock()
 		if strict && nextLimit > 0 {
 			f.updateLimit(nextLimit)
-			f.allowStreamFallback = false
+			f.allowStreamFallback.Store(false)
 		}
 	}
 	f.reportOnce.Do(func() {
@@ -395,7 +402,7 @@ func (d *datagramSet) deliver(id uint32, body []byte, fromStream bool) {
 		return
 	}
 	if fromStream {
-		if !f.allowStreamFallback || len(body) > quicDatagramFallbackMax {
+		if !f.allowStreamFallback.Load() || len(body) > quicDatagramFallbackMax {
 			return
 		}
 	} else if len(body) > quicDatagramMaxWire {
@@ -498,12 +505,12 @@ func (d *datagramSet) control(f frame) (bool, error) {
 }
 
 func (l *clientLink) sendFrame(f frame) error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.sendFrameLocked(f)
+	l.writeMu.Lock()
+	defer l.writeMu.Unlock()
+	return l.sendFrameWriteLocked(f)
 }
 
-func (l *clientLink) sendFrameLocked(f frame) error {
+func (l *clientLink) sendFrameWriteLocked(f frame) error {
 	_ = l.control.SetWriteDeadline(time.Now().Add(timeout))
 	err := writeFrame(l.control, f)
 	if err != nil {
@@ -526,20 +533,24 @@ func (c *Client) OpenDatagram(ctx context.Context, r Request) (*DatagramFlow, er
 	if err != nil {
 		return nil, err
 	}
+	link.writeMu.Lock()
 	link.mu.Lock()
 	if link.draining || link.packetCapacity == 0 || link.next >= ^uint32(0)-2 {
 		link.mu.Unlock()
+		link.writeMu.Unlock()
 		return nil, errors.New("OProto datagrams are unavailable on this link")
 	}
 	id := link.next
 	flow := link.packets.add(link.conn, id, target, r.PacketAddr, nil, link.sendFrame, false, link.packetCapacity)
 	if flow == nil {
 		link.mu.Unlock()
+		link.writeMu.Unlock()
 		return nil, errors.New("OProto datagram capacity exhausted")
 	}
 	link.next += 2
-	err = link.sendFrameLocked(frame{open, id, body})
 	link.mu.Unlock()
+	err = link.sendFrameWriteLocked(frame{open, id, body})
+	link.writeMu.Unlock()
 	if err != nil {
 		_ = flow.finish(false)
 		return nil, err

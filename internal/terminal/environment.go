@@ -105,8 +105,8 @@ func deleteForbidden(values map[string]string) {
 }
 
 func forbiddenEnvKey(key string) bool {
-	key = strings.TrimSpace(key)
-	if strings.HasPrefix(key, "SSH_") {
+	upper := strings.ToUpper(strings.TrimSpace(key))
+	if strings.HasPrefix(upper, "SSH_") || strings.HasPrefix(upper, "OBOARD_") {
 		return true
 	}
 	return false

@@ -27,8 +27,18 @@ import (
 	"github.com/sagernet/sing/common/buf"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/ntp"
 	"github.com/sagernet/sing/common/pipe"
+	"github.com/sagernet/sing/service"
 )
+
+func applyRuntimeClock(ctx context.Context) {
+	var fn func() time.Time
+	if clock := service.FromContext[ntp.TimeService](ctx); clock != nil {
+		fn = clock.TimeFunc()
+	}
+	protocol.SetTimeFunc(fn)
+}
 
 const Type = "oproto"
 
@@ -167,6 +177,7 @@ func (h *in) Snapshot() protocol.InboundSnapshot {
 }
 
 func newInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, o InboundOptions) (adapter.Inbound, error) {
+	applyRuntimeClock(ctx)
 	if o.ListenPort == 0 {
 		return nil, errors.New("OProto requires listen_port")
 	}
@@ -224,7 +235,7 @@ func newInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		server, err := protocol.NewServer(tlsConfig, o.Peers, func(ctx context.Context, f *protocol.DatagramFlow, r protocol.Request) {
 			metadata := adapter.InboundContext{
 				Inbound: tag, InboundType: Type, InboundDetour: o.Detour,
-				User: r.RouteTag, Destination: M.ParseSocksaddr(r.Target),
+				User: r.RouteTag, Source: M.SocksaddrFromNet(f.PeerAddr()), Destination: M.ParseSocksaddr(r.Target),
 				UDPConnect: !f.HasPacketAddr(),
 			}
 			router.RoutePacketConnectionEx(context.WithValue(ctx, hopLimitKey{}, r.HopLimit), &packetAdapter{packetFlow: f, PacketConn: newOProtoPacketConn(f)}, metadata, func(error) { _ = f.Close() })
@@ -258,7 +269,7 @@ func newInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 	server, err := protocol.NewServer(tlsConfig, o.Peers, func(ctx context.Context, f *protocol.DatagramFlow, r protocol.Request) {
 		metadata := adapter.InboundContext{
 			Inbound: tag, InboundType: Type, InboundDetour: o.Detour,
-			User: r.RouteTag, Destination: M.ParseSocksaddr(r.Target),
+			User: r.RouteTag, Source: M.SocksaddrFromNet(f.PeerAddr()), Destination: M.ParseSocksaddr(r.Target),
 			UDPConnect: !f.HasPacketAddr(),
 		}
 		router.RoutePacketConnectionEx(context.WithValue(ctx, hopLimitKey{}, r.HopLimit), &packetAdapter{packetFlow: f, PacketConn: newOProtoPacketConn(f)}, metadata, func(error) { _ = f.Close() })
@@ -435,6 +446,7 @@ type out struct {
 }
 
 func newOutbound(ctx context.Context, _ adapter.Router, _ log.ContextLogger, tag string, o OutboundOptions) (adapter.Outbound, error) {
+	applyRuntimeClock(ctx)
 	var imported *tls.Config
 	var udpDisabled bool
 	if o.ShareURI != "" {

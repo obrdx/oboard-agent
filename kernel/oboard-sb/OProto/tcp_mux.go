@@ -1431,7 +1431,9 @@ func (l *TCPLink) handleFlowFrame(f frame) bool {
 				default:
 				}
 			}
-			s.discardLocked()
+			if f.kind != closeFrame || len(s.packets) == 0 {
+				s.discardLocked()
+			}
 			s.signalWriteLocked()
 			linkCredit = l.renewLinkLocked()
 			if f.kind == closeFrame || s.packet {
@@ -2769,7 +2771,7 @@ func (f *TCPFlow) PacketConnHandshakeSuccess(downstream net.PacketConn) error {
 		next.link.mu.Unlock()
 	}
 	if next, ok := downstream.(*DatagramFlow); ok {
-		if next.allowStreamFallback {
+		if next.allowStreamFallback.Load() {
 			downstreamLimit = 65507
 		} else {
 			downstreamLimit = uint16(next.limit.Load())

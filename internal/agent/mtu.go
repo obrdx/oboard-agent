@@ -162,6 +162,9 @@ func egressInterface(ctx context.Context, host string, port int, preferred strin
 }
 
 func routeMTU(host string, timeout time.Duration) model.MTUDetectionMethod {
+	if err := core.ValidateSafeHost(host); err != nil {
+		return model.MTUDetectionMethod{Name: "route", Available: false, Error: err.Error()}
+	}
 	switch runtime.GOOS {
 	case "linux":
 		if _, err := exec.LookPath("ip"); err != nil {
@@ -196,6 +199,9 @@ func routeMTU(host string, timeout time.Duration) model.MTUDetectionMethod {
 }
 
 func tracepathMTU(host string, timeout time.Duration) model.MTUDetectionMethod {
+	if err := core.ValidateSafeHost(host); err != nil {
+		return model.MTUDetectionMethod{Name: "tracepath", Available: false, Error: err.Error()}
+	}
 	if runtime.GOOS != "linux" {
 		return model.MTUDetectionMethod{Name: "tracepath", Available: false, Error: runtime.GOOS + " tracepath unsupported"}
 	}

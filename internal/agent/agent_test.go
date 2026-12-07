@@ -1064,9 +1064,13 @@ func TestApplyCoreConfigRollbackRestartsAndNeverSignalsReload(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "sing-box.json"), []byte(previous), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	fakeCore := filepath.Join(dir, "oboard-sb")
+	if err := os.WriteFile(fakeCore, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	r := New(Config{
 		StateDir:        dir,
-		CoreBinary:      filepath.Join(dir, "missing-sb"),
+		CoreBinary:      fakeCore,
 		CoreService:     "oboard-sb",
 		ReloadCommand:   "bogus-reload",
 		RestartCommand:  "bogus-restart",

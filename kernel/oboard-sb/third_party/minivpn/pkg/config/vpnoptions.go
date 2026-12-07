@@ -37,6 +37,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/ooni/minivpn/internal/runtimex"
 )
@@ -117,6 +118,7 @@ type OpenVPNOptions struct {
 
 	Compress   Compression
 	ProxyOBFS4 string
+	TimeFunc   func() time.Time
 }
 
 // ReadConfigFile expects a string with a path to a valid config file,

@@ -75,6 +75,7 @@ type managedSSHInbound struct {
 	listener            net.Listener
 	auth                map[string]sshInboundCredential
 	authMu              sync.RWMutex
+	countersMu          sync.RWMutex
 	counters            map[int64]*sshInboundCounter
 	audit               *connectionAuditAccumulator
 	routeDial           routeRelayDialFunc
@@ -1017,7 +1018,39 @@ func (m *sshInboundManager) credentialStateOnlyCompatible(plan model.SSHInboundP
 		}
 		enabled++
 		current := m.listeners[planned.InboundID]
-		if current == nil || current.plan.InboundID != planned.InboundID || current.plan.ServerID != planned.ServerID || current.plan.Name != planned.Name || current.plan.ListenIP != planned.ListenIP || current.plan.Address != planned.Address || current.plan.Port != planned.Port || current.plan.Enabled != planned.Enabled {
+		if current == nil {
+			return false
+		}
+		wanted := sshInboundCredentials(planned.Users)
+		current.authMu.RLock()
+		metaMatches := current.plan.InboundID == planned.InboundID &&
+			current.plan.ServerID == planned.ServerID &&
+			current.plan.Name == planned.Name &&
+			current.plan.ListenIP == planned.ListenIP &&
+			current.plan.Address == planned.Address &&
+			current.plan.Port == planned.Port &&
+			current.plan.Enabled == planned.Enabled
+		compatible := metaMatches
+		if compatible {
+			// Adding or removing distinct users can stay runtime-only (reapAuthorization
+			// closes removed users while keeping unrelated sessions alive), but changing
+			// an existing username's password, route, or credential identity must rebuild
+			// so active sessions cannot retain stale routes or rotated credentials.
+			for username, expected := range wanted {
+				actual, exists := current.auth[username]
+				if !exists {
+					continue
+				}
+				actual.credentialStatus = ""
+				expected.credentialStatus = ""
+				if actual != expected {
+					compatible = false
+					break
+				}
+			}
+		}
+		current.authMu.RUnlock()
+		if !compatible {
 			return false
 		}
 	}
@@ -1028,8 +1061,8 @@ func (m *sshInboundManager) applyCredentialStates(plan model.SSHInboundPlan) {
 	if m == nil {
 		return
 	}
-	m.mu.RLock()
-	defer func() { m.mu.RUnlock(); m.reapAuthorization() }()
+	m.mu.Lock()
+	defer func() { m.mu.Unlock(); m.reapAuthorization() }()
 	for _, planned := range plan.Inbounds {
 		current := m.listeners[planned.InboundID]
 		if current == nil || !planned.Enabled {
@@ -1048,6 +1081,8 @@ func (m *sshInboundManager) ensureSSHInboundCounters(inbound *managedSSHInbound,
 	if inbound == nil {
 		return
 	}
+	inbound.countersMu.Lock()
+	defer inbound.countersMu.Unlock()
 	if inbound.counters == nil {
 		inbound.counters = map[int64]*sshInboundCounter{}
 	}
@@ -1063,7 +1098,8 @@ func (m *sshInboundManager) ensureSSHInboundCounters(inbound *managedSSHInbound,
 			usage = &sshInboundUserUsage{periods: map[string]*sshInboundUsagePeriod{}}
 			m.usage[user.UserID] = usage
 		}
-		inbound.counters[user.UserID] = &sshInboundCounter{epoch: newTrafficCounterEpoch(), usage: usage, offlineAllows: func() bool { return inbound.offlineForUser(user.UserID) }}
+		uid := user.UserID
+		inbound.counters[uid] = &sshInboundCounter{epoch: newTrafficCounterEpoch(), usage: usage, offlineAllows: func() bool { return inbound.offlineForUser(uid) }}
 	}
 }
 
@@ -1476,6 +1512,10 @@ func (m *managedSSHInbound) handleDirectTCPIP(connection *ssh.ServerConn, newCha
 		return
 	}
 	if isBadVPNUDPGatewayDestination(payload.DestAddr, payload.DestPort) {
+		if routeKind != "kernel" || m.routeDial == nil {
+			_ = newChannel.Reject(ssh.ConnectionFailed, "authenticated SSH route is unavailable")
+			return
+		}
 		channel, requests, err := newChannel.Accept()
 		if err != nil {
 			return
@@ -1540,7 +1580,10 @@ func dialSSHRelayAddresses(ctx context.Context, dial outboundRelayDialFunc, outb
 }
 
 func (m *managedSSHInbound) counterFor(userID int64) *sshInboundCounter {
-	return m.counters[userID]
+	m.countersMu.RLock()
+	counter := m.counters[userID]
+	m.countersMu.RUnlock()
+	return counter
 }
 
 func resolvePermittedSSHDestination(ctx context.Context, host string, port uint32) ([]netip.Addr, error) {
@@ -1965,13 +2008,18 @@ func (m *sshInboundManager) snapshot() []trafficSnapshotItem {
 	m.mu.RUnlock()
 	items := make([]trafficSnapshotItem, 0)
 	for _, inbound := range inbounds {
+		inbound.authMu.RLock()
+		inboundID := inbound.plan.InboundID
+		inbound.authMu.RUnlock()
+		inbound.countersMu.RLock()
 		for userID, counter := range inbound.counters {
 			periodKey, epoch, upload, download := counter.snapshotState()
 			if upload == 0 && download == 0 {
 				continue
 			}
-			items = append(items, trafficSnapshotItem{Key: fmt.Sprintf("ssh-inbound:%d:user:%d", inbound.plan.InboundID, userID), Source: trafficSourceSSH, CounterEpoch: epoch, UserID: userID, InboundID: inbound.plan.InboundID, PeriodKey: periodKey, Upload: upload, Download: download})
+			items = append(items, trafficSnapshotItem{Key: fmt.Sprintf("ssh-inbound:%d:user:%d", inboundID, userID), Source: trafficSourceSSH, CounterEpoch: epoch, UserID: userID, InboundID: inboundID, PeriodKey: periodKey, Upload: upload, Download: download})
 		}
+		inbound.countersMu.RUnlock()
 	}
 	return items
 }
@@ -1994,14 +2042,19 @@ func (m *sshInboundManager) updatePolicies(policies map[string]interface{}, ackn
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, inbound := range m.listeners {
+		inbound.authMu.RLock()
+		inboundID := inbound.plan.InboundID
+		inbound.authMu.RUnlock()
+		inbound.countersMu.RLock()
 		for userID, counter := range inbound.counters {
-			key := fmt.Sprintf("ssh-inbound:%d:user:%d", inbound.plan.InboundID, userID)
+			key := fmt.Sprintf("ssh-inbound:%d:user:%d", inboundID, userID)
 			if checkpoint, ok := acknowledged[key]; ok {
 				counter.acknowledge(checkpoint)
 			}
 		}
+		inbound.countersMu.RUnlock()
 		for _, policy := range parsed {
-			if policy.InboundID != 0 && policy.InboundID != inbound.plan.InboundID {
+			if policy.InboundID != 0 && policy.InboundID != inboundID {
 				continue
 			}
 			if counter := inbound.counterFor(policy.UserID); counter != nil {
@@ -2022,9 +2075,11 @@ func (m *sshInboundManager) trafficPolicyUsers() map[int64]bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, inbound := range m.listeners {
+		inbound.countersMu.RLock()
 		for userID := range inbound.counters {
 			out[userID] = true
 		}
+		inbound.countersMu.RUnlock()
 	}
 	return out
 }

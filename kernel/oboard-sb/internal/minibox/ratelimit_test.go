@@ -590,3 +590,174 @@ func (c *testPacketConn) LocalAddr() net.Addr              { return &net.UDPAddr
 func (c *testPacketConn) SetDeadline(time.Time) error      { return nil }
 func (c *testPacketConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *testPacketConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestRejectNewStillEnforcesQuotaAndLeaseOnAdmittedConnections(t *testing.T) {
+	tracker := authorizedQuotaFixture(RuntimeMetadata{RateLimits: RuntimeRateLimits{Users: map[string]RuntimeUserLimit{
+		"alice": {
+			UserID:            7,
+			Billable:          true,
+			CredentialStatus:  "reject_new",
+			TrafficLimitBytes: 100,
+			LeaseEnforced:     true,
+			LeaseBytes:        20,
+		},
+	}}})
+	state := tracker.stateForKey("user:alice")
+	if !state.denied() {
+		t.Fatal("reject_new must reject new connections")
+	}
+	if state.quotaDeniedFor(true) {
+		t.Fatal("reject_new should keep admitted connection while within lease and quota")
+	}
+	state.addTraffic(20, 0)
+	if !state.quotaDeniedFor(true) {
+		t.Fatal("reject_new must enforce lease exhaustion on admitted connections")
+	}
+
+	// QuotaState == quota_exceeded must also deny admitted connections under reject_new.
+	state2 := newRuntimeState("user:bob", "bob", "", RuntimeUserLimit{
+		UserID:           8,
+		Billable:         true,
+		CredentialStatus: "reject_new",
+		QuotaState:       "quota_exceeded",
+	})
+	if !state2.quotaDeniedFor(true) {
+		t.Fatal("reject_new must enforce quota_exceeded on admitted connections")
+	}
+}
+
+func TestWriteBufferAndWritePacketReleaseOnEarlyReturn(t *testing.T) {
+	// Quota-denied WriteBuffer releases buffer.
+	deniedState := newRuntimeState("user:denied", "denied", "", RuntimeUserLimit{UserID: 7, Billable: true, QuotaState: "quota_exceeded"})
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	tc := &trackedConn{ExtendedConn: bufio.NewExtendedConn(client), ctx: context.Background(), state: deniedState, admitted: true}
+	b1 := buf.NewSize(32)
+	_, _ = b1.Write([]byte("payload"))
+	if err := tc.WriteBuffer(b1); err == nil {
+		t.Fatal("expected quota error")
+	}
+	if !b1.IsEmpty() {
+		t.Fatal("expected denied WriteBuffer to release buffer")
+	}
+
+	// Rate-limited chunked WriteBuffer error (canceled context) releases buffer.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	limitedState := newRuntimeState("user:lim", "lim", "", RuntimeUserLimit{UserID: 7, Billable: true})
+	limitedState.config.Store(&runtimeConfig{writeLimiter: rate.NewLimiter(1, 1), counters: newRuntimeCounters()})
+	tc2 := &trackedConn{ExtendedConn: bufio.NewExtendedConn(client), ctx: ctx, state: limitedState, admitted: true}
+	b2 := buf.NewSize(32)
+	_, _ = b2.Write([]byte("payload"))
+	if err := tc2.WriteBuffer(b2); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if !b2.IsEmpty() {
+		t.Fatal("expected canceled WriteBuffer to release buffer")
+	}
+
+	// Quota-denied and rate-dropped WritePacket release buffer.
+	tp := &trackedPacketConn{PacketConn: &testPacketConn{}, ctx: context.Background(), state: deniedState, admitted: true}
+	bp1 := buf.NewSize(32)
+	_, _ = bp1.Write([]byte("udp"))
+	if err := tp.WritePacket(bp1, M.Socksaddr{}); err == nil {
+		t.Fatal("expected quota error from WritePacket")
+	}
+	if !bp1.IsEmpty() {
+		t.Fatal("expected denied WritePacket to release buffer")
+	}
+
+	dropState := newRuntimeState("user:drop", "drop", "", RuntimeUserLimit{UserID: 7, Billable: true})
+	dropState.config.Store(&runtimeConfig{writeLimiter: rate.NewLimiter(1, 1), counters: newRuntimeCounters()})
+	tp2 := &trackedPacketConn{PacketConn: &testPacketConn{}, ctx: context.Background(), state: dropState, admitted: true}
+	bp2 := buf.NewSize(32)
+	_, _ = bp2.Write([]byte("too-large-for-1-byte-burst"))
+	if err := tp2.WritePacket(bp2, M.Socksaddr{}); err != nil {
+		t.Fatalf("unexpected err on drop: %v", err)
+	}
+	if !bp2.IsEmpty() {
+		t.Fatal("expected rate-dropped WritePacket to release buffer")
+	}
+}
+
+func TestRuntimePolicyUpdateM6Fixes(t *testing.T) {
+	// 1. ReplaceScopedUsers resets non-zero SpeedLimitMbps/TrafficLimitBytes back to 0 and reaps rotated epoch.
+	tracker := authorizedQuotaFixture(RuntimeMetadata{RateLimits: RuntimeRateLimits{Users: map[string]RuntimeUserLimit{
+		"alice": {UserID: 7, Billable: true, AuthorizationKey: "key-alice", CredentialEpoch: 1, SpeedLimitMbps: 20, TrafficLimitBytes: 1000, LeaseEnforced: true, LeaseBytes: 100},
+	}}})
+	c1, s1 := net.Pipe()
+	defer c1.Close()
+	wrapped := tracker.RoutedConnection(context.Background(), s1, adapter.InboundContext{User: "alice"}, nil, nil)
+	defer wrapped.Close()
+
+	tracker.ReplaceScopedUsers([]string{"in-1"}, []UserInstallEntry{{
+		InboundTag:       "in-1",
+		AuthUser:         "alice",
+		AuthorizationKey: "key-alice",
+		Identity:         UserIdentity{UserID: 7, CredentialEpoch: 2, CredentialStatus: "active"},
+		Policy:           RuntimeUserLimit{Billable: true, UserID: 7, SpeedLimitMbps: 0, TrafficLimitBytes: 0, LeaseEnforced: false, LeaseBytes: 0},
+	}})
+	p := tracker.stateForKey("user:alice").loadedPolicy()
+	if p.SpeedLimitMbps != 0 || p.TrafficLimitBytes != 0 || p.LeaseEnforced || p.LeaseBytes != 0 {
+		t.Fatalf("ReplaceScopedUsers failed to reset limits to 0: %+v", p)
+	}
+	if !baseTrackedConn(wrapped).closed.Load() {
+		t.Fatal("ReplaceScopedUsers did not immediately reap active connection after credential epoch rotation")
+	}
+
+	// 2. UpdatePolicies deterministically preserves exact-key match over user-ID fan-out.
+	for i := 0; i < 20; i++ {
+		tr := authorizedQuotaFixture(RuntimeMetadata{RateLimits: RuntimeRateLimits{
+			Users:    map[string]RuntimeUserLimit{"alice": {UserID: 7, Billable: true}},
+			Inbounds: map[string]RuntimeUserLimit{"in-7": {UserID: 7, Billable: true}},
+		}})
+		tr.UpdatePolicies(map[string]RuntimeUserLimit{
+			"user:alice": {UserID: 7, Billable: true, SpeedLimitMbps: 50},
+			"user:7":     {UserID: 7, Billable: true, SpeedLimitMbps: 10},
+		})
+		if got := tr.stateForKey("user:alice").loadedPolicy().SpeedLimitMbps; got != 50 {
+			t.Fatalf("iter %d: exact key user:alice got SpeedLimitMbps=%d, want 50", i, got)
+		}
+		if got := tr.stateForKey("inbound:in-7").loadedPolicy().SpeedLimitMbps; got != 10 {
+			t.Fatalf("iter %d: fan-out inbound:in-7 got SpeedLimitMbps=%d, want 10", i, got)
+		}
+	}
+
+	// 3. Non-billable state with AuthorizationKey is still tracked for TCP and UDP.
+	authOnly := authorizedQuotaFixture(RuntimeMetadata{RateLimits: RuntimeRateLimits{
+		Inbounds: map[string]RuntimeUserLimit{"in-auth": {AuthorizationKey: "auth-only-key", Billable: false}},
+	}})
+	c2, s2 := net.Pipe()
+	defer c2.Close()
+	defer s2.Close()
+	if got := authOnly.RoutedConnection(context.Background(), s2, adapter.InboundContext{Inbound: "in-auth"}, nil, nil); got == s2 {
+		t.Fatal("non-billable inbound with AuthorizationKey was not tracked for TCP")
+	}
+	pkt := &testPacketConn{}
+	if got := authOnly.RoutedPacketConnection(context.Background(), pkt, adapter.InboundContext{Inbound: "in-auth"}, nil, nil); got == pkt {
+		t.Fatal("non-billable inbound with AuthorizationKey was not tracked for UDP")
+	}
+
+	// 4. trackedCounterConn enforces dynamically added speed limit via UpdatePolicies.
+	dyn := authorizedQuotaFixture(RuntimeMetadata{RateLimits: RuntimeRateLimits{
+		Users: map[string]RuntimeUserLimit{"alice": {UserID: 7, Billable: true}},
+	}})
+	ctx, cancel := context.WithCancel(context.Background())
+	c3, s3 := net.Pipe()
+	defer c3.Close()
+	defer s3.Close()
+	w3 := dyn.RoutedConnection(ctx, s3, adapter.InboundContext{User: "alice"}, nil, nil)
+	cc, ok := w3.(*trackedCounterConn)
+	if !ok {
+		t.Fatalf("expected *trackedCounterConn, got %T", w3)
+	}
+	dyn.UpdatePolicies(map[string]RuntimeUserLimit{
+		"user:alice": {UserID: 7, Billable: true, SpeedLimitMbps: 1},
+	})
+	cancel()
+	cc.countDownload(1 << 20)
+	if !cc.closed.Load() {
+		t.Fatal("trackedCounterConn did not honor dynamically added speed limit")
+	}
+}

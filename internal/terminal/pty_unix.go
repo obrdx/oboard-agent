@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -41,6 +42,32 @@ func startOnPTY(cmd *exec.Cmd, spec SessionSpec) (*os.File, *exec.Cmd, error) {
 	return ptmx, cmd, err
 }
 
+func newUnixSession(ptmx *os.File, cmd *exec.Cmd, launcher serviceLauncher, unit, envFile string) *unixSession {
+	s := &unixSession{
+		ptmx:     ptmx,
+		cmd:      cmd,
+		launcher: launcher,
+		unit:     unit,
+		envFile:  envFile,
+		exitDone: make(chan struct{}),
+	}
+	s.exitCode.Store(-1)
+	if cmd != nil && cmd.Process != nil {
+		go func() {
+			defer close(s.exitDone)
+			err := cmd.Wait()
+			if cmd.ProcessState != nil {
+				s.exitCode.Store(int32(cmd.ProcessState.ExitCode()))
+			} else if err == nil {
+				s.exitCode.Store(0)
+			}
+		}()
+	} else {
+		close(s.exitDone)
+	}
+	return s
+}
+
 // Start spawns the login shell on a Unix pseudo terminal. Under systemd the
 // shell runs as its own transient unit so it does not inherit the Agent
 // service sandbox; elsewhere it is a direct child of the Agent.
@@ -58,7 +85,7 @@ func Start(spec SessionSpec) (Session, error) {
 			launcher.stop(unit, envFile)
 			return nil, err
 		}
-		return &unixSession{ptmx: ptmx, cmd: cmd, launcher: launcher, unit: unit, envFile: envFile}, nil
+		return newUnixSession(ptmx, cmd, launcher, unit, envFile), nil
 	}
 	ptmx, cmd, err := Spawn(spec)
 	if err != nil {
@@ -67,7 +94,7 @@ func Start(spec SessionSpec) (Session, error) {
 		}
 		return nil, err
 	}
-	return &unixSession{ptmx: ptmx, cmd: cmd}, nil
+	return newUnixSession(ptmx, cmd, serviceLauncher{}, "", ""), nil
 }
 
 type unixSession struct {
@@ -79,6 +106,8 @@ type unixSession struct {
 	launcher serviceLauncher
 	unit     string
 	envFile  string
+	exitDone chan struct{}
+	exitCode atomic.Int32
 }
 
 func (s *unixSession) Read(p []byte) (int, error)  { return s.ptmx.Read(p) }
@@ -106,27 +135,39 @@ func (s *unixSession) Close() error {
 		if s.cmd == nil || s.cmd.Process == nil {
 			return
 		}
+		select {
+		case <-s.exitDone:
+			return
+		default:
+		}
 		group := -s.cmd.Process.Pid
 		if syscall.Kill(group, syscall.SIGTERM) != nil {
+			select {
+			case <-s.exitDone:
+			case <-time.After(500 * time.Millisecond):
+			}
 			return
 		}
-		deadline := time.Now().Add(terminateGrace)
-		for time.Now().Before(deadline) {
-			if syscall.Kill(group, 0) != nil {
-				return
-			}
-			time.Sleep(50 * time.Millisecond)
+		timer := time.NewTimer(terminateGrace)
+		defer timer.Stop()
+		select {
+		case <-s.exitDone:
+			return
+		case <-timer.C:
 		}
 		_ = syscall.Kill(group, syscall.SIGKILL)
+		killTimer := time.NewTimer(500 * time.Millisecond)
+		defer killTimer.Stop()
+		select {
+		case <-s.exitDone:
+		case <-killTimer.C:
+		}
 	})
 	return nil
 }
 
 func (s *unixSession) ExitCode() int {
-	if s.cmd == nil || s.cmd.ProcessState == nil {
-		return -1
-	}
-	return s.cmd.ProcessState.ExitCode()
+	return int(s.exitCode.Load())
 }
 
 func buildPlatformSession(Mode, Request) (SessionSpec, bool, error) {

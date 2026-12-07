@@ -59,6 +59,49 @@ func TestOperationalConfigDigestFileMatchesBytes(t *testing.T) {
 	}
 }
 
+func TestOperationalConfigDigestPreservesStaticRateLimitUsersWhenRuntimeInboundEmpty(t *testing.T) {
+	// A runtime-managed inbound with zero inline users must not wipe static
+	// inbound rate_limits.users entries; changing a static user's operational
+	// fields (e.g. user_id) or adding a static user must still affect the digest
+	// identically whether the runtime inbound had inline users or not.
+	withZeroInline := `{
+		"inbounds": [
+			{"type": "vless", "tag": "in-runtime"},
+			{"type": "socks", "tag": "in-static", "users": [{"username": "bob", "password": "pw"}]}
+		],
+		"_oboard": {
+			"runtime_users": {"inbounds": ["in-runtime"]},
+			"rate_limits": {"users": {"bob": {"user_id": 7, "authorization_key": "auth-bob-1"}}}
+		}
+	}`
+	withInlineRuntimeUser := `{
+		"inbounds": [
+			{"type": "vless", "tag": "in-runtime", "users": [{"name": "alice", "uuid": "11111111-1111-1111-1111-111111111111"}]},
+			{"type": "socks", "tag": "in-static", "users": [{"username": "bob", "password": "pw"}]}
+		],
+		"_oboard": {
+			"runtime_users": {"inbounds": ["in-runtime"]},
+			"rate_limits": {"users": {"alice": {"user_id": 5, "authorization_key": "auth-alice-1"}, "bob": {"user_id": 7, "authorization_key": "auth-bob-1"}}}
+		}
+	}`
+	differentStaticUser := `{
+		"inbounds": [
+			{"type": "vless", "tag": "in-runtime"},
+			{"type": "socks", "tag": "in-static", "users": [{"username": "bob", "password": "pw"}]}
+		],
+		"_oboard": {
+			"runtime_users": {"inbounds": ["in-runtime"]},
+			"rate_limits": {"users": {"bob": {"user_id": 7, "authorization_key": "auth-bob-2"}}}
+		}
+	}`
+	if mustDigest(t, withZeroInline) != mustDigest(t, withInlineRuntimeUser) {
+		t.Fatal("zero inline runtime users produced a different operational digest than populated runtime users")
+	}
+	if mustDigest(t, withZeroInline) == mustDigest(t, differentStaticUser) {
+		t.Fatal("static inbound rate_limits.users entry was dropped when runtime inbound had zero inline users")
+	}
+}
+
 func mustDigest(t *testing.T, config string) string {
 	t.Helper()
 	digest, err := OperationalConfigDigest([]byte(config))

@@ -99,15 +99,18 @@ func NewManagedAuthority(config *ManagedConfig) (*ManagedAuthority, error) {
 		return nil, errors.New("invalid OProto Controller authority")
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
 	transport.MaxIdleConnsPerHost = 4
 	transport.IdleConnTimeout = 60 * time.Second
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12, Time: currentTime}
 	if config.CAPEM != "" {
 		roots := x509.NewCertPool()
 		if len(config.CAPEM) > 65536 || !roots.AppendCertsFromPEM([]byte(config.CAPEM)) {
 			return nil, errors.New("invalid OProto Controller CA")
 		}
-		transport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+		tlsConfig.RootCAs = roots
 	}
+	transport.TLSClientConfig = tlsConfig
 	client := &http.Client{
 		Timeout:       6 * time.Second,
 		Transport:     transport,
@@ -121,7 +124,10 @@ func NewManagedAuthority(config *ManagedConfig) (*ManagedAuthority, error) {
 	}, nil
 }
 
-var errAuthorityRevoked = errors.New("OProto Controller authority rejected generation or handle")
+var (
+	errAuthorityRevoked  = errors.New("OProto Controller authority rejected generation or handle")
+	errAuthorityNoChange = errors.New("OProto Controller authority returned no content")
+)
 
 func (a *ManagedAuthority) exchange(ctx context.Context, command authorityRequest) (authorityResponse, error) {
 	body, err := json.Marshal(command)
@@ -144,7 +150,7 @@ func (a *ManagedAuthority) exchange(ctx context.Context, command authorityReques
 		return authorityResponse{}, errAuthorityRevoked
 	}
 	if response.StatusCode == http.StatusNoContent {
-		return authorityResponse{}, nil
+		return authorityResponse{}, errAuthorityNoChange
 	}
 	if response.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 256))
@@ -206,6 +212,19 @@ func (a *ManagedAuthority) start(ctx context.Context, handle [8]byte) {
 				case <-a.senderWake:
 					knownSeq = 0
 				default:
+				}
+				continue
+			}
+			if errors.Is(err, errAuthorityNoChange) {
+				timer := time.NewTimer(250 * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-a.senderWake:
+					timer.Stop()
+					knownSeq = 0
+				case <-timer.C:
 				}
 				continue
 			}
@@ -343,6 +362,20 @@ func (a *ManagedAuthority) runReceiverSync(ctx context.Context, handle [8]byte, 
 			}
 			continue
 		}
+		if errors.Is(err, errAuthorityNoChange) {
+			st.markReady()
+			timer := time.NewTimer(250 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-st.wake:
+				timer.Stop()
+				knownSeq = 0
+			case <-timer.C:
+			}
+			continue
+		}
 		knownSeq = 0
 		if errors.Is(err, errAuthorityRevoked) {
 			a.mu.Lock()
@@ -430,7 +463,7 @@ func (a *ManagedAuthority) accept(ctx context.Context, id coldReplayID, stamp in
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := time.Now()
-	wall := now.Round(0)
+	wall := currentTime().Round(0)
 	if !st.lastWall.IsZero() && wall.Before(st.lastWall) {
 		// Local wall-clock rollback invalidates all prior 0-RTT epochs immediately.
 		_, _ = rand.Read(st.bootEpoch[:])

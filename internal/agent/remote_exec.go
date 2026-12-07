@@ -53,6 +53,8 @@ func (r *Runner) executeRemoteExecTask(task model.AgentTask) (string, string) {
 		code := "request_id_conflict"
 		if errors.Is(err, errRemoteExecRunning) {
 			code = "already_running"
+		} else if errors.Is(err, errRemoteExecInterrupted) {
+			code = "interrupted"
 		}
 		return "failed", jsonMap(map[string]any{"error": err.Error(), "code": code})
 	}
@@ -89,12 +91,12 @@ func (r *Runner) validateRemoteExecPayload(payload model.RemoteExecTaskPayload) 
 	if payload.ServerID != r.Config().ServerID && r.Config().ServerID != 0 {
 		return fmt.Errorf("payload server_id %d does not match enrolled server", payload.ServerID)
 	}
-	if !payload.ExpiresAt.IsZero() && time.Now().After(payload.ExpiresAt) {
+	if !payload.ExpiresAt.IsZero() && r.interactiveValidationNow().After(payload.ExpiresAt) {
 		return errors.New("remote exec payload expired")
 	}
 	cwd := strings.TrimSpace(payload.Command.Cwd)
 	if cwd == "" {
-		cwd = "/"
+		cwd = defaultRemoteExecCwd()
 	}
 	if len(cwd) > remoteExecMaxCwd {
 		return errors.New("cwd exceeds limit")
@@ -174,7 +176,7 @@ func (r *Runner) runRemoteExec(payload model.RemoteExecTaskPayload) (model.Remot
 	}
 	cwd := strings.TrimSpace(payload.Command.Cwd)
 	if cwd == "" {
-		cwd = "/"
+		cwd = defaultRemoteExecCwd()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -232,8 +234,26 @@ func (r *Runner) runRemoteExec(payload model.RemoteExecTaskPayload) (model.Remot
 		result.Error = "remote_exec_cancelled"
 		return result, ctx.Err()
 	}
+	if err != nil && cmd.ProcessState == nil {
+		result.ExitCode = -1
+		result.Error = err.Error()
+		return result, err
+	}
 	_ = err
 	return result, nil
+}
+
+func defaultRemoteExecCwd() string {
+	if runtime.GOOS == "windows" {
+		if drive := strings.TrimSpace(os.Getenv("SystemDrive")); drive != "" {
+			if !strings.HasSuffix(drive, `\`) {
+				drive += `\`
+			}
+			return filepath.Clean(drive)
+		}
+		return `C:\`
+	}
+	return "/"
 }
 
 func remoteExecEnv() []string {
@@ -359,6 +379,9 @@ func (r *Runner) runRemoteOperation(payload model.RemoteOperationTaskPayload) (m
 		health := r.Probe(false)
 		return map[string]any{"disk_used_bytes": health.DiskBytes, "disk_total_bytes": health.DiskTotalBytes}, nil
 	case model.RemoteOperationListeners:
+		if runtime.GOOS == "windows" {
+			return r.captureCommandOutput("netstat", "-ano")
+		}
 		return r.captureCommandOutput("ss", "-lntp")
 	case model.RemoteOperationServiceStatus:
 		return r.managedServiceStatus(strings.TrimSpace(payload.Service))
@@ -369,7 +392,20 @@ func (r *Runner) runRemoteOperation(payload model.RemoteOperationTaskPayload) (m
 		if lines <= 0 {
 			lines = 80
 		}
-		return r.collectLogsPayload(map[string]any{"services": "agent", "lines": lines})
+		services := strings.ToLower(strings.TrimSpace(payload.Services))
+		if services == "" {
+			services = strings.ToLower(strings.TrimSpace(payload.Service))
+		}
+		switch services {
+		case "all", "agent", "core":
+		case "oboard-agent", strings.ToLower(r.agentService()):
+			services = "agent"
+		case "oboard-sb", strings.ToLower(r.coreService()):
+			services = "core"
+		default:
+			services = "agent"
+		}
+		return r.collectLogsPayload(map[string]any{"services": services, "lines": lines})
 	case model.RemoteOperationDiagnostics:
 		return r.runNetworkDiagnostics(`{}`), nil
 	default:
@@ -443,7 +479,8 @@ func remoteExecArgvBase(arg string) string {
 
 func remoteExecArgvIsShellName(arg string) bool {
 	switch remoteExecArgvBase(arg) {
-	case "sh", "bash", "dash", "ash", "zsh", "ksh", "csh", "tcsh", "fish", "busybox", "script", "su", "runuser", "login":
+	case "sh", "bash", "dash", "ash", "zsh", "ksh", "csh", "tcsh", "fish", "busybox", "script", "su", "runuser", "login",
+		"cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe", "wsl", "wsl.exe", "wt", "wt.exe", "cscript", "cscript.exe", "wscript", "wscript.exe":
 		return true
 	}
 	return false

@@ -109,3 +109,16 @@ func TestLANRequestReturnsBoundedBodyAndNeverFollowsRedirects(t *testing.T) {
 		t.Fatalf("redirect must be returned, not followed: %+v %v", redirected, err)
 	}
 }
+
+func TestValidateLANPathRejectsEncodedBackslashAndControlChars(t *testing.T) {
+	for _, bad := range []string{
+		"/change/%5csecret",
+		"/change/%5C..%5Cadmin",
+		"/change/%0d%0aX-Injected:1",
+		"/change/%00null",
+	} {
+		if err := validateLANPath(bad); err == nil {
+			t.Fatalf("validateLANPath accepted %q", bad)
+		}
+	}
+}

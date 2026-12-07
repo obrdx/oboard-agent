@@ -624,13 +624,16 @@ func (s *serverReuseSession[U]) Serve(ctx context.Context, source M.Socksaddr, o
 				return err
 			}
 		}
+		admittedCtx := requestCtx
 		if s.multiService != nil && request.Command != snell.CommandPing {
-			requestCtx, err = s.multiService.authenticate(ctx, request)
-			if err != nil {
+			authCtx, authErr := s.multiService.authenticate(requestCtx, request)
+			if authErr != nil {
+				multipsk.Release(admittedCtx)
 				record.Release()
 				s.Conn.Close()
-				return err
+				return authErr
 			}
+			requestCtx = authCtx
 		}
 		switch request.Command {
 		case snell.CommandConnect, snell.CommandConnectV2:
@@ -640,13 +643,13 @@ func (s *serverReuseSession[U]) Serve(ctx context.Context, source M.Socksaddr, o
 			if !record.IsEmpty() {
 				record.Release()
 				s.Conn.Close()
-				multipsk.Release(requestCtx)
+				multipsk.Release(admittedCtx)
 				return errInvalidUDPTunnelRequest
 			}
 			record.Release()
 			packetConn := &serverPacketConn{Conn: s.Conn, service: s.service, reader: s.reader, writer: s.writer}
 			err = s.service.newPacketConnection(requestCtx, packetConn, source, onClose)
-			multipsk.Release(requestCtx)
+			multipsk.Release(admittedCtx)
 			if err != nil {
 				s.Conn.Close()
 				return err
@@ -655,7 +658,7 @@ func (s *serverReuseSession[U]) Serve(ctx context.Context, source M.Socksaddr, o
 			callOnClose = false
 			return nil
 		case snell.CommandPing:
-			defer multipsk.Release(requestCtx)
+			defer multipsk.Release(admittedCtx)
 			record.Release()
 			pong := [1]byte{snell.ReplyPong}
 			if s.writer == nil {
@@ -670,6 +673,7 @@ func (s *serverReuseSession[U]) Serve(ctx context.Context, source M.Socksaddr, o
 			s.Conn.Close()
 			return nil
 		default:
+			multipsk.Release(admittedCtx)
 			record.Release()
 			s.Conn.Close()
 			return E.Extend(snell.ErrUnsupportedCommand, request.Command)
@@ -681,7 +685,7 @@ func (s *serverReuseSession[U]) Serve(ctx context.Context, source M.Socksaddr, o
 			s.reader.SetCache(record)
 		}
 		s.service.handler.NewConnectionEx(requestCtx, serverConn, source, request.Destination, serverConn.completeLogicalConnection)
-		multipsk.Release(requestCtx)
+		multipsk.Release(admittedCtx)
 		select {
 		case <-serverConn.completion:
 		case <-requestCtx.Done():

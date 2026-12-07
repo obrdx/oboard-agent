@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"time"
 
 	"github.com/ooni/minivpn/internal/runtimex"
 	"github.com/ooni/minivpn/pkg/config"
@@ -110,6 +111,7 @@ type authorityPinner interface {
 type certConfig struct {
 	cert tls.Certificate
 	ca   *x509.CertPool
+	now  func() time.Time
 }
 
 // newCertConfigFromOptions is a constructor that returns a certConfig object initialized
@@ -132,12 +134,19 @@ func newCertConfigFromOptions(o *config.OpenVPNOptions) (*certConfig, error) {
 			ca:   o.CA,
 		})
 	}
+	if err == nil && cfg != nil {
+		cfg.now = o.TimeFunc
+	}
 	return cfg, err
 }
 
 // authority implements authorityPinner interface.
 func (c *certConfig) authority() *x509.CertPool {
 	return c.ca
+}
+
+func (c *certConfig) timeFunc() func() time.Time {
+	return c.now
 }
 
 // ensure certConfig implements authorityPinner.
@@ -167,6 +176,11 @@ func customVerifyFactory(pinner authorityPinner) verifyFun {
 		}
 		// By default has DNSName verification disabled.
 		opts := certVerifyOptions()
+		if timed, ok := pinner.(interface{ timeFunc() func() time.Time }); ok {
+			if nowFn := timed.timeFunc(); nowFn != nil {
+				opts.CurrentTime = nowFn()
+			}
+		}
 		// Set the configured CA(s) as the certificate pool to verify against.
 		opts.Roots = pinner.authority()
 		// Servers commonly send their intermediate CA after the leaf; OpenSSL
@@ -205,6 +219,7 @@ func initTLS(cfg *certConfig) (*tls.Config, error) {
 		InsecureSkipVerify: true,
 		// ...but we pass our own verification function that verifies against the CA and ignores the ServerName
 		VerifyPeerCertificate: customVerify,
+		Time:                  cfg.now,
 		MinVersion:            tls.VersionTLS12,
 		MaxVersion:            tls.VersionTLS13,
 	} //#nosec G402

@@ -435,7 +435,7 @@ func monitorNetworkInterface(name string) bool {
 	if name == "" || name == "lo" {
 		return false
 	}
-	for _, prefix := range []string{"docker", "veth", "cni", "flannel", "virbr", "vmbr", "br-", "podman", "fwbr", "fwpr", "tap", "tun", "wg", "tailscale", "zt", "kube", "ifb"} {
+	for _, prefix := range []string{"docker", "veth", "cni", "flannel", "virbr", "vmbr", "br-", "podman", "fwbr", "fwpr", "tap", "tun", "wg", "tailscale", "zt", "kube", "ifb", "cloudflarewarp"} {
 		if strings.HasPrefix(name, prefix) {
 			return false
 		}

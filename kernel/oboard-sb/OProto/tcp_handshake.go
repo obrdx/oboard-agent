@@ -115,13 +115,13 @@ func helloMaterial(p PSKCredential, salt []byte) []byte {
 
 func currentHelloTime(b []byte) bool {
 	stamp := binary.BigEndian.Uint64(b)
-	now := time.Now().Unix()
+	now := currentTime().Unix()
 	return now >= 30 && stamp >= uint64(now-30) && stamp <= uint64(now+30)
 }
 
 func helloPlain(kind byte, id [16]byte, pub []byte) (b [helloPlainSize]byte) {
 	b[0], b[1] = 1, kind
-	binary.BigEndian.PutUint64(b[4:], uint64(time.Now().Unix()))
+	binary.BigEndian.PutUint64(b[4:], uint64(currentTime().Unix()))
 	copy(b[12:28], id[:])
 	copy(b[32:64], pub)
 	return

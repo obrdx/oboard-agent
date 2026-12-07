@@ -89,6 +89,17 @@ func (m *Manager) Control(network, address string, conn syscall.RawConn) error {
 	}
 	return nil
 }
+
+// ControlListener marks a TCP listener socket during listen creation when DSCP
+// is enabled and reports whether it applied the mark so TrackListener avoids
+// double-applying or double-counting.
+func (m *Manager) ControlListener(network, address string, conn syscall.RawConn) bool {
+	if m != nil && m.enabled.Load() && strings.HasPrefix(network, "tcp") {
+		m.apply(conn, true)
+		return true
+	}
+	return false
+}
 func (m *Manager) apply(conn syscall.RawConn, enabled bool) {
 	m.recordSocketResult(setSocket(conn, enabled), enabled)
 }
@@ -136,9 +147,31 @@ func (m *Manager) Track(value any) {
 		}
 	case *net.TCPListener:
 		m.tcp[weak.Make(v)] = struct{}{}
-		if raw, e := v.SyscallConn(); e == nil {
-			m.apply(raw, m.enabled.Load())
+		if m.enabled.Load() {
+			if raw, e := v.SyscallConn(); e == nil {
+				m.apply(raw, true)
+			}
 		}
+	}
+}
+
+// TrackListener registers a TCP listener whose socket was created through
+// ControlListener. It skips socket syscalls while disabled, avoids double-
+// marking when already marked by ControlListener, and reconciles any concurrent
+// enable/disable toggle between Listen and TrackListener.
+func (m *Manager) TrackListener(v *net.TCPListener, markedAtListen bool) {
+	if m == nil || v == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.tcp[weak.Make(v)] = struct{}{}
+	enabled := m.enabled.Load()
+	if enabled == markedAtListen {
+		return
+	}
+	if raw, e := v.SyscallConn(); e == nil {
+		m.apply(raw, enabled)
 	}
 }
 func (m *Manager) Configure(p Policy) error {

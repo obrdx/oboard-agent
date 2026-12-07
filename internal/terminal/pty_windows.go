@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -151,12 +152,15 @@ func windowsWorkingDirectory(home string) string {
 type conptySession struct {
 	console   windows.Handle
 	process   windows.Handle
+	processMu sync.Mutex
 	job       windows.Handle
 	input     *os.File
 	output    *os.File
 	closeOnce sync.Once
 	consoleMu sync.Mutex
 	closed    bool
+	exitDone  chan struct{}
+	exitCode  atomic.Int32
 }
 
 // Start spawns the shell on a ConPTY pseudo console. The shell is created
@@ -195,10 +199,12 @@ func Start(spec SessionSpec) (Session, error) {
 		input:   os.NewFile(uintptr(inputWrite), "conpty-input"),
 		output:  os.NewFile(uintptr(outputRead), "conpty-output"),
 	}
+	session.exitCode.Store(-1)
 	if err := session.spawn(spec); err != nil {
 		_ = session.Close()
 		return nil, err
 	}
+	session.exitDone = make(chan struct{})
 	go session.closeConsoleOnExit()
 	return session, nil
 }
@@ -288,8 +294,22 @@ func environmentBlock(env []string) ([]uint16, error) {
 // output pipe does not reach end-of-file while the console exists, so this is
 // what turns a shell exit into a read error for the session reader.
 func (s *conptySession) closeConsoleOnExit() {
-	if _, err := windows.WaitForSingleObject(s.process, windows.INFINITE); err != nil {
+	defer close(s.exitDone)
+	s.processMu.Lock()
+	proc := s.process
+	s.processMu.Unlock()
+	if proc == 0 {
 		return
+	}
+	if _, err := windows.WaitForSingleObject(proc, windows.INFINITE); err != nil {
+		return
+	}
+	var code uint32
+	if err := windows.GetExitCodeProcess(proc, &code); err == nil {
+		const stillActive = 259
+		if code != stillActive {
+			s.exitCode.Store(int32(code))
+		}
 	}
 	s.closeConsole()
 }
@@ -330,20 +350,49 @@ func (s *conptySession) Close() error {
 	s.closeOnce.Do(func() {
 		if s.job != 0 {
 			_ = windows.TerminateJobObject(s.job, 1)
-		} else if s.process != 0 {
-			_ = windows.TerminateProcess(s.process, 1)
+		} else {
+			s.processMu.Lock()
+			proc := s.process
+			s.processMu.Unlock()
+			if proc != 0 {
+				_ = windows.TerminateProcess(proc, 1)
+			}
 		}
 		_ = s.input.Close()
 		s.closeConsole()
 		_ = s.output.Close()
 		if s.job != 0 {
 			_ = windows.CloseHandle(s.job)
+			s.job = 0
 		}
+		if s.exitDone != nil {
+			select {
+			case <-s.exitDone:
+			case <-time.After(consoleCloseTimeout):
+			}
+		}
+		s.processMu.Lock()
+		if s.process != 0 {
+			if s.exitCode.Load() == -1 {
+				var code uint32
+				if err := windows.GetExitCodeProcess(s.process, &code); err == nil && code != 259 {
+					s.exitCode.Store(int32(code))
+				}
+			}
+			_ = windows.CloseHandle(s.process)
+			s.process = 0
+		}
+		s.processMu.Unlock()
 	})
 	return nil
 }
 
 func (s *conptySession) ExitCode() int {
+	if code := s.exitCode.Load(); code != -1 {
+		return int(code)
+	}
+	s.processMu.Lock()
+	defer s.processMu.Unlock()
 	if s.process == 0 {
 		return -1
 	}
@@ -355,5 +404,6 @@ func (s *conptySession) ExitCode() int {
 	if code == stillActive {
 		return -1
 	}
+	s.exitCode.Store(int32(code))
 	return int(code)
 }

@@ -119,7 +119,7 @@ func (r *Runner) dialSSHOutboundRelay(ctx context.Context, network, outboundTag,
 	if r.sshOutboundRelayDial != nil {
 		return r.sshOutboundRelayDial(ctx, network, outboundTag, destination)
 	}
-	return dialCoreOutboundRelay(ctx, coreAPISocket, network, outboundTag, destination)
+	return dialCoreOutboundRelay(ctx, r.coreAPISocketPath(), network, outboundTag, destination)
 }
 
 func dialCoreOutboundRelay(ctx context.Context, socket, network, outboundTag, destination string) (net.Conn, error) {
@@ -168,7 +168,7 @@ func (r *Runner) dialSSHRouteRelay(ctx context.Context, network, inboundTag, aut
 	if r.sshRouteRelayDial != nil {
 		return r.sshRouteRelayDial(ctx, network, inboundTag, authUser, destination, resolved)
 	}
-	return dialCoreRouteRelay(ctx, coreAPISocket, network, inboundTag, authUser, destination, resolved)
+	return dialCoreRouteRelay(ctx, r.coreAPISocketPath(), network, inboundTag, authUser, destination, resolved)
 }
 
 func dialCoreRouteRelay(ctx context.Context, socket, network, inboundTag, authUser, destination string, resolved []netip.Addr) (net.Conn, error) {

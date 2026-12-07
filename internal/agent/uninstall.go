@@ -20,6 +20,7 @@ type uninstallPaths struct {
 	ConfigDir      string
 	KeyPath        string
 	StateDir       string
+	RealmPIDPath   string
 	ProfilePath    string
 	CoreService    string
 	AgentService   string
@@ -86,6 +87,7 @@ func (r *Runner) uninstallPaths() (uninstallPaths, error) {
 		ConfigPath:     filepath.Clean(configPath),
 		ConfigDir:      filepath.Dir(filepath.Clean(configPath)),
 		StateDir:       r.stateDir(),
+		RealmPIDPath:   r.statePath(realmPIDFile),
 		ProfilePath:    filepath.Join(profileDir, "oboard-agent.sh"),
 		CoreService:    r.coreService(),
 		AgentService:   r.agentService(),
@@ -109,8 +111,12 @@ func prepareAgentUninstall(paths uninstallPaths) error {
 	_ = os.Remove(paths.CorePath)
 	// The bundled forwarding process is an Agent child rather than a service, so
 	// stop it through its managed PID record before removing the binary.
-	if strings.TrimSpace(paths.StateDir) != "" {
-		_ = stopManagedProcess(filepath.Join(paths.StateDir, realmPIDFile))
+	pidPath := strings.TrimSpace(paths.RealmPIDPath)
+	if pidPath == "" && strings.TrimSpace(paths.StateDir) != "" {
+		pidPath = filepath.Join(paths.StateDir, realmPIDFile)
+	}
+	if pidPath != "" {
+		_ = stopManagedProcess(pidPath)
 	}
 	cleanupAllForwardTrafficRules()
 	if strings.TrimSpace(paths.RealmPath) != "" {

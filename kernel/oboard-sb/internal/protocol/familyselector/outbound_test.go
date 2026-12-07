@@ -104,8 +104,11 @@ func TestRestrictedSSHRejectsPrivateAnswersAndLiterals(t *testing.T) {
 	if _, _, _, err := selector.candidates(sshCtx, M.SocksaddrFrom(netip.MustParseAddr("192.168.1.10"), 443)); err == nil {
 		t.Fatal("restricted SSH accepted a private literal")
 	}
-	if _, _, literal, err := selector.candidates(sshCtx, M.SocksaddrFrom(netip.MustParseAddr("198.51.100.9"), 443)); err != nil || !literal {
+	if _, _, literal, err := selector.candidates(sshCtx, M.SocksaddrFrom(netip.MustParseAddr("93.184.216.34"), 443)); err != nil || !literal {
 		t.Fatalf("public literal rejected for restricted SSH: %v", err)
+	}
+	if _, _, _, err := selector.candidates(sshCtx, M.SocksaddrFrom(netip.MustParseAddr("100.96.0.1"), 443)); err == nil {
+		t.Fatal("restricted SSH accepted CGNAT/CF-Mesh literal")
 	}
 	ordinary := adapter.WithContext(context.Background(), &adapter.InboundContext{InboundType: "vless"})
 	if ipv4, _, _, err := selector.candidates(ordinary, M.Socksaddr{Fqdn: "mixed.example", Port: 443}); err != nil || len(ipv4) != 2 {

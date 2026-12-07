@@ -116,6 +116,7 @@ type clientLink struct {
 	streamActivation bool
 	conn             *quic.Conn
 	control          *quic.Stream
+	writeMu          sync.Mutex
 	mu               sync.Mutex
 	next             uint32
 	capacity         int
@@ -141,6 +142,9 @@ func NewClient(tlsConfig *tls.Config, dial func(context.Context) (net.Conn, erro
 	tlsConfig = tlsConfig.Clone()
 	tlsConfig.MinVersion = tls.VersionTLS13
 	tlsConfig.NextProtos = []string{ALPN}
+	if tlsConfig.Time == nil {
+		tlsConfig.Time = currentTime
+	}
 	client := &Client{tls: tlsConfig, dial: dial, handshakeTimeout: timeout}
 	if len(options) != 0 {
 		client.muxOff = options[0].MuxOff
@@ -319,16 +323,22 @@ func (c *Client) Open(ctx context.Context, r Request) (*Stream, error) {
 	if err != nil {
 		return nil, err
 	}
+	l.writeMu.Lock()
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	if err = ctx.Err(); err != nil {
+		l.mu.Unlock()
+		l.writeMu.Unlock()
 		return nil, err
 	}
 	if l.draining || l.active >= l.capacity || len(l.pending) >= l.capacity || l.next >= ^uint32(0)-2 {
+		l.mu.Unlock()
+		l.writeMu.Unlock()
 		return nil, errors.New("OProto link capacity exhausted")
 	}
 	stream, err := l.conn.OpenStream()
 	if err != nil {
+		l.mu.Unlock()
+		l.writeMu.Unlock()
 		return nil, err
 	}
 	id := l.next
@@ -337,11 +347,14 @@ func (c *Client) Open(ctx context.Context, r Request) (*Stream, error) {
 	body, _ := openBody(r, uint64(stream.StreamID()))
 	l.pending[id] = s
 	l.active++
-	l.control.SetWriteDeadline(time.Now().Add(timeout))
-	if err = writeFrame(l.control, frame{open, id, body}); err != nil {
+	l.mu.Unlock()
+	err = l.sendFrameWriteLocked(frame{open, id, body})
+	l.writeMu.Unlock()
+	if err != nil {
+		l.mu.Lock()
 		delete(l.pending, id)
-		l.active--
-		l.conn.CloseWithError(1, "OProto control send failed")
+		l.mu.Unlock()
+		_ = s.Close()
 		return nil, err
 	}
 	if l.streamActivation {
@@ -353,10 +366,10 @@ func (c *Client) Open(ctx context.Context, r Request) (*Stream, error) {
 		err = writeAll(stream, []byte{streamActivationByte})
 		_ = stream.SetWriteDeadline(time.Time{})
 		if err != nil {
-			stream.CancelRead(0xf)
-			stream.CancelWrite(0xf)
+			l.mu.Lock()
 			delete(l.pending, id)
-			l.active--
+			l.mu.Unlock()
+			_ = s.Close()
 			return nil, err
 		}
 	}
@@ -392,12 +405,18 @@ func (l *clientLink) responses() {
 					return
 				}
 				packet.updateLimit(uint32(binary.BigEndian.Uint16(f.body)))
-				packet.openResult <- nil
+				select {
+				case packet.openResult <- nil:
+				default:
+				}
 			case openErr:
-				if len(f.body) != 10 || binary.BigEndian.Uint64(f.body[2:]) != 0 {
+				if len(f.body) != 10 || binary.BigEndian.Uint64(f.body[2:]) != 0 || packet.ready.Load() {
 					return
 				}
-				packet.openResult <- errors.New("OProto datagram open rejected")
+				select {
+				case packet.openResult <- errors.New("OProto datagram open rejected"):
+				default:
+				}
 				_ = packet.finish(false)
 			default:
 				return
@@ -432,7 +451,10 @@ func (l *clientLink) responses() {
 			}
 			return
 		}
-		s.openResult <- f.kind == openOK
+		select {
+		case s.openResult <- f.kind == openOK:
+		default:
+		}
 		if f.kind == openErr {
 			s.Close()
 		}
@@ -503,6 +525,9 @@ func NewServer(tlsConfig *tls.Config, policies []Policy, datagrams ...DatagramHa
 	tlsConfig.NextProtos = []string{ALPN}
 	tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert
 	tlsConfig.SessionTicketsDisabled = true
+	if tlsConfig.Time == nil {
+		tlsConfig.Time = currentTime
+	}
 	server := &Server{tls: tlsConfig, allowed: allowed}
 	if len(datagrams) > 0 {
 		server.datagrams = datagrams[0]

@@ -3,9 +3,12 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/minibox"
 )
@@ -68,5 +71,24 @@ func TestMeshOutboundProbeHandlerRejectsBadCIDR(t *testing.T) {
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for 0.0.0.0/0, got %d", rec.Code)
+	}
+}
+
+func TestFormatMeshProbeErrorRedactsSecretsAndTruncatesUTF8(t *testing.T) {
+	err := formatMeshProbeError(errors.New("dial failed password=supersecret authorization=Bearer tok12345 https://alice:topsecret@100.96.1.2:443/p"))
+	got := err.Error()
+	for _, secret := range []string{"supersecret", "tok12345", "topsecret"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("mesh probe error leaked %q: %s", secret, got)
+		}
+	}
+	if !strings.Contains(got, "[redacted]") {
+		t.Fatalf("expected redaction marker in %q", got)
+	}
+
+	longUTF8 := strings.Repeat("错", 80)
+	truncated := formatMeshProbeError(errors.New(longUTF8)).Error()
+	if !utf8.ValidString(truncated) {
+		t.Fatalf("truncated error is not valid UTF-8: %q", truncated)
 	}
 }

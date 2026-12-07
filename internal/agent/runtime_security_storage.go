@@ -30,7 +30,10 @@ func (r *Runner) runtimeStorageKey() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if r.stealthOn() && stealth.IsEncrypted(raw) {
+	if r.stealthOn() {
+		if !stealth.IsEncrypted(raw) {
+			return nil, errors.New("unencrypted runtime storage key rejected in stealth mode")
+		}
 		raw, err = stealth.Decrypt(r.Config().StealthKey, raw)
 		if err != nil {
 			return nil, err
@@ -87,7 +90,10 @@ func (r *Runner) runtimeStorageRequired() bool {
 	if err != nil {
 		return true
 	}
-	if r.stealthOn() && stealth.IsEncrypted(raw) {
+	if r.stealthOn() {
+		if !stealth.IsEncrypted(raw) {
+			return true
+		}
 		raw, err = stealth.Decrypt(r.Config().StealthKey, raw)
 		if err != nil {
 			return true
@@ -111,7 +117,10 @@ func (r *Runner) enableRuntimeStorage() error {
 			if readErr != nil {
 				return readErr
 			}
-			if r.stealthOn() && stealth.IsEncrypted(raw) {
+			if r.stealthOn() {
+				if !stealth.IsEncrypted(raw) {
+					return errors.New("unencrypted runtime state rejected in stealth mode")
+				}
 				raw, readErr = stealth.Decrypt(r.Config().StealthKey, raw)
 				if readErr != nil {
 					return readErr
@@ -169,7 +178,10 @@ func (r *Runner) verifyRuntimeStorage(ctx context.Context) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		if r.stealthOn() && stealth.IsEncrypted(raw) {
+		if r.stealthOn() {
+			if !stealth.IsEncrypted(raw) {
+				return false, errors.New("unencrypted runtime state rejected in stealth mode")
+			}
 			raw, err = stealth.Decrypt(r.Config().StealthKey, raw)
 			if err != nil {
 				return false, err

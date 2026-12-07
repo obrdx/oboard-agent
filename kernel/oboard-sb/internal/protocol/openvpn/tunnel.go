@@ -20,6 +20,7 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/ntp"
 )
 
 // ErrTunnelClosed is returned by a tunnel that has shut down.
@@ -85,6 +86,7 @@ func Connect(ctx context.Context, dialer N.Dialer, spec Spec, logger log.Context
 		Key:      []byte(spec.Key),
 		Cipher:   spec.Cipher,
 		Auth:     spec.Auth,
+		TimeFunc: ntp.TimeFuncFromContext(ctx),
 	}
 	if spec.Network == "udp" {
 		options.Proto = config.ProtoUDP

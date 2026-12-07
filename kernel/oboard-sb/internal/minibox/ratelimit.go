@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -378,13 +379,7 @@ func (s *runtimeState) denied() bool {
 	if s.authorizationDenied() {
 		return true
 	}
-	config := s.currentConfig()
-	if s.authorization != nil && s.authorization.OfflineAllows(config.policy.AuthorizationKey, s.now()) {
-		local := *config
-		local.policy.LeaseEnforced = false
-		return runtimeConfigDenied(&local, s.unacknowledged(config))
-	}
-	return runtimeConfigDenied(config, s.unacknowledged(config))
+	return s.quotaDeniedFor(false)
 }
 
 // connectionIdentity is the credential a connection authenticated with. It is
@@ -430,7 +425,9 @@ func (s *runtimeState) quotaDeniedFor(admitted bool) bool {
 	switch normalizeCredentialStatus(config.policy.CredentialStatus) {
 	case "active":
 	case "reject_new":
-		return !admitted
+		if !admitted {
+			return true
+		}
 	default:
 		return true
 	}
@@ -448,9 +445,6 @@ func (s *runtimeState) deniedForConnection(admitted bool) bool {
 
 func runtimeConfigDenied(config *runtimeConfig, unacknowledged int64) bool {
 	policy := config.policy
-	if normalizeCredentialStatus(policy.CredentialStatus) != "active" {
-		return true
-	}
 	if !policy.Billable || policy.UserID <= 0 {
 		return false
 	}
@@ -629,7 +623,7 @@ func (t *RateLimitTracker) RoutedConnection(ctx context.Context, conn net.Conn, 
 		return conn
 	}
 	config := state.currentConfig()
-	if config.readLimiter == nil && config.writeLimiter == nil && !config.policy.Billable {
+	if config.readLimiter == nil && config.writeLimiter == nil && !config.policy.Billable && config.policy.AuthorizationKey == "" {
 		return conn
 	}
 	admitted := !state.denied()
@@ -650,7 +644,7 @@ func (t *RateLimitTracker) RoutedPacketConnection(ctx context.Context, conn N.Pa
 		return conn
 	}
 	config := state.currentConfig()
-	if config.readLimiter == nil && config.writeLimiter == nil && !config.policy.Billable {
+	if config.readLimiter == nil && config.writeLimiter == nil && !config.policy.Billable && config.policy.AuthorizationKey == "" {
 		return conn
 	}
 	admitted := !state.denied()
@@ -807,6 +801,9 @@ func (c *trackedConn) ReadBuffer(buffer *buf.Buffer) error {
 
 func (c *trackedConn) WriteBuffer(buffer *buf.Buffer) error {
 	if c.deny() {
+		if buffer != nil {
+			buffer.Release()
+		}
 		return errors.New("oboard traffic quota exceeded")
 	}
 	if buffer == nil {
@@ -819,9 +816,8 @@ func (c *trackedConn) WriteBuffer(buffer *buf.Buffer) error {
 	if limiter == nil {
 		before := buffer.Len()
 		err := c.ExtendedConn.WriteBuffer(buffer)
-		written := before - buffer.Len()
-		if written > 0 {
-			c.addTraffic(0, int64(written))
+		if err == nil && before > 0 {
+			c.addTraffic(0, int64(before))
 			if c.deny() {
 				_ = c.Close()
 			}
@@ -830,6 +826,7 @@ func (c *trackedConn) WriteBuffer(buffer *buf.Buffer) error {
 	}
 	for buffer.Len() > rateLimitIOChunk {
 		if err := waitBytes(c.ctx, limiter, rateLimitIOChunk); err != nil {
+			buffer.Release()
 			return err
 		}
 		n, err := c.ExtendedConn.Write(buffer.To(rateLimitIOChunk))
@@ -838,20 +835,22 @@ func (c *trackedConn) WriteBuffer(buffer *buf.Buffer) error {
 			buffer.Advance(n)
 		}
 		if err != nil {
+			buffer.Release()
 			return err
 		}
 		if n != rateLimitIOChunk {
+			buffer.Release()
 			return io.ErrShortWrite
 		}
 	}
 	size := buffer.Len()
 	if err := waitBytes(c.ctx, limiter, size); err != nil {
+		buffer.Release()
 		return err
 	}
 	err := c.ExtendedConn.WriteBuffer(buffer)
-	written := size - buffer.Len()
-	if written > 0 {
-		c.addTraffic(0, int64(written))
+	if err == nil && size > 0 {
+		c.addTraffic(0, int64(size))
 	}
 	if c.deny() {
 		_ = c.Close()
@@ -913,6 +912,12 @@ func (c *trackedCounterConn) countUpload(n int64) {
 	if n <= 0 || c.state == nil {
 		return
 	}
+	if limiter := c.state.currentReadLimiter(); limiter != nil {
+		if err := waitBytesInt64(c.ctx, limiter, n); err != nil {
+			_ = c.Close()
+			return
+		}
+	}
 	c.addTraffic(n, 0)
 	if c.deny() {
 		_ = c.Close()
@@ -922,6 +927,12 @@ func (c *trackedCounterConn) countUpload(n int64) {
 func (c *trackedCounterConn) countDownload(n int64) {
 	if n <= 0 || c.state == nil {
 		return
+	}
+	if limiter := c.state.currentWriteLimiter(); limiter != nil {
+		if err := waitBytesInt64(c.ctx, limiter, n); err != nil {
+			_ = c.Close()
+			return
+		}
 	}
 	c.addTraffic(0, n)
 	if c.deny() {
@@ -962,6 +973,9 @@ func (c *trackedPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksa
 
 func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
 	if c.deny() {
+		if buffer != nil {
+			buffer.Release()
+		}
 		return errors.New("oboard traffic quota exceeded")
 	}
 	size := 0
@@ -970,6 +984,9 @@ func (c *trackedPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksa
 	}
 	if size > 0 {
 		if limiter := c.state.currentWriteLimiter(); limiter != nil && !limiter.AllowN(time.Now(), size) {
+			if buffer != nil {
+				buffer.Release()
+			}
 			return nil
 		}
 	}
@@ -1118,13 +1135,15 @@ func (t *RateLimitTracker) ReplaceScopedUsers(scope []string, entries []UserInst
 	if t == nil {
 		return
 	}
+	var shouldReap bool
+	var closeKeys []string
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	for _, entry := range entries {
 		user := strings.TrimSpace(entry.AuthUser)
 		if user == "" {
 			continue
 		}
+		hasPolicy := entry.Policy != (RuntimeUserLimit{})
 		policy := entry.Policy
 		if entry.AuthorizationKey != "" {
 			policy.AuthorizationKey = entry.AuthorizationKey
@@ -1144,7 +1163,17 @@ func (t *RateLimitTracker) ReplaceScopedUsers(scope []string, entries []UserInst
 		}
 		key := "user:" + user
 		if state := t.states[key]; state != nil {
-			state.updatePolicy(mergeRuntimeIdentity(state.loadedPolicy(), policy))
+			prev := state.loadedPolicy()
+			merged := mergeRuntimeIdentity(prev, policy, hasPolicy)
+			state.updatePolicy(merged)
+			if prev.AuthorizationKey != merged.AuthorizationKey ||
+				prev.CredentialEpoch != merged.CredentialEpoch ||
+				normalizeCredentialStatus(prev.CredentialStatus) != normalizeCredentialStatus(merged.CredentialStatus) {
+				shouldReap = true
+			}
+			if state.deniedForConnection(true) {
+				closeKeys = append(closeKeys, state.key)
+			}
 			continue
 		}
 		state := newRuntimeStateWithClock(key, user, "", policy, t.now)
@@ -1160,10 +1189,17 @@ func (t *RateLimitTracker) ReplaceScopedUsers(scope []string, entries []UserInst
 		state.authorization = t.authorization
 		t.states[key] = state
 	}
+	t.mu.Unlock()
 	_ = scope
+	if shouldReap {
+		t.ReapAuthorization()
+	}
+	for _, key := range closeKeys {
+		t.closeActive(key)
+	}
 }
 
-func mergeRuntimeIdentity(current, update RuntimeUserLimit) RuntimeUserLimit {
+func mergeRuntimeIdentity(current, update RuntimeUserLimit, hasPolicy bool) RuntimeUserLimit {
 	if update.AuthorizationKey != "" {
 		current.AuthorizationKey = update.AuthorizationKey
 	}
@@ -1177,17 +1213,33 @@ func mergeRuntimeIdentity(current, update RuntimeUserLimit) RuntimeUserLimit {
 	current.DeviceIDHash = update.DeviceIDHash
 	current.CredentialEpoch = update.CredentialEpoch
 	current.CredentialStatus = update.CredentialStatus
-	if update.SpeedLimitMbps != 0 {
+	if hasPolicy {
+		periodChanged := update.PeriodKey != "" && update.PeriodKey != current.PeriodKey
 		current.SpeedLimitMbps = update.SpeedLimitMbps
-	}
-	if update.TrafficLimitBytes != 0 {
 		current.TrafficLimitBytes = update.TrafficLimitBytes
-	}
-	if update.LeaseBytes != 0 {
 		current.LeaseBytes = update.LeaseBytes
+		current.LeaseEnforced = update.LeaseEnforced
+		current.ResetLeaseBytes = update.ResetLeaseBytes
+		if update.PeriodKey != "" {
+			current.PeriodKey = update.PeriodKey
+			current.PeriodStart = update.PeriodStart
+			current.PeriodEnd = update.PeriodEnd
+			current.ResetMode = update.ResetMode
+			current.ResetDay = update.ResetDay
+			current.ResetAnchor = update.ResetAnchor
+			current.PreviousPeriodKey = update.PreviousPeriodKey
+			current.Timezone = update.Timezone
+		}
+		if update.QuotaState != "" {
+			current.QuotaState = update.QuotaState
+		}
+		if update.UsedBaselineBytes > 0 || periodChanged {
+			current.UsedBaselineBytes = update.UsedBaselineBytes
+		}
+		current.Billable = update.Billable
+	} else {
+		current.Billable = update.Billable || current.Billable
 	}
-	current.Billable = update.Billable || current.Billable
-	current.LeaseEnforced = update.LeaseEnforced || current.LeaseEnforced
 	return current
 }
 
@@ -1201,15 +1253,32 @@ func (t *RateLimitTracker) UpdatePolicies(policies map[string]RuntimeUserLimit) 
 		states[key] = state
 	}
 	t.mu.RUnlock()
+	keys := make([]string, 0, len(policies))
+	for key := range policies {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
 	updates := map[*runtimeState]RuntimeUserLimit{}
-	for key, policy := range policies {
+	exactMatched := map[*runtimeState]bool{}
+	for _, key := range keys {
+		policy := policies[key]
 		if state := states[key]; state != nil {
 			updates[state] = mergeRuntimePolicy(state.loadedPolicy(), policy)
+			exactMatched[state] = true
 		}
+	}
+	for _, key := range keys {
+		if states[key] != nil {
+			continue
+		}
+		policy := policies[key]
 		if policy.UserID <= 0 {
 			continue
 		}
 		for _, state := range states {
+			if exactMatched[state] {
+				continue
+			}
 			current := state.loadedPolicy()
 			if current.UserID == policy.UserID {
 				updates[state] = mergeRuntimePolicy(current, policy)
@@ -1449,6 +1518,24 @@ func waitBytes(ctx context.Context, limiter *rate.Limiter, n int) error {
 			chunk = burst
 		}
 		if err := limiter.WaitN(ctx, chunk); err != nil {
+			return err
+		}
+		n -= chunk
+	}
+	return nil
+}
+
+func waitBytesInt64(ctx context.Context, limiter *rate.Limiter, n int64) error {
+	if limiter == nil || n <= 0 {
+		return nil
+	}
+	const maxChunk = int64(math.MaxInt32)
+	for n > 0 {
+		chunk := n
+		if chunk > maxChunk {
+			chunk = maxChunk
+		}
+		if err := waitBytes(ctx, limiter, int(chunk)); err != nil {
 			return err
 		}
 		n -= chunk

@@ -274,3 +274,46 @@ func TestDiagnosticOmitsEnvironmentValues(t *testing.T) {
 		t.Fatalf("diagnostic=%#v", info)
 	}
 }
+
+func TestUnixPTYReapsChildAndReturnsExitCodeWithoutGraceStall(t *testing.T) {
+	previous := detectServiceLauncher
+	detectServiceLauncher = func() (serviceLauncher, bool) { return serviceLauncher{}, false }
+	t.Cleanup(func() { detectServiceLauncher = previous })
+
+	dir := t.TempDir()
+	session, err := Start(SessionSpec{
+		Shell:     "/bin/sh",
+		ShellArgs: []string{"-c", "printf done; exit 42"},
+		WorkDir:   dir,
+		Env:       []string{"HOME=" + dir, "PATH=/usr/bin:/bin"},
+		Cols:      80,
+		Rows:      24,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 256)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, readErr := session.Read(buf); readErr != nil {
+			break
+		}
+	}
+	// Wait briefly for the background reaper goroutine to collect the exited child.
+	us := session.(*unixSession)
+	select {
+	case <-us.exitDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("child process was not reaped after exit")
+	}
+	closeStart := time.Now()
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(closeStart); elapsed >= terminateGrace/2 {
+		t.Fatalf("Close stalled %s waiting on an already-exited child", elapsed)
+	}
+	if code := session.ExitCode(); code != 42 {
+		t.Fatalf("ExitCode() = %d, want 42", code)
+	}
+}

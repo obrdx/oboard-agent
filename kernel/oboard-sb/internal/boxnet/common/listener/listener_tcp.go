@@ -34,7 +34,12 @@ func (l *Listener) ListenTCP() (net.Listener, error) {
 		listenConfig    net.ListenConfig
 		followInterface func(conn syscall.Conn)
 	)
-	listenConfig.Control = control.Append(listenConfig.Control, proxydscp.From(l.ctx).Control)
+	dscpManager := proxydscp.From(l.ctx)
+	var dscpMarked bool
+	listenConfig.Control = control.Append(listenConfig.Control, func(network, address string, conn syscall.RawConn) error {
+		dscpMarked = dscpManager.ControlListener(network, address, conn)
+		return nil
+	})
 	if l.listenOptions.BindInterface != "" {
 		var bindFunc control.Func
 		bindFunc, followInterface = l.followBindInterface()
@@ -90,7 +95,11 @@ func (l *Listener) ListenTCP() (net.Listener, error) {
 		followInterface(tcpListener.(syscall.Conn))
 	}
 	l.logger.Info("tcp server started at ", tcpListener.Addr())
-	proxydscp.From(l.ctx).Track(tcpListener)
+	if tl, ok := tcpListener.(*net.TCPListener); ok {
+		dscpManager.TrackListener(tl, dscpMarked)
+	} else {
+		dscpManager.Track(tcpListener)
+	}
 	l.tcpListener = tcpListener
 	return tcpListener, err
 }

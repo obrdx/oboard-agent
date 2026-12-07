@@ -175,11 +175,13 @@ func (s *PSKService) NewConnection(ctx context.Context, conn net.Conn, source M.
 			return errInvalidUDPTunnelRequest
 		}
 		record.Release()
-		err = bound.newPacketConnection(admitted, &serverPacketConn{Conn: conn, service: bound, reader: r}, source, onClose)
-		if err == nil {
-			finish(true)
+		cachedConn, destination, err := bound.preparePacketConnection(&serverPacketConn{Conn: conn, service: bound, reader: r})
+		if err != nil {
+			return err
 		}
-		return err
+		finish(true)
+		bound.handler.NewPacketConnectionEx(admitted, cachedConn, source, destination, onClose)
+		return nil
 	case snell.CommandPing:
 		record.Release()
 		_, err = writeFirstRecord(conn, s.mode, matched.PSK, profile, []byte{snell.ReplyPong})

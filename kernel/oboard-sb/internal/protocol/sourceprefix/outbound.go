@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/boxnet/common/dialer"
+	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/restrictedtarget"
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
 	C "github.com/sagernet/sing-box/constant"
@@ -118,9 +119,15 @@ func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 }
 
 func (o *Outbound) resolve(ctx context.Context, destination M.Socksaddr) ([]netip.Addr, error) {
+	metadata := adapter.ContextFrom(ctx)
+	restricted := metadata != nil && metadata.InboundType == "ssh"
 	if destination.IsIP() {
-		if o.prefix.Addr().Is4() == destination.Addr.Is4() {
-			return []netip.Addr{destination.Addr}, nil
+		addr := destination.Addr.Unmap()
+		if restricted && !restrictedtarget.Public(addr) {
+			return nil, fmt.Errorf("restricted SSH destination is not public")
+		}
+		if o.prefix.Addr().Is4() == addr.Is4() {
+			return []netip.Addr{addr}, nil
 		}
 		return nil, fmt.Errorf("source-prefix %s cannot connect to a different address family", o.prefix)
 	}
@@ -138,10 +145,21 @@ func (o *Outbound) resolve(ctx context.Context, destination M.Socksaddr) ([]neti
 	if err != nil {
 		return nil, E.Cause(err, "resolve source-prefix destination")
 	}
-	if len(addresses) == 0 {
+	unmapped := make([]netip.Addr, 0, len(addresses))
+	for _, address := range addresses {
+		addr := address.Unmap()
+		if !addr.IsValid() {
+			continue
+		}
+		if restricted && !restrictedtarget.Public(addr) {
+			return nil, fmt.Errorf("restricted SSH DNS answer is not public")
+		}
+		unmapped = append(unmapped, addr)
+	}
+	if len(unmapped) == 0 {
 		return nil, fmt.Errorf("source-prefix destination %s has no matching addresses", destination.Fqdn)
 	}
-	return addresses, nil
+	return unmapped, nil
 }
 
 func (o *Outbound) newDialer(ctx context.Context, source netip.Addr) (N.Dialer, error) {

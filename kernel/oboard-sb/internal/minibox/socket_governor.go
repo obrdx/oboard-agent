@@ -38,6 +38,7 @@ type socketGovernorProfile struct {
 type SocketBufferGovernor struct {
 	mu            sync.Mutex
 	enabled       bool
+	disabled      atomic.Bool
 	profile       socketGovernorProfile
 	pressureBytes uint64
 	active        atomic.Int64
@@ -46,6 +47,7 @@ type SocketBufferGovernor struct {
 	stableSince   time.Time
 	lastChanged   time.Time
 	lastError     string
+	applyCap      func(int) error
 }
 
 func StartAdaptiveSocketGovernor(ctx context.Context, tuning RuntimeTuning) *SocketBufferGovernor {
@@ -56,10 +58,13 @@ func StartAdaptiveSocketGovernor(ctx context.Context, tuning RuntimeTuning) *Soc
 		pressureBytes: memoryReclaimThreshold(tuning),
 	}
 	if !governor.enabled {
+		governor.disabled.Store(true)
 		return governor
 	}
 	governor.setMode("peak", profile.peakCap)
-	go governor.run(ctx)
+	if !governor.disabled.Load() {
+		go governor.run(ctx)
+	}
 	return governor
 }
 
@@ -101,7 +106,7 @@ func adaptiveSocketGovernorProfile(memory uint64) socketGovernorProfile {
 }
 
 func (g *SocketBufferGovernor) ObserveConnections(active int64) {
-	if g == nil || !g.enabled {
+	if g == nil || g.disabled.Load() {
 		return
 	}
 	if active < 0 {
@@ -109,9 +114,9 @@ func (g *SocketBufferGovernor) ObserveConnections(active int64) {
 	}
 	g.active.Store(active)
 	if active >= g.profile.highWatermark {
-		g.setMode("safe", g.profile.safeCap)
+		g.demoteMode("safe", g.profile.safeCap)
 	} else if active >= g.profile.balancedWatermark {
-		g.setMode("balanced", g.profile.balancedCap)
+		g.demoteMode("balanced", g.profile.balancedCap)
 	}
 }
 
@@ -119,6 +124,9 @@ func (g *SocketBufferGovernor) run(ctx context.Context) {
 	ticker := time.NewTicker(g.profile.checkInterval)
 	defer ticker.Stop()
 	for {
+		if g.disabled.Load() {
+			return
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -129,6 +137,9 @@ func (g *SocketBufferGovernor) run(ctx context.Context) {
 }
 
 func (g *SocketBufferGovernor) evaluate(now time.Time, currentMemory uint64) {
+	if g == nil || g.disabled.Load() {
+		return
+	}
 	active := g.active.Load()
 	pressured := g.pressureBytes > 0 && currentMemory >= g.pressureBytes
 	if active >= g.profile.highWatermark || pressured {
@@ -146,6 +157,10 @@ func (g *SocketBufferGovernor) evaluate(now time.Time, currentMemory uint64) {
 	}
 
 	g.mu.Lock()
+	if !g.enabled || g.disabled.Load() {
+		g.mu.Unlock()
+		return
+	}
 	targetMode, targetCap := "peak", g.profile.peakCap
 	if active >= g.profile.balancedWatermark {
 		targetMode, targetCap = "balanced", g.profile.balancedCap
@@ -166,14 +181,43 @@ func (g *SocketBufferGovernor) evaluate(now time.Time, currentMemory uint64) {
 	}
 }
 
+func (g *SocketBufferGovernor) demoteMode(mode string, capBytes int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.enabled || g.disabled.Load() {
+		return
+	}
+	// Never promote from safe -> balanced on connection close; evaluate() owns
+	// all promotions after hysteresis and memory-pressure checks.
+	if mode == "balanced" && g.mode == "safe" {
+		return
+	}
+	g.stableSince = time.Time{}
+	g.setModeLocked(mode, capBytes)
+}
+
 func (g *SocketBufferGovernor) setMode(mode string, capBytes int) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if !g.enabled || (g.mode == mode && g.currentCap == capBytes) {
+	g.setModeLocked(mode, capBytes)
+}
+
+func (g *SocketBufferGovernor) setModeLocked(mode string, capBytes int) {
+	if !g.enabled || g.disabled.Load() || (g.mode == mode && g.currentCap == capBytes) {
 		return
 	}
-	if err := setLinuxTCPBufferCap(capBytes); err != nil {
+	applyFn := g.applyCap
+	if applyFn == nil {
+		applyFn = setLinuxTCPBufferCap
+	}
+	if err := applyFn(capBytes); err != nil {
 		g.lastError = err.Error()
+		if isPermanentProcfsWriteError(err) {
+			g.enabled = false
+			g.disabled.Store(true)
+			log.Printf("kernel socket governor disabled: %v", err)
+			return
+		}
 		log.Printf("kernel socket governor: %v", err)
 		return
 	}

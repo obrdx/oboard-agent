@@ -76,7 +76,7 @@ func (r *Runner) collectConnectionPresenceDelta(ctx context.Context) (connection
 		events = append(pending, events...)
 	}
 	dropped += pendingDropped
-	kept, expired := dropExpiredPresenceEvents(events, time.Now().UTC())
+	kept, expired := dropExpiredPresenceEvents(events, r.clock.Now().UTC())
 	return connectionPresenceDelta{Events: kept, DroppedCount: dropped + expired}, coreErr
 }
 

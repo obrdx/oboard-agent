@@ -144,7 +144,10 @@ func (c *runtimeClock) restore() {
 	if err != nil {
 		return
 	}
-	if len(c.key) == stealth.KeyLen && stealth.IsEncrypted(data) {
+	if len(c.key) == stealth.KeyLen {
+		if !stealth.IsEncrypted(data) {
+			return
+		}
 		if data, err = stealth.Decrypt(c.key, data); err != nil {
 			return
 		}

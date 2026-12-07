@@ -10,6 +10,8 @@ func TestRedactCredentials(t *testing.T) {
 		"token=supersecret stage=apply",
 		"password: supersecret",
 		"Bearer supersecret",
+		"Authorization: Bearer supersecret",
+		"authorization=Bearer supersecret",
 		"https://user:supersecret@example.test",
 		"oproto://oproto-psk-v1:supersecret@example.test:443/",
 		"{\"psk\":\"supersecret\"}",

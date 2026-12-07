@@ -1,6 +1,8 @@
 package authorization
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -231,5 +233,101 @@ func TestIdenticalSnapshotLiftsStaleDenialOfGrantedKey(t *testing.T) {
 	}
 	if !store.Allows("k", now) {
 		t.Fatal("stale denial still blocks a granted key")
+	}
+}
+
+func TestAuthorizationStoreRecoversAfterTransientDiskWriteFailure(t *testing.T) {
+	now := time.Now().UTC()
+	dir := t.TempDir()
+	goodPath := filepath.Join(dir, "authorization.json")
+	store := NewStore(goodPath, nil)
+	rev1 := &Lease{
+		Revision: 1,
+		IssuedAt: now.Format(time.RFC3339Nano),
+		Grants:   map[string]string{"a": now.Add(MaxLifetime).Format(time.RFC3339Nano)},
+	}
+	if err := store.Update(rev1); err != nil {
+		t.Fatal(err)
+	}
+	if !store.Allows("a", now) {
+		t.Fatal("expected rev1 to allow a")
+	}
+
+	// Simulate transient disk failure by pointing path beneath a regular file so MkdirAll fails for both files.
+	blockedPath := filepath.Join(goodPath, "blocked", "authorization.json")
+	store.path = blockedPath
+	rev2 := &Lease{
+		Revision: 2,
+		IssuedAt: now.Add(time.Second).Format(time.RFC3339Nano),
+		Grants:   map[string]string{"b": now.Add(MaxLifetime).Format(time.RFC3339Nano)},
+		Denied:   []string{"a"},
+	}
+	if err := store.Update(rev2); err == nil {
+		t.Fatal("expected disk write failure")
+	}
+	// While disk is broken, store must fail closed.
+	if store.Allows("a", now) || store.Allows("b", now) {
+		t.Fatal("store must fail closed while writeErr is active")
+	}
+
+	// Simulate disk recovery: subsequent valid Update must clear writeErr and serve.
+	store.path = goodPath
+	if err := store.Update(rev2); err != nil {
+		t.Fatalf("expected recovery update to succeed, got %v", err)
+	}
+	if store.Allows("a", now.Add(time.Second)) {
+		t.Fatal("denied key a must stay denied after recovery")
+	}
+	if !store.Allows("b", now.Add(time.Second)) {
+		t.Fatal("store stayed permanently wedged after disk recovered")
+	}
+
+	// Also verify Deny transient failure -> recovery.
+	store.path = blockedPath
+	if err := store.Deny([]string{"b"}, 3); err == nil {
+		t.Fatal("expected Deny write failure")
+	}
+	if store.Allows("b", now.Add(2*time.Second)) {
+		t.Fatal("b must be denied in memory immediately")
+	}
+	store.path = goodPath
+	if err := store.Deny([]string{"b"}, 3); err != nil {
+		t.Fatalf("expected Deny retry after recovery to succeed, got %v", err)
+	}
+	if !store.Denied("b") || store.Allows("b", now.Add(2*time.Second)) {
+		t.Fatal("b should stay denied after Deny recovery")
+	}
+}
+
+func TestLeaseRejectsNonMonotonicOfflineGrantAndDenyCapacityError(t *testing.T) {
+	now := time.Date(2026, 10, 25, 0, 0, 0, 0, time.UTC)
+	lease := &Lease{
+		Revision:                 1,
+		IssuedAt:                 now.Format(time.RFC3339Nano),
+		ExpiresAt:                now.Add(MaxLifetime).Format(time.RFC3339Nano),
+		ContinueWhenDisconnected: true,
+		Grants:                   map[string]string{"short": now.Add(time.Minute).Format(time.RFC3339Nano)},
+		OfflineGrants:            map[string]string{"short": now.Add(10 * time.Minute).Format(time.RFC3339Nano)},
+	}
+	if err := lease.Validate(); err == nil {
+		t.Fatal("expected non-monotonic offline grant extending past early grantEnd to fail Validate")
+	}
+	// Equal deadline (grantEnd == offlineEnd < expires) is valid and monotonic.
+	lease.OfflineGrants["short"] = now.Add(time.Minute).Format(time.RFC3339Nano)
+	if err := lease.Validate(); err != nil {
+		t.Fatalf("expected matching early deadline to validate: %v", err)
+	}
+	if lease.Allows("short", now.Add(MaxLifetime)) {
+		t.Fatal("expired early grant must not re-allow at lease expiry")
+	}
+
+	// Verify Deny returns ErrDenyCapacityExceeded when full with non-prunable entries.
+	store := NewStore("", nil)
+	store.SetClock(func() time.Time { return now })
+	for i := 0; i < maxDeniedKeys; i++ {
+		store.denied[fmt.Sprintf("k-%d", i)] = deniedEntry{Revision: 10, At: now.Format(time.RFC3339Nano)}
+	}
+	if err := store.Deny([]string{"overflow"}, 10); !errors.Is(err, ErrDenyCapacityExceeded) {
+		t.Fatalf("expected ErrDenyCapacityExceeded, got %v", err)
 	}
 }

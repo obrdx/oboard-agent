@@ -624,7 +624,14 @@ func (r *Runner) loadLatencyProbeStateLocked() {
 		return
 	}
 	r.latencyProbeState = state
-	r.pruneLatencyProbeStateLocked(time.Now().UTC())
+	r.pruneLatencyProbeStateLocked(r.latencyProbeNow())
+}
+
+func (r *Runner) latencyProbeNow() time.Time {
+	if r != nil && r.clock != nil {
+		return r.clock.Now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 func (r *Runner) persistLatencyProbeStateLocked() error {
@@ -736,8 +743,8 @@ func (r *Runner) startLatencyProbeLoop(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				return
-			case now := <-ticker.C:
-				r.runLatencyProbeIfDue(ctx, now.UTC())
+			case <-ticker.C:
+				r.runLatencyProbeIfDue(ctx, r.latencyProbeNow())
 			}
 		}
 	}()

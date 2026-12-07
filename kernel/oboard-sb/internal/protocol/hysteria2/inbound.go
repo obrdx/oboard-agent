@@ -105,13 +105,13 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			}
 		case C.Hysterai2MasqueradeTypeString:
 			masqueradeHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if options.Masquerade.StringOptions.StatusCode != 0 {
-					w.WriteHeader(options.Masquerade.StringOptions.StatusCode)
-				}
 				for key, values := range options.Masquerade.StringOptions.Headers {
 					for _, value := range values {
 						w.Header().Add(key, value)
 					}
+				}
+				if options.Masquerade.StringOptions.StatusCode != 0 {
+					w.WriteHeader(options.Masquerade.StringOptions.StatusCode)
 				}
 				w.Write([]byte(options.Masquerade.StringOptions.Content))
 			})

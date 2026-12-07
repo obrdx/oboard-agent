@@ -110,6 +110,7 @@ func testSpec(t *testing.T, server string) openvpn.Spec {
 func testPool(t *testing.T, connector *fakeConnector, hot int) *Pool {
 	t.Helper()
 	pool := newPool("vpngate-7", OutboundOptions{PoolID: 7, HotStandby: &hot, HealthIntervalSeconds: 60}, nil, connector.connect)
+	pool.startLoops()
 	t.Cleanup(func() { _ = pool.Close() })
 	return pool
 }
@@ -320,5 +321,48 @@ func TestOptionsRequireMatchingTag(t *testing.T) {
 	options.Detour = "direct"
 	if err := options.normalize("vpngate-3"); err == nil {
 		t.Fatal("detour must be rejected: the pool may not route through another outbound")
+	}
+}
+
+type failingPacketSession struct {
+	*fakeSession
+	packetErr error
+}
+
+func (s *failingPacketSession) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	if s.packetErr != nil {
+		return nil, s.packetErr
+	}
+	return net.ListenPacket("udp4", "127.0.0.1:0")
+}
+
+func TestPoolListenPacketFailsOverToStandby(t *testing.T) {
+	var mu sync.Mutex
+	sessions := map[string]*failingPacketSession{}
+	hot := 1
+	pool := newPool("vpngate-99", OutboundOptions{PoolID: 99, HotStandby: &hot, HealthIntervalSeconds: 60}, nil, func(_ context.Context, spec openvpn.Spec) (session, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		s := &failingPacketSession{fakeSession: newFakeSession(spec.Server)}
+		if spec.Server == "1.0.0.1" {
+			s.packetErr = openvpn.ErrTunnelClosed
+			_ = s.Close()
+		}
+		sessions[spec.Server] = s
+		return s, nil
+	})
+	pool.startLoops()
+	t.Cleanup(func() { _ = pool.Close() })
+	if err := pool.SetMembers(MembersUpdate{Revision: 1, Members: []Member{testMember(t, "a", "1.0.0.1"), testMember(t, "b", "1.0.0.2")}}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "standby b up", func() bool { return pool.Status().Healthy >= 1 })
+	pc, err := pool.ListenPacket(context.Background(), M.ParseSocksaddr("1.1.1.1:53"))
+	if err != nil {
+		t.Fatalf("ListenPacket did not fail over to standby: %v", err)
+	}
+	_ = pc.Close()
+	if got := pool.Status().ActiveMember; got != "b" {
+		t.Fatalf("expected active member b after ListenPacket failover, got %q", got)
 	}
 }

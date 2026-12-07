@@ -60,7 +60,7 @@ func TestBuildTerminalEnvironmentDoesNotInheritProcess(t *testing.T) {
 func TestEnvironmentFileLoadedOnlyInLogin(t *testing.T) {
 	dir := t.TempDir()
 	envFile := filepath.Join(dir, "environment")
-	if err := os.WriteFile(envFile, []byte("OBOARD_ENV_TEST=hello\nPATH=/opt/provider/bin:/usr/bin\nHOME=/tmp\nUSER=nobody\nSSH_CONNECTION=1.2.3.4 22\n"), 0o644); err != nil {
+	if err := os.WriteFile(envFile, []byte("CUSTOM_ENV_TEST=hello\nOBOARD_AGENT_TOKEN=secret\nPATH=/opt/provider/bin:/usr/bin\nHOME=/tmp\nUSER=nobody\nSSH_CONNECTION=1.2.3.4 22\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	account := Account{Username: "root", UID: 0, GID: 0, HomeDir: dir}
@@ -71,8 +71,11 @@ func TestEnvironmentFileLoadedOnlyInLogin(t *testing.T) {
 	if !sysLoaded {
 		t.Fatal("expected system environment loaded")
 	}
-	if value, _ := envLookup(login, "OBOARD_ENV_TEST"); value != "hello" {
-		t.Fatalf("login OBOARD_ENV_TEST=%q", value)
+	if value, _ := envLookup(login, "CUSTOM_ENV_TEST"); value != "hello" {
+		t.Fatalf("login CUSTOM_ENV_TEST=%q", value)
+	}
+	if _, ok := envLookup(login, "OBOARD_AGENT_TOKEN"); ok {
+		t.Fatal("OBOARD_AGENT_TOKEN leaked from environment file")
 	}
 	if value, _ := envLookup(login, "PATH"); value != "/opt/provider/bin:/usr/bin" {
 		t.Fatalf("login PATH=%q", value)
@@ -94,8 +97,8 @@ func TestEnvironmentFileLoadedOnlyInLogin(t *testing.T) {
 	if sysLoaded || termLoaded {
 		t.Fatal("minimal mode must not load environment files")
 	}
-	if _, ok := envLookup(minimal, "OBOARD_ENV_TEST"); ok {
-		t.Fatal("minimal mode loaded OBOARD_ENV_TEST")
+	if _, ok := envLookup(minimal, "CUSTOM_ENV_TEST"); ok {
+		t.Fatal("minimal mode loaded CUSTOM_ENV_TEST")
 	}
 }
 

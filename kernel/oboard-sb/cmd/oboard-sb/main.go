@@ -182,13 +182,6 @@ func main() {
 	go tracker.RunAuthorizationReaper(ctx)
 	socketGovernor := minibox.StartAdaptiveSocketGovernor(ctx, runtimeTuning)
 	tracker.SetSocketGovernor(socketGovernor)
-	if *api != "" {
-		go func() {
-			if err := serveHealth(ctx, *api, b, tracker, runtimeUsers, runtimeClock, runtimeTuning, memoryReclaimer, socketGovernor, runtimeConfig, dscp); err != nil && ctx.Err() == nil {
-				log.Println(err)
-			}
-		}()
-	}
 	if err := b.Start(); err != nil {
 		log.Fatal(err)
 	}
@@ -196,6 +189,13 @@ func main() {
 		log.Fatal(err)
 	}
 	runtimeConfig.Started.Store(true)
+	if *api != "" {
+		go func() {
+			if err := serveHealth(ctx, *api, b, tracker, runtimeUsers, runtimeClock, runtimeTuning, memoryReclaimer, socketGovernor, runtimeConfig, dscp); err != nil && ctx.Err() == nil {
+				log.Println(err)
+			}
+		}()
+	}
 	<-ctx.Done()
 	if err := b.Close(); err != nil {
 		log.Println(err)
@@ -242,92 +242,7 @@ func serveHealth(ctx context.Context, listen string, instance *box.Box, tracker 
 	if err := validateLocalAPIListen(listen); err != nil {
 		return err
 	}
-	mux := http.NewServeMux()
-	if len(dscp) > 0 && strings.HasPrefix(listen, "unix:") {
-		mux.HandleFunc("/proxy/dscp", dscp[0].Handler)
-	}
-	registerRuntimeStatusHandler(mux, runtimeConfig)
-	registerOutboundEgressHandler(mux, instance)
-	if strings.HasPrefix(listen, "unix:") {
-		mux.Handle("/outbounds/check", newStandaloneOutboundCheckHandler(runtimeClock))
-		mux.Handle("/outbounds/mesh-probe", newMeshOutboundProbeHandler(runtimeClock))
-	}
-	registerOutboundRelayHandlers(mux, listen, instance)
-	registerRouteRelayHandlers(mux, listen, instance)
-	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprintln(w, "ok") })
-	mux.HandleFunc("/version", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"name": "oboard-sb", "version": version.Version, "build": version.Build, "commit": version.Commit, "built_at": version.Date, "sing_box_version": C.Version, "supported_protocols": minibox.SupportedProtocols, "capabilities": kernelCapabilities, "resource_profile": tuning.Profile, "memory_class": tuning.MemoryClass, "virtualization": tuning.Virtualization, "container": tuning.Container, "effective_memory_bytes": tuning.EffectiveMemoryBytes, "gomaxprocs": runtime.GOMAXPROCS(0), "gc_percent": tuning.GCPercent, "memory_limit_bytes": tuning.MemoryLimitBytes, "memory_reclaimer": memoryReclaimer.Snapshot(), "socket_governor": socketGovernor.Snapshot()})
-	})
-	mux.HandleFunc("/resources", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"resource_profile": tuning.Profile, "memory_class": tuning.MemoryClass, "effective_memory_bytes": tuning.EffectiveMemoryBytes, "gomaxprocs": runtime.GOMAXPROCS(0), "gc_percent": tuning.GCPercent, "memory_limit_bytes": tuning.MemoryLimitBytes, "memory_reclaimer": memoryReclaimer.Snapshot(), "socket_governor": socketGovernor.Snapshot()})
-	})
-	mux.HandleFunc("/traffic/snapshot", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"items": tracker.Snapshot(), "time": runtimeClock.Now().UTC().Format(time.RFC3339Nano)})
-	})
-	mux.HandleFunc("/connections/drain", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(tracker.DrainConnectionAuditSnapshot())
-	})
-	mux.HandleFunc("/connections/presence/drain", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(tracker.DrainConnectionPresenceEvents())
-	})
-	mux.HandleFunc("/connections/config", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		r.Body = http.MaxBytesReader(w, r.Body, 1024)
-		var req struct {
-			Enabled bool `json:"enabled"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		tracker.SetConnectionAuditEnabled(req.Enabled)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "enabled": tracker.ConnectionAuditEnabled()})
-	})
-	mux.HandleFunc("/traffic/policy", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-		var req struct {
-			Policies     map[string]minibox.RuntimeUserLimit              `json:"policies"`
-			Acknowledged map[string]minibox.TrafficCounterAcknowledgement `json:"acknowledged"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		// The Controller baseline already contains accepted reports. Advance the
-		// local counter checkpoints first so a policy refresh cannot momentarily
-		// double count and disconnect healthy sessions.
-		tracker.AcknowledgeTraffic(req.Acknowledged)
-		tracker.UpdatePolicies(req.Policies)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
-	})
-	registerActivityHandlers(mux, listen, tracker)
-	registerClockConfigHandler(mux, listen, runtimeClock)
-	registerAuthorizationHandler(mux, listen, tracker)
-	registerUsersHandler(mux, listen, runtimeUsers)
-	registerVPNGateHandlers(mux, listen, vpngatepool.Lookup, vpngatepool.Snapshot)
-	registerOProtoStatsHandler(mux, listen, instance)
+	mux := buildLocalAPIMux(listen, instance, tracker, runtimeUsers, runtimeClock, tuning, memoryReclaimer, socketGovernor, runtimeConfig, dscp...)
 
 	var (
 		ln         net.Listener
@@ -362,18 +277,111 @@ func serveHealth(ctx context.Context, listen string, instance *box.Box, tracker 
 	return srv.Serve(ln)
 }
 
+func buildLocalAPIMux(listen string, instance *box.Box, tracker *minibox.RateLimitTracker, runtimeUsers *minibox.RuntimeUsers, runtimeClock *minibox.RuntimeClock, tuning minibox.RuntimeTuning, memoryReclaimer *minibox.MemoryReclaimer, socketGovernor *minibox.SocketBufferGovernor, runtimeConfig runtimeConfigState, dscp ...*proxydscp.Manager) *http.ServeMux {
+	mux := http.NewServeMux()
+	registerRuntimeStatusHandler(mux, runtimeConfig)
+	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) { _, _ = fmt.Fprintln(w, "ok") })
+	mux.HandleFunc("/version", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"name": "oboard-sb", "version": version.Version, "build": version.Build, "commit": version.Commit, "built_at": version.Date, "sing_box_version": C.Version, "supported_protocols": minibox.SupportedProtocols, "capabilities": kernelCapabilities, "resource_profile": tuning.Profile, "memory_class": tuning.MemoryClass, "virtualization": tuning.Virtualization, "container": tuning.Container, "effective_memory_bytes": tuning.EffectiveMemoryBytes, "gomaxprocs": runtime.GOMAXPROCS(0), "gc_percent": tuning.GCPercent, "memory_limit_bytes": tuning.MemoryLimitBytes, "memory_reclaimer": memoryReclaimer.Snapshot(), "socket_governor": socketGovernor.Snapshot()})
+	})
+	mux.HandleFunc("/resources", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"resource_profile": tuning.Profile, "memory_class": tuning.MemoryClass, "effective_memory_bytes": tuning.EffectiveMemoryBytes, "gomaxprocs": runtime.GOMAXPROCS(0), "gc_percent": tuning.GCPercent, "memory_limit_bytes": tuning.MemoryLimitBytes, "memory_reclaimer": memoryReclaimer.Snapshot(), "socket_governor": socketGovernor.Snapshot()})
+	})
+	if strings.HasPrefix(listen, "unix:") {
+		if len(dscp) > 0 && dscp[0] != nil {
+			mux.HandleFunc("/proxy/dscp", dscp[0].Handler)
+		}
+		registerOutboundEgressHandler(mux, instance, runtimeClock)
+		mux.Handle("/outbounds/check", newStandaloneOutboundCheckHandler(runtimeClock))
+		mux.Handle("/outbounds/mesh-probe", newMeshOutboundProbeHandler(runtimeClock))
+		mux.HandleFunc("/traffic/snapshot", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			now := time.Now()
+			if runtimeClock != nil {
+				now = runtimeClock.Now()
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": tracker.Snapshot(), "time": now.UTC().Format(time.RFC3339Nano)})
+		})
+		mux.HandleFunc("/connections/drain", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(tracker.DrainConnectionAuditSnapshot())
+		})
+		mux.HandleFunc("/connections/presence/drain", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(tracker.DrainConnectionPresenceEvents())
+		})
+		mux.HandleFunc("/connections/config", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, 1024)
+			var req struct {
+				Enabled bool `json:"enabled"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			tracker.SetConnectionAuditEnabled(req.Enabled)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "enabled": tracker.ConnectionAuditEnabled()})
+		})
+		mux.HandleFunc("/traffic/policy", func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+			var req struct {
+				Policies     map[string]minibox.RuntimeUserLimit              `json:"policies"`
+				Acknowledged map[string]minibox.TrafficCounterAcknowledgement `json:"acknowledged"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			// The Controller baseline already contains accepted reports. Advance the
+			// local counter checkpoints first so a policy refresh cannot momentarily
+			// double count and disconnect healthy sessions.
+			tracker.AcknowledgeTraffic(req.Acknowledged)
+			tracker.UpdatePolicies(req.Policies)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		})
+	}
+	registerOutboundRelayHandlers(mux, listen, instance)
+	registerRouteRelayHandlers(mux, listen, instance)
+	registerActivityHandlers(mux, listen, tracker)
+	registerClockConfigHandler(mux, listen, runtimeClock)
+	registerAuthorizationHandler(mux, listen, tracker)
+	registerUsersHandler(mux, listen, runtimeUsers)
+	registerVPNGateHandlers(mux, listen, vpngatepool.Lookup, vpngatepool.Snapshot)
+	registerOProtoStatsHandler(mux, listen, instance)
+	return mux
+}
+
 // registerRuntimeStatusHandler exposes the identity of the configuration this
 // process loaded and of the executable it was started from. It returns digests
 // and build identifiers only; configuration content, credentials, and file
 // paths never leave the kernel.
 //
-// The local API serves before the box starts, because Agent pushes the clock,
-// DSCP, authorization, and pool members into a starting kernel. Until start
-// and runtime-user restore succeed the endpoint answers 503 with
-// state=starting and no configuration identity: a loaded configuration whose
-// inbounds are not listening yet, or whose start is about to fail, is not a
-// converged kernel. The runtime security profile is already applied by then
-// and is reported in both states.
+// The local API starts only after the box starts and runtime users are
+// restored, preventing Agent API calls from racing with startup or observing an
+// uninitialized runtime user state. If queried before Started is set, the
+// endpoint answers 503 with state=starting and no configuration identity. The
+// runtime security profile is already applied by then and is reported in both
+// states.
 //
 // The build identity is what makes an upgrade verifiable. Replacing the binary
 // on disk does not touch the running process, so Agent has to be able to ask

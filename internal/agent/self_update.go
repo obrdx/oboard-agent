@@ -718,10 +718,12 @@ func stagedExecutable(dir, name string) (string, error) {
 	if executableSuffix == "" {
 		return path, nil
 	}
-	if err := os.Rename(path, path+executableSuffix); err != nil {
+	target := path + executableSuffix
+	_ = os.Remove(target)
+	if err := os.Rename(path, target); err != nil {
 		return "", err
 	}
-	return path + executableSuffix, nil
+	return target, nil
 }
 
 func preserveExistingReleaseFile(item *stagedReleaseFile, stagingPrefix string) error {

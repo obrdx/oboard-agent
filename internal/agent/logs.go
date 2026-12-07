@@ -40,24 +40,35 @@ type logFileState = LogFileState
 
 func (r *Runner) managedLogs() []managedLog {
 	cfg := r.Config()
-	coreService := strings.TrimSpace(r.coreService())
-	if coreService == "" {
-		coreService = "oboard-sb"
-	}
 	agentMax, agentBackups := applyLogTotalBudget(int64(cfg.LogMaxMB)<<20, cfg.LogBackups, agentLogTotalBudgetBytes)
 	coreMax, coreBackups := applyLogTotalBudget(int64(cfg.CoreLogMaxMB)<<20, cfg.CoreLogBackups, coreLogTotalBudgetBytes)
 	return []managedLog{
-		{Service: "agent", Path: r.serviceLogPath(r.agentService()), MaxBytes: agentMax, Backups: agentBackups},
-		{Service: "core", Path: r.serviceLogPath(coreService), MaxBytes: coreMax, Backups: coreBackups},
+		{Service: "agent", Path: r.agentLogPath(), MaxBytes: agentMax, Backups: agentBackups},
+		{Service: "core", Path: r.coreLogPath(), MaxBytes: coreMax, Backups: coreBackups},
 	}
 }
 
-func (r *Runner) serviceLogPath(service string) string {
-	dir := strings.TrimSpace(r.logDir)
-	if dir == "" {
-		dir = "/var/log"
+func (r *Runner) logBaseDir() string {
+	if dir := strings.TrimSpace(r.logDir); dir != "" {
+		return dir
 	}
-	return filepath.Join(dir, service+".log")
+	return platformLogDir()
+}
+
+func (r *Runner) logFilePath(logName string) string {
+	return filepath.Join(r.logBaseDir(), logName+".log")
+}
+
+func (r *Runner) serviceLogPath(service string) string {
+	service = strings.TrimSpace(service)
+	switch service {
+	case r.agentService(), "oboard-agent", "agent":
+		return r.agentLogPath()
+	case r.coreService(), "oboard-sb", "core":
+		return r.coreLogPath()
+	default:
+		return r.logFilePath(service)
+	}
 }
 
 func (r *Runner) logPolicySummary() map[string]any {
@@ -107,9 +118,9 @@ func (r *Runner) startLogMaintenance(ctx context.Context) {
 				// level itself relax together.
 				r.refreshLogLevel()
 				// Refresh cadence from the current storage profile and level.
-				// The base interval stays a local: writing the Runner field
-				// here would race the configuration-update path that owns it.
+				r.logMu.Lock()
 				base := r.logMaintenanceEvery
+				r.logMu.Unlock()
 				if cur := r.storageProfile(); cur != "" {
 					base = logMaintenanceIntervalForProfile(cur)
 				}

@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/boxnet/common/dialer"
 	"github.com/enfein/mieru/v3/apis/client"
@@ -32,8 +33,11 @@ func RegisterOutbound(registry *outbound.Registry) {
 
 type Outbound struct {
 	outbound.Adapter
-	logger log.ContextLogger
-	client client.Client
+	logger  log.ContextLogger
+	client  client.Client
+	stateMu sync.Mutex
+	started bool
+	closed  bool
 }
 
 var _ adapter.Outbound = (*Outbound)(nil)
@@ -48,7 +52,17 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger
 	if options.ServerIsDomain() && dnsRouter == nil {
 		return nil, fmt.Errorf("missing DNS router for mieru server domain")
 	}
-	config, err := buildClientConfig(options, mieruDialer{dialer: outboundDialer}, dnsResolver{router: dnsRouter})
+	var dnsOptions adapter.DNSQueryOptions
+	if options.DialerOptions.DomainResolver != nil && options.DialerOptions.DomainResolver.Server != "" {
+		dnsOptions, err = dialer.NewDNSQueryOptions(ctx, options.DialerOptions.DomainResolver, true)
+		if err != nil {
+			return nil, fmt.Errorf("build mieru domain resolver options: %w", err)
+		}
+	}
+	if dnsOptions.Strategy == C.DomainStrategyAsIS && options.DialerOptions.DomainStrategy != 0 {
+		dnsOptions.Strategy = C.DomainStrategy(options.DialerOptions.DomainStrategy)
+	}
+	config, err := buildClientConfig(options, mieruDialer{dialer: outboundDialer}, dnsResolver{router: dnsRouter, options: dnsOptions})
 	if err != nil {
 		return nil, fmt.Errorf("build mieru client config: %w", err)
 	}
@@ -56,15 +70,34 @@ func NewOutbound(ctx context.Context, _ adapter.Router, logger log.ContextLogger
 	if err := mieruClient.Store(config); err != nil {
 		return nil, fmt.Errorf("store mieru client config: %w", err)
 	}
-	if err := mieruClient.Start(); err != nil {
-		_ = mieruClient.Stop()
-		return nil, fmt.Errorf("start mieru client: %w", err)
-	}
 	return &Outbound{
 		Adapter: outbound.NewAdapterWithDialerOptions(Type, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions),
 		logger:  logger,
 		client:  mieruClient,
 	}, nil
+}
+
+func (o *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if stage != adapter.StartStateStart {
+		return nil
+	}
+	o.stateMu.Lock()
+	defer o.stateMu.Unlock()
+	if o.closed {
+		return net.ErrClosed
+	}
+	if o.started {
+		return nil
+	}
+	if err := o.client.Start(); err != nil {
+		_ = o.client.Stop()
+		return fmt.Errorf("start mieru client: %w", err)
+	}
+	o.started = true
+	if scope != nil {
+		scope.Add(o.Close)
+	}
+	return nil
 }
 
 func (o *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -115,7 +148,18 @@ func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 }
 
 func (o *Outbound) Close() error {
-	return o.client.Stop()
+	o.stateMu.Lock()
+	if o.closed {
+		o.stateMu.Unlock()
+		return nil
+	}
+	o.closed = true
+	started := o.started
+	o.stateMu.Unlock()
+	if started && o.client.IsRunning() {
+		return o.client.Stop()
+	}
+	return nil
 }
 
 type mieruDialer struct {
@@ -136,7 +180,8 @@ func (d mieruDialer) ListenPacket(ctx context.Context, _ string, _ string, remot
 }
 
 type dnsResolver struct {
-	router adapter.DNSRouter
+	router  adapter.DNSRouter
+	options adapter.DNSQueryOptions
 }
 
 var _ common.DNSResolver = dnsResolver{}
@@ -145,7 +190,7 @@ func (r dnsResolver) LookupIP(ctx context.Context, network, host string) ([]net.
 	if r.router == nil {
 		return nil, fmt.Errorf("DNS router is unavailable")
 	}
-	queryOptions := adapter.DNSQueryOptions{}
+	queryOptions := r.options
 	switch network {
 	case "", "ip":
 	case "ip4":
