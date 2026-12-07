@@ -9,14 +9,6 @@ import (
 
 type AuthorizationLease = authorization.Lease
 
-type Role string
-
-const (
-	RoleAdmin    Role = "admin"
-	RoleOperator Role = "operator"
-	RoleViewer   Role = "viewer"
-)
-
 type Protocol string
 
 const (
@@ -38,15 +30,6 @@ const (
 	ServerDegraded ServerStatus = "degraded"
 )
 
-type EntryIPMode string
-
-const (
-	EntryIPModeAuto   EntryIPMode = "auto"
-	EntryIPModeIPv4   EntryIPMode = "ipv4"
-	EntryIPModeIPv6   EntryIPMode = "ipv6"
-	EntryIPModeCustom EntryIPMode = "custom"
-)
-
 type IPStack string
 
 const (
@@ -56,14 +39,6 @@ const (
 	IPStackDualStack  IPStack = "dual_stack"
 	IPStackPreferIPv4 IPStack = "prefer_ipv4"
 	IPStackPreferIPv6 IPStack = "prefer_ipv6"
-)
-
-type UDPInboundMode string
-
-const (
-	UDPInboundAllow UDPInboundMode = "allow"
-	UDPInboundBlock UDPInboundMode = "block"
-	UDPInboundUoT   UDPInboundMode = "uot"
 )
 
 type DNSTransport string
@@ -101,22 +76,6 @@ const (
 	TimeCorrectionNTP  TimeCorrectionMode = "ntp"
 )
 
-type RouteAction string
-
-const (
-	RouteActionDirect   RouteAction = "direct"
-	RouteActionBlock    RouteAction = "block"
-	RouteActionOutbound RouteAction = "outbound"
-	RouteActionExternal RouteAction = "external"
-)
-
-type ExternalOutboundScope string
-
-const (
-	ExternalOutboundScopeGlobal ExternalOutboundScope = "global"
-	ExternalOutboundScopeServer ExternalOutboundScope = "server"
-)
-
 type WARPStatus string
 
 const (
@@ -125,349 +84,6 @@ const (
 	WARPStatusReady     WARPStatus = "ready"
 	WARPStatusFailed    WARPStatus = "failed"
 )
-
-type User struct {
-	ID                int64     `json:"id"`
-	Username          string    `json:"username"`
-	PasswordHash      string    `json:"-"`
-	Role              Role      `json:"role"`
-	Status            string    `json:"status"`
-	ProxyUUID         string    `json:"proxy_uuid"`
-	ProxyPassword     string    `json:"proxy_password"`
-	SpeedLimitMbps    int       `json:"speed_limit_mbps"`
-	TrafficLimitBytes int64     `json:"traffic_limit_bytes"`
-	TrafficUsedBytes  int64     `json:"traffic_used_bytes"`
-	TrafficResetMode  string    `json:"traffic_reset_mode"`
-	TrafficResetDay   int       `json:"traffic_reset_day"`
-	TrafficPeriodKey  string    `json:"traffic_period_key,omitempty"`
-	TrafficPeriodEnd  string    `json:"traffic_period_end,omitempty"`
-	TrafficQuotaState string    `json:"traffic_quota_state,omitempty"`
-	SubscriptionToken string    `json:"subscription_token,omitempty"`
-	CreatedAt         time.Time `json:"created_at"`
-	UpdatedAt         time.Time `json:"updated_at"`
-}
-
-type SubscriptionFormat string
-
-const (
-	SubscriptionFormatStash        SubscriptionFormat = "stash"
-	SubscriptionFormatClashMeta    SubscriptionFormat = "clash-meta"
-	SubscriptionFormatMihomo       SubscriptionFormat = "mihomo"
-	SubscriptionFormatSurfboard    SubscriptionFormat = "surfboard"
-	SubscriptionFormatSurge        SubscriptionFormat = "surge"
-	SubscriptionFormatSurgeMac     SubscriptionFormat = "surge-mac"
-	SubscriptionFormatLoon         SubscriptionFormat = "loon"
-	SubscriptionFormatEgern        SubscriptionFormat = "egern"
-	SubscriptionFormatShadowrocket SubscriptionFormat = "shadowrocket"
-	SubscriptionFormatQX           SubscriptionFormat = "qx"
-	SubscriptionFormatSingBox      SubscriptionFormat = "sing-box"
-	SubscriptionFormatV2Ray        SubscriptionFormat = "v2ray"
-	SubscriptionFormatV2RayURI     SubscriptionFormat = "v2ray-uri"
-	SubscriptionFormatClash        SubscriptionFormat = "clash"
-)
-
-type SubscriptionProfile struct {
-	ID          int64              `json:"id"`
-	Name        string             `json:"name"`
-	Format      SubscriptionFormat `json:"format"`
-	GroupName   string             `json:"group_name"`
-	Description string             `json:"description"`
-	ConfigJSON  string             `json:"config_json"`
-	Enabled     bool               `json:"enabled"`
-	CreatedAt   time.Time          `json:"created_at"`
-	UpdatedAt   time.Time          `json:"updated_at"`
-}
-
-type SubscriptionAssignment struct {
-	ID        int64     `json:"id"`
-	ProfileID int64     `json:"profile_id"`
-	UserID    int64     `json:"user_id"`
-	ServerID  *int64    `json:"server_id,omitempty"`
-	InboundID *int64    `json:"inbound_id,omitempty"`
-	GroupName string    `json:"group_name"`
-	Enabled   bool      `json:"enabled"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
-}
-
-type Server struct {
-	ID                 int64          `json:"id"`
-	Name               string         `json:"name"`
-	AgentID            string         `json:"agent_id"`
-	AgentTokenHash     string         `json:"-"`
-	EnrollmentHash     string         `json:"-"`
-	PublicIPv4         string         `json:"public_ipv4"`
-	PublicIPv6         string         `json:"public_ipv6"`
-	EntryIPMode        EntryIPMode    `json:"entry_ip_mode"`
-	ListenIP           string         `json:"listen_ip"`
-	IPStack            IPStack        `json:"ip_stack"`
-	UDPInboundMode     UDPInboundMode `json:"udp_inbound_mode"`
-	MTUMode            MTUMode        `json:"mtu_mode"`
-	MTUValue           int            `json:"mtu_value"`
-	MTUProbeHost       string         `json:"mtu_probe_host"`
-	MTUProbePort       int            `json:"mtu_probe_port"`
-	MTUOverheadBytes   int            `json:"mtu_overhead_bytes"`
-	PortRangeStart     int            `json:"port_range_start"`
-	PortRangeEnd       int            `json:"port_range_end"`
-	Status             ServerStatus   `json:"status"`
-	OS                 string         `json:"os"`
-	DistroID           string         `json:"distro_id"`
-	DistroVersion      string         `json:"distro_version"`
-	DistroName         string         `json:"distro_name"`
-	Libc               string         `json:"libc"`
-	ServiceManager     string         `json:"service_manager"`
-	PackageManager     string         `json:"package_manager"`
-	Arch               string         `json:"arch"`
-	Kernel             string         `json:"kernel"`
-	CPU                string         `json:"cpu"`
-	MemoryBytes        uint64         `json:"memory_bytes"`
-	CPUUsagePercent    float64        `json:"cpu_usage_percent"`
-	MemoryUsedBytes    uint64         `json:"memory_used_bytes"`
-	MemoryTotalBytes   uint64         `json:"memory_total_bytes"`
-	AgentMemoryBytes   uint64         `json:"agent_memory_bytes"`
-	DiskBytes          uint64         `json:"disk_bytes"`
-	DiskTotalBytes     uint64         `json:"disk_total_bytes"`
-	TCPConnectionCount uint64         `json:"tcp_connection_count"`
-	UDPConnectionCount uint64         `json:"udp_connection_count"`
-	ProcessCount       uint64         `json:"process_count"`
-	AgentVersion       string         `json:"agent_version"`
-	AgentBuild         string         `json:"agent_build"`
-	SingBoxVersion     string         `json:"sing_box_version"`
-	LastSeenAt         *time.Time     `json:"last_seen_at,omitempty"`
-	CreatedAt          time.Time      `json:"created_at"`
-	UpdatedAt          time.Time      `json:"updated_at"`
-}
-
-type Inbound struct {
-	ID              int64       `json:"id"`
-	ServerID        int64       `json:"server_id"`
-	Name            string      `json:"name"`
-	Protocol        Protocol    `json:"protocol"`
-	ListenIP        string      `json:"listen_ip"`
-	Port            int         `json:"port"`
-	EntryIPMode     EntryIPMode `json:"entry_ip_mode"`
-	ExternalIP      string      `json:"external_ip"`
-	DNSSyncEnabled  bool        `json:"dns_sync_enabled"`
-	DNSCredentialID *int64      `json:"dns_credential_id,omitempty"`
-	DNSDomain       string      `json:"dns_domain"`
-	DNSProxyEnabled bool        `json:"dns_proxy_enabled"`
-	DNSRecordTypes  string      `json:"dns_record_types"`
-	TLS             bool        `json:"tls"`
-	ConfigJSON      string      `json:"config_json"`
-	Enabled         bool        `json:"enabled"`
-	CreatedAt       time.Time   `json:"created_at"`
-	UpdatedAt       time.Time   `json:"updated_at"`
-}
-
-const (
-	CertificateModeExternal = "external"
-	CertificateModeAuto     = "auto"
-	CertificateModeExact    = "exact"
-	CertificateModeWildcard = "wildcard"
-	CertificateModeExplicit = "explicit"
-)
-
-const (
-	CertificateChallengeHTTP      = "http01"
-	CertificateChallengeDNS       = "dns01"
-	CertificateChallengeDNSManual = "dns01_manual"
-)
-
-const (
-	CertificateStatusPending     = "pending"
-	CertificateStatusIssuing     = "issuing"
-	CertificateStatusAwaitingDNS = "awaiting_dns"
-	CertificateStatusReady       = "ready"
-	CertificateStatusFailed      = "failed"
-)
-
-type InboundUser struct {
-	ID        int64     `json:"id"`
-	InboundID int64     `json:"inbound_id"`
-	UserID    int64     `json:"user_id"`
-	Enabled   bool      `json:"enabled"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
-}
-
-type AccessSubjectType string
-
-const (
-	AccessSubjectUser  AccessSubjectType = "user"
-	AccessSubjectGroup AccessSubjectType = "group"
-)
-
-type AccessScopeType string
-
-const (
-	AccessScopeGlobal  AccessScopeType = "global"
-	AccessScopeServer  AccessScopeType = "server"
-	AccessScopeInbound AccessScopeType = "inbound"
-)
-
-type UserGroup struct {
-	ID          int64     `json:"id"`
-	Name        string    `json:"name"`
-	Description string    `json:"description"`
-	Enabled     bool      `json:"enabled"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
-}
-
-type UserGroupMember struct {
-	ID        int64     `json:"id"`
-	GroupID   int64     `json:"group_id"`
-	UserID    int64     `json:"user_id"`
-	Enabled   bool      `json:"enabled"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
-}
-
-type InboundAccessGrant struct {
-	ID          int64             `json:"id"`
-	SubjectType AccessSubjectType `json:"subject_type"`
-	SubjectID   int64             `json:"subject_id"`
-	ScopeType   AccessScopeType   `json:"scope_type"`
-	ServerID    *int64            `json:"server_id,omitempty"`
-	InboundID   *int64            `json:"inbound_id,omitempty"`
-	Enabled     bool              `json:"enabled"`
-	CreatedAt   time.Time         `json:"created_at"`
-	UpdatedAt   time.Time         `json:"updated_at"`
-}
-
-type Outbound struct {
-	ID            int64     `json:"id"`
-	ServerID      int64     `json:"server_id"`
-	NextServerID  *int64    `json:"next_server_id,omitempty"`
-	Name          string    `json:"name"`
-	Protocol      Protocol  `json:"protocol"`
-	TargetAddress string    `json:"target_address"`
-	TargetPort    int       `json:"target_port"`
-	ConfigJSON    string    `json:"config_json"`
-	Enabled       bool      `json:"enabled"`
-	CreatedAt     time.Time `json:"created_at"`
-	UpdatedAt     time.Time `json:"updated_at"`
-}
-
-type RoutingRule struct {
-	ID                 int64       `json:"id"`
-	ServerID           int64       `json:"server_id"`
-	Name               string      `json:"name"`
-	Priority           int         `json:"priority"`
-	MatchJSON          string      `json:"match_json"`
-	Action             RouteAction `json:"action"`
-	OutboundID         *int64      `json:"outbound_id,omitempty"`
-	ExternalOutboundID *int64      `json:"external_outbound_id,omitempty"`
-	TargetServerID     *int64      `json:"target_server_id,omitempty"`
-	OutboundTag        string      `json:"outbound_tag"`
-	Enabled            bool        `json:"enabled"`
-	CreatedAt          time.Time   `json:"created_at"`
-	UpdatedAt          time.Time   `json:"updated_at"`
-}
-
-type ExternalOutbound struct {
-	ID            int64                 `json:"id"`
-	ServerID      *int64                `json:"server_id,omitempty"`
-	Name          string                `json:"name"`
-	Protocol      Protocol              `json:"protocol"`
-	Scope         ExternalOutboundScope `json:"scope"`
-	TargetAddress string                `json:"target_address"`
-	TargetPort    int                   `json:"target_port"`
-	ConfigJSON    string                `json:"config_json"`
-	ExposeToUsers bool                  `json:"expose_to_users"`
-	Enabled       bool                  `json:"enabled"`
-	CreatedAt     time.Time             `json:"created_at"`
-	UpdatedAt     time.Time             `json:"updated_at"`
-}
-
-type ExternalOutboundAccessGrant struct {
-	ID                 int64             `json:"id"`
-	ExternalOutboundID int64             `json:"external_outbound_id"`
-	SubjectType        AccessSubjectType `json:"subject_type"`
-	SubjectID          int64             `json:"subject_id"`
-	Enabled            bool              `json:"enabled"`
-	CreatedAt          time.Time         `json:"created_at"`
-	UpdatedAt          time.Time         `json:"updated_at"`
-}
-
-type ProxyPath struct {
-	ID        int64     `json:"id"`
-	Name      string    `json:"name"`
-	InboundID int64     `json:"inbound_id"`
-	Secret    string    `json:"-"`
-	Enabled   bool      `json:"enabled"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
-}
-
-type ProxyPathStepNodeType string
-
-const (
-	ProxyPathStepServerInbound ProxyPathStepNodeType = "server_inbound"
-	ProxyPathStepImported      ProxyPathStepNodeType = "imported"
-	ProxyPathStepWARP          ProxyPathStepNodeType = "warp"
-)
-
-type ProxyPathStepTransportMode string
-
-const (
-	ProxyPathTransportSingBox     ProxyPathStepTransportMode = "singbox"
-	ProxyPathTransportPortForward ProxyPathStepTransportMode = "port_forward"
-	ProxyPathTransportTunnel      ProxyPathStepTransportMode = "tunnel"
-)
-
-type ProxyPathPlanStep struct {
-	ID                 int64                      `json:"id"`
-	Position           int                        `json:"position"`
-	NodeType           ProxyPathStepNodeType      `json:"node_type"`
-	TransportMode      ProxyPathStepTransportMode `json:"transport_mode"`
-	ProcessingRole     bool                       `json:"processing_role"`
-	ServerID           *int64                     `json:"server_id,omitempty"`
-	InboundID          *int64                     `json:"inbound_id,omitempty"`
-	ExternalOutboundID *int64                     `json:"external_outbound_id,omitempty"`
-	TunnelID           int64                      `json:"tunnel_id,omitempty"`
-}
-
-type ProxyPathPlan struct {
-	PathID       int64               `json:"path_id"`
-	Name         string              `json:"name"`
-	InboundID    int64               `json:"inbound_id"`
-	Enabled      bool                `json:"enabled"`
-	Steps        []ProxyPathPlanStep `json:"steps"`
-	Warnings     []string            `json:"warnings,omitempty"`
-	PortForwards []PortForward       `json:"port_forwards,omitempty"`
-	Tunnels      []Tunnel            `json:"tunnels,omitempty"`
-}
-
-type ProxyPathStep struct {
-	ID                 int64                      `json:"id"`
-	PathID             int64                      `json:"path_id"`
-	Position           int                        `json:"position"`
-	NodeType           ProxyPathStepNodeType      `json:"node_type"`
-	TransportMode      ProxyPathStepTransportMode `json:"transport_mode"`
-	ProcessingRole     bool                       `json:"processing_role"`
-	ServerID           *int64                     `json:"server_id,omitempty"`
-	InboundID          *int64                     `json:"inbound_id,omitempty"`
-	ExternalOutboundID *int64                     `json:"external_outbound_id,omitempty"`
-	ConfigJSON         string                     `json:"config_json"`
-	CreatedAt          time.Time                  `json:"created_at"`
-	UpdatedAt          time.Time                  `json:"updated_at"`
-}
-
-type WARPProfile struct {
-	ID              int64      `json:"id"`
-	ServerID        int64      `json:"server_id"`
-	Name            string     `json:"name"`
-	Status          WARPStatus `json:"status"`
-	ConfigJSON      string     `json:"config_json"`
-	MTU             int        `json:"mtu"`
-	DNSStrategy     string     `json:"dns_strategy"`
-	LastRequestedAt *time.Time `json:"last_requested_at,omitempty"`
-	Error           string     `json:"error"`
-	Enabled         bool       `json:"enabled"`
-	CreatedAt       time.Time  `json:"created_at"`
-	UpdatedAt       time.Time  `json:"updated_at"`
-}
 
 type DNSCandidate struct {
 	Tag       string       `json:"tag"`
@@ -976,33 +592,6 @@ type NetworkInterfaceInventory struct {
 	Hash       string                 `json:"hash,omitempty"`
 }
 
-type AgentEnrollRequest struct {
-	EnrollmentToken string       `json:"enrollment_token"`
-	Health          HealthReport `json:"health"`
-}
-
-type AgentEnrollResponse struct {
-	ServerID               int64  `json:"server_id"`
-	AgentID                string `json:"agent_id"`
-	AgentToken             string `json:"agent_token"`
-	ConnectionAuditEnabled bool   `json:"connection_audit_enabled"`
-}
-
-type AgentSocketMessage struct {
-	Type                     string          `json:"type"`
-	ServerID                 int64           `json:"server_id,omitempty"`
-	Timestamp                time.Time       `json:"ts,omitempty"`
-	Task                     *AgentTask      `json:"task,omitempty"`
-	Signature                string          `json:"signature,omitempty"`
-	HealthReport             *HealthReport   `json:"health_report,omitempty"`
-	MetricReport             *MetricReport   `json:"metric_report,omitempty"`
-	ReportID                 string          `json:"report_id,omitempty"`
-	DesiredConfigRevision    uint64          `json:"desired_config_revision,omitempty"`
-	ConfigurationSyncState   string          `json:"configuration_sync_state,omitempty"`
-	ConfigurationSyncVersion int64           `json:"configuration_sync_version,omitempty"`
-	Raw                      json.RawMessage `json:"-"`
-}
-
 type AgentTaskResultReport struct {
 	TaskID       int64         `json:"task_id"`
 	Status       string        `json:"status"`
@@ -1172,11 +761,6 @@ const (
 	LatencyProbeModeHTTP LatencyProbeMode = "http"
 )
 
-type LatencyProbeRegion struct {
-	Province string `json:"province"`
-	Carrier  string `json:"carrier"`
-}
-
 type LatencyProbeTargetsPlan struct {
 	Version         int64                `json:"version"`
 	ResourceVersion string               `json:"resource_version"`
@@ -1303,30 +887,6 @@ type ApplyStealthTaskPayload struct {
 	ActorID int64 `json:"actor_id,omitempty"`
 }
 
-type AgentUpdateRequest struct {
-	Source     string `json:"source"`
-	GitHubRepo string `json:"github_repo"`
-}
-
-type AgentConfigPatch struct {
-	ControllerURL         string             `json:"controller_url,omitempty"`
-	StateDir              string             `json:"state_dir,omitempty"`
-	CoreBinary            string             `json:"core_binary,omitempty"`
-	CoreService           string             `json:"core_service,omitempty"`
-	CommandTimeoutSeconds int                `json:"command_timeout_seconds,omitempty"`
-	ReloadCommand         string             `json:"reload_command,omitempty"`
-	RestartCommand        string             `json:"restart_command,omitempty"`
-	TimeSyncCommand       string             `json:"time_sync_command,omitempty"`
-	TimeCorrectionMode    TimeCorrectionMode `json:"time_correction_mode,omitempty"`
-	LogMaxMB              int                `json:"log_max_mb,omitempty"`
-	LogBackups            int                `json:"log_backups,omitempty"`
-	CoreLogMaxMB          int                `json:"core_log_max_mb,omitempty"`
-	CoreLogBackups        int                `json:"core_log_backups,omitempty"`
-	UpdateSource          string             `json:"update_source,omitempty"`
-	AllowPanelUpdate      bool               `json:"allow_panel_update,omitempty"`
-	UpdateRepo            string             `json:"update_repo,omitempty"`
-}
-
 type DiagnosticTarget struct {
 	Name     string   `json:"name"`
 	Protocol Protocol `json:"protocol"`
@@ -1416,63 +976,6 @@ type TimeCheckResult struct {
 	LogicalTimeActive    bool               `json:"logical_time_active"`
 	UnsupportedTimePaths []string           `json:"unsupported_time_paths,omitempty"`
 	Error                string             `json:"error,omitempty"`
-}
-
-type NotificationChannel struct {
-	ID         int64     `json:"id"`
-	Name       string    `json:"name"`
-	Type       string    `json:"type"`
-	Enabled    bool      `json:"enabled"`
-	Events     string    `json:"events"`
-	ConfigJSON string    `json:"config_json"`
-	CreatedAt  time.Time `json:"created_at"`
-	UpdatedAt  time.Time `json:"updated_at"`
-}
-
-type AuditLog struct {
-	ID        int64     `json:"id"`
-	ActorID   *int64    `json:"actor_id,omitempty"`
-	Action    string    `json:"action"`
-	Target    string    `json:"target"`
-	Detail    string    `json:"detail"`
-	IP        string    `json:"ip"`
-	CreatedAt time.Time `json:"created_at"`
-}
-
-type TrafficStat struct {
-	ID        int64     `json:"id"`
-	ServerID  int64     `json:"server_id"`
-	UserID    *int64    `json:"user_id,omitempty"`
-	InboundID *int64    `json:"inbound_id,omitempty"`
-	Upload    int64     `json:"upload_bytes"`
-	Download  int64     `json:"download_bytes"`
-	CreatedAt time.Time `json:"created_at"`
-}
-
-type TrafficPeriod struct {
-	ID        int64     `json:"id"`
-	UserID    int64     `json:"user_id"`
-	PeriodKey string    `json:"period_key"`
-	StartedAt time.Time `json:"started_at"`
-	EndsAt    time.Time `json:"ends_at"`
-	Upload    int64     `json:"upload_bytes"`
-	Download  int64     `json:"download_bytes"`
-	Limit     int64     `json:"traffic_limit_bytes"`
-	State     string    `json:"state"`
-	UpdatedAt time.Time `json:"updated_at"`
-}
-
-type TrafficReport struct {
-	ReportID  string    `json:"report_id"`
-	ServerID  int64     `json:"server_id"`
-	UserID    int64     `json:"user_id"`
-	InboundID *int64    `json:"inbound_id,omitempty"`
-	PathID    *int64    `json:"path_id,omitempty"`
-	PeriodKey string    `json:"period_key"`
-	Upload    int64     `json:"upload_bytes"`
-	Download  int64     `json:"download_bytes"`
-	StartedAt time.Time `json:"started_at"`
-	EndedAt   time.Time `json:"ended_at"`
 }
 
 type TrafficRuntimePolicy struct {
@@ -1636,36 +1139,4 @@ type MetricReport struct {
 	ProcessCount       uint64    `json:"process_count"`
 	NetworkUploadBPS   uint64    `json:"network_upload_bps"`
 	NetworkDownloadBPS uint64    `json:"network_download_bps"`
-}
-
-type DashboardSummary struct {
-	ServersTotal      int64 `json:"servers_total"`
-	ServersOnline     int64 `json:"servers_online"`
-	ServersOffline    int64 `json:"servers_offline"`
-	ServersDegraded   int64 `json:"servers_degraded"`
-	UsersTotal        int64 `json:"users_total"`
-	UsersActive       int64 `json:"users_active"`
-	TrafficUpload     int64 `json:"traffic_upload_bytes"`
-	TrafficDownload   int64 `json:"traffic_download_bytes"`
-	PendingTasks      int64 `json:"pending_tasks"`
-	RunningTasks      int64 `json:"running_tasks"`
-	FailedTasks       int64 `json:"failed_tasks"`
-	LastConfigVersion int64 `json:"last_config_version"`
-}
-
-type VersionInfo struct {
-	Name                 string   `json:"name"`
-	Version              string   `json:"version"`
-	Build                string   `json:"build"`
-	Commit               string   `json:"commit"`
-	BuiltAt              string   `json:"built_at"`
-	Dev                  bool     `json:"dev"`
-	AgentExpectedVersion string   `json:"agent_expected_version"`
-	AgentExpectedBuild   string   `json:"agent_expected_build"`
-	AgentUpdateRepo      string   `json:"agent_update_repo"`
-	KernelVersion        string   `json:"kernel_version"`
-	KernelBuild          string   `json:"kernel_build"`
-	Protocols            []string `json:"protocols"`
-	Kernel               string   `json:"kernel"`
-	APIPrefix            string   `json:"api_prefix"`
 }

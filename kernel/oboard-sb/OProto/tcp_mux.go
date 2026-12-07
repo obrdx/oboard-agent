@@ -486,10 +486,6 @@ func ServeTCPLink(ctx context.Context, socket net.Conn, peers map[[8]byte]TCPPee
 	return serveTCPLinkStore(ctx, socket, NewTCPPeerStore(peers), handler, nil, nil, hubs...)
 }
 
-func serveTCPLink(ctx context.Context, socket net.Conn, peers map[[8]byte]TCPPeer, handler TCPHandler, authority *ManagedAuthority, shaper *trafficShaper, hubs ...*NativeUDPHub) error {
-	return serveTCPLinkStore(ctx, socket, NewTCPPeerStore(peers), handler, authority, shaper, hubs...)
-}
-
 func serveTCPLinkStore(ctx context.Context, socket net.Conn, store *TCPPeerStore, handler TCPHandler, authority *ManagedAuthority, shaper *trafficShaper, hubs ...*NativeUDPHub) error {
 	return serveTCPLinkWithAuthGate(ctx, socket, store, handler, authority, shaper, nil, hubs...)
 }

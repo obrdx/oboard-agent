@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OboardProject/oboard-agent/internal/agentlink"
 	"github.com/OboardProject/oboard-agent/internal/model"
 )
 
@@ -793,8 +794,8 @@ func TestControllerLinkDiagnosticsRedactCredentials(t *testing.T) {
 	r := New(Config{StateDir: dir, ResourceProfile: "large"})
 	now := time.Now().UTC()
 	r.recordControllerLinkConnected(now)
-	snapshot := r.recordControllerLinkClosed(now, 0, &controllerHandshakeError{StatusCode: http.StatusUnauthorized, Status: "401 Unauthorized"})
-	if snapshot.DisconnectClass != controllerLinkClassHandshake || snapshot.HandshakeHTTPStatus != http.StatusUnauthorized {
+	snapshot := r.recordControllerLinkClosed(now, 0, &agentlink.AuthError{Reason: "401 Unauthorized"})
+	if snapshot.DisconnectClass != controllerLinkClassHandshake {
 		t.Fatalf("handshake rejection was not classified: %#v", snapshot)
 	}
 	if snapshot.ReconnectCount != 1 || snapshot.ConsecutiveFailures != 1 {

@@ -174,15 +174,11 @@ func (c *Collector) Record(id Identity, unix int64, upload, download uint64) {
 	c.RecordFastWithConns(nil, id, unix, upload, download, 0)
 }
 
-// RecordFast updates the cached minute bucket with atomic operations when the
-// connection stays inside the same active minute and collector epoch, avoiding
-// the global mutex and map lookups on the packet hot path.
-func (c *Collector) RecordFast(cache *atomic.Pointer[BucketCache], id Identity, unix int64, upload, download uint64) {
-	c.RecordFastWithConns(cache, id, unix, upload, download, 0)
-}
-
-// RecordFastWithConns is like RecordFast and also records the monotonic peak of
-// concurrent connections observed on payload-bearing traffic in the minute.
+// RecordFastWithConns updates the cached minute bucket with atomic operations
+// when the connection stays inside the same active minute and collector epoch,
+// avoiding the global mutex and map lookups on the packet hot path, and records
+// the monotonic peak of concurrent connections observed on payload-bearing
+// traffic in the minute.
 func (c *Collector) RecordFastWithConns(cache *atomic.Pointer[BucketCache], id Identity, unix int64, upload, download uint64, activeConns uint32) {
 	if id.UserID <= 0 || (upload == 0 && download == 0) || !c.enabledFlag.Load() {
 		return

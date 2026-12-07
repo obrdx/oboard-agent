@@ -358,14 +358,12 @@ func (r *Runner) cleanStaleCandidateFiles() error {
 }
 
 func (r *Runner) MaintainStorage() []LogFileState {
-	profile := r.storageProfile()
 	// Enforce log limits with profile budgets
 	states := r.enforceLogLimits(false)
 	// Emergency cleanup if critical
 	if diskPressureLevel(r.storageDiskInfo().AvailableBytes, r.storageDiskInfo().TotalBytes) == "critical" {
 		r.enforceEmergencyDiskCleanup()
 	}
-	_ = profile
 	return states
 }
 

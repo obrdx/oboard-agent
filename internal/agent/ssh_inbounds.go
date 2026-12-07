@@ -1367,12 +1367,6 @@ func (m *managedSSHInbound) serve(listener net.Listener, signer ssh.Signer) {
 	}
 }
 
-func logSSHAuthFailure(inboundID, userID int64, username, reason string) {
-	// Structured internal reason, never log password/token
-	// Use fmt for diagnostics; real deployment may hook into audit log
-	_ = fmt.Sprintf("ssh auth failure inbound=%d user=%d username=%s reason=%s time=%s", inboundID, userID, username, reason, time.Now().UTC().Format(time.RFC3339Nano))
-}
-
 func (m *managedSSHInbound) handle(raw net.Conn, signer ssh.Signer) {
 	serverConfig := &ssh.ServerConfig{ServerVersion: "SSH-2.0-OBoard-RestrictedSSH"}
 	serverConfig.PasswordCallback = func(metadata ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
@@ -1392,11 +1386,9 @@ func (m *managedSSHInbound) handle(raw net.Conn, signer ssh.Signer) {
 		credential, ok := m.auth[metadata.User()]
 		m.authMu.RUnlock()
 		if !ok {
-			logSSHAuthFailure(m.plan.InboundID, 0, metadata.User(), "unknown_user")
 			return nil, errors.New("password is not authorized")
 		}
 		if subtle.ConstantTimeCompare([]byte(credential.password), password) != 1 {
-			logSSHAuthFailure(m.plan.InboundID, credential.userID, metadata.User(), "password_mismatch")
 			return nil, errors.New("password is not authorized")
 		}
 		observation.CredentialMatched = true
@@ -1408,18 +1400,15 @@ func (m *managedSSHInbound) handle(raw net.Conn, signer ssh.Signer) {
 			if probe == nil {
 				m.audit.recordCredentialRejected(connectionAuditSnapshotItem{UserID: credential.userID, InboundID: m.plan.InboundID, PathID: credential.pathID, DeviceIDHash: credential.deviceIDHash, CredentialEpoch: credential.credentialEpoch, SourceIP: sourceIPFromNetAddr(metadata.RemoteAddr()), Network: "tcp"})
 			}
-			logSSHAuthFailure(m.plan.InboundID, credential.userID, metadata.User(), "credential_inactive")
 			return nil, errors.New("password is not authorized")
 		}
 		counter := m.counterFor(credential.userID)
 		observation.Reason = "policy_missing"
 		if counter == nil {
-			logSSHAuthFailure(m.plan.InboundID, credential.userID, metadata.User(), "policy_missing")
 			return nil, errors.New("user traffic quota is exhausted")
 		}
 		observation.Reason = "quota_exhausted"
 		if !counter.allowNewConnection() {
-			logSSHAuthFailure(m.plan.InboundID, credential.userID, metadata.User(), "quota_exhausted")
 			return nil, errors.New("user traffic quota is exhausted")
 		}
 		observation.Reason = ""
@@ -1660,22 +1649,6 @@ func isPermittedSSHDestination(address netip.Addr) bool {
 		}
 	}
 	return true
-}
-
-func dialPermittedSSHAddresses(ctx context.Context, addresses []netip.Addr, port uint32) (net.Conn, error) {
-	dialer := net.Dialer{Timeout: 10 * time.Second}
-	var lastErr error
-	for _, address := range addresses {
-		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(address.String(), strconv.FormatUint(uint64(port), 10)))
-		if err == nil {
-			return conn, nil
-		}
-		lastErr = err
-	}
-	if lastErr == nil {
-		lastErr = errors.New("no permitted destination addresses")
-	}
-	return nil, lastErr
 }
 
 func proxySSHDirectTCPIP(channel ssh.Channel, target net.Conn, counter *sshInboundCounter, auditSession *connectionAuditSession) {

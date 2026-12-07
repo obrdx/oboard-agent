@@ -17,8 +17,6 @@ import (
 	"time"
 )
 
-const outboundRelayCapability = "outbound_relay_v1"
-
 const routeRelayCapability = "route_relay_v1"
 
 type outboundRelayDialFunc func(context.Context, string, string, string) (net.Conn, error)
@@ -74,10 +72,6 @@ func (c *framedRelayPacketConn) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	return len(p), nil
-}
-
-func (r *Runner) validateOutboundRelayCapability(ctx context.Context) error {
-	return r.validateKernelCapability(ctx, outboundRelayCapability)
 }
 
 func (r *Runner) validateRouteRelayCapability(ctx context.Context) error {

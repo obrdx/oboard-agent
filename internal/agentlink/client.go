@@ -229,12 +229,6 @@ func sha256SumImpl(data []byte) [32]byte {
 	return sha256.Sum256(data)
 }
 
-// sha256HexString derives the hex pin for a DER certificate.
-func sha256HexString(der []byte) string {
-	sum := sha256.Sum256(der)
-	return hex.EncodeToString(sum[:])
-}
-
 // AuthError is a rejected AgentLink authentication handshake.
 type AuthError struct{ Reason string }
 

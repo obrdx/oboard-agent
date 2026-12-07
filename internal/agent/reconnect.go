@@ -4,14 +4,11 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
-	"github.com/OboardProject/oboard-agent/internal/agentlink"
 	"math/rand"
-	"net"
-	"net/http"
 	"strings"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/OboardProject/oboard-agent/internal/agentlink"
 )
 
 const (
@@ -60,9 +57,6 @@ func isAuthReconnectError(err error) bool {
 	if errors.As(err, &authError) {
 		return true
 	}
-	if status := websocketDialStatus(err); status == http.StatusUnauthorized {
-		return true
-	}
 	msg := strings.ToLower(err.Error())
 	if strings.Contains(msg, "401") || strings.Contains(msg, "unauthorized") {
 		return true
@@ -86,30 +80,4 @@ func agentpresenceReason(code string) string {
 	default:
 		return code
 	}
-}
-
-func websocketDialStatus(err error) int {
-	var closeErr *websocket.CloseError
-	if err != nil {
-		_ = closeErr
-	}
-	msg := err.Error()
-	switch {
-	case strings.Contains(msg, "401"):
-		return http.StatusUnauthorized
-	case strings.Contains(msg, "403"):
-		return http.StatusForbidden
-	}
-	return 0
-}
-
-func isNetworkReconnectError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if _, ok := err.(net.Error); ok {
-		return true
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "connection refused") || strings.Contains(msg, "i/o timeout") || strings.Contains(msg, "network is unreachable") || strings.Contains(msg, "no such host") || strings.Contains(msg, "temporarily unavailable")
 }

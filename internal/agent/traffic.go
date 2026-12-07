@@ -185,18 +185,6 @@ type trafficPendingReport struct {
 	CumulativeDownload int64  `json:"cumulative_download_bytes,omitempty"`
 }
 
-type trafficReportItem struct {
-	ReportID  string `json:"report_id"`
-	UserID    int64  `json:"user_id"`
-	InboundID *int64 `json:"inbound_id,omitempty"`
-	PathID    *int64 `json:"path_id,omitempty"`
-	PeriodKey string `json:"period_key"`
-	Upload    int64  `json:"upload_bytes"`
-	Download  int64  `json:"download_bytes"`
-	StartedAt string `json:"started_at"`
-	EndedAt   string `json:"ended_at"`
-}
-
 type trafficLedgerReportItem struct {
 	ReportID     string `json:"report_id"`
 	Source       string `json:"source"`
@@ -791,18 +779,6 @@ func pruneTrafficStreamsLocked(state *trafficLocalState, now time.Time) bool {
 	return changed
 }
 
-func trafficDelta(current, previous trafficSnapshotItem) (int64, int64) {
-	if previous.PeriodKey != "" && current.PeriodKey != "" && previous.PeriodKey != current.PeriodKey {
-		return current.Upload, current.Download
-	}
-	upload := current.Upload - previous.Upload
-	download := current.Download - previous.Download
-	if upload < 0 || download < 0 {
-		return current.Upload, current.Download
-	}
-	return upload, download
-}
-
 func (r *Runner) convertLegacyPendingToRangesLocked(state *trafficLocalState) bool {
 	if state == nil || len(state.Pending) == 0 {
 		return false
@@ -1114,18 +1090,6 @@ func (r *Runner) trafficAcknowledgements() map[string]trafficCounterCheckpoint {
 	return out
 }
 
-func trafficReportBatch(pending []trafficPendingReport) []trafficReportItem {
-	limit := len(pending)
-	if limit > trafficReportBatchSize {
-		limit = trafficReportBatchSize
-	}
-	out := make([]trafficReportItem, 0, limit)
-	for _, report := range pending[:limit] {
-		out = append(out, trafficReportItem{ReportID: report.ReportID, UserID: report.UserID, InboundID: report.InboundID, PathID: report.PathID, PeriodKey: report.PeriodKey, Upload: report.Upload, Download: report.Download, StartedAt: report.StartedAt, EndedAt: report.EndedAt})
-	}
-	return out
-}
-
 func trafficLedgerReportBatch(pending map[string]*trafficPendingRange) []trafficLedgerReportItem {
 	out := make([]trafficLedgerReportItem, 0, len(pending))
 	for _, report := range pending {
@@ -1254,36 +1218,6 @@ func trafficStreamWirePriority(status string, hasPending bool) int {
 		return 1
 	}
 	return 2
-}
-
-func acknowledgeAcceptedTrafficReports(state *trafficLocalState, acceptedIDs []string) {
-	if state == nil || len(acceptedIDs) == 0 {
-		return
-	}
-	if state.Acknowledged == nil {
-		state.Acknowledged = map[string]trafficCounterCheckpoint{}
-	}
-	accepted := make(map[string]struct{}, len(acceptedIDs))
-	for _, id := range acceptedIDs {
-		accepted[id] = struct{}{}
-	}
-	for _, report := range state.Pending {
-		if _, ok := accepted[report.ReportID]; !ok || report.SnapshotKey == "" {
-			continue
-		}
-		state.Acknowledged[report.SnapshotKey] = trafficCounterCheckpoint{PeriodKey: report.PeriodKey, Upload: report.CumulativeUpload, Download: report.CumulativeDownload}
-	}
-	for id, report := range state.PendingReports {
-		if _, ok := accepted[id]; !ok || report == nil || report.SnapshotKey == "" {
-			continue
-		}
-		state.Acknowledged[report.SnapshotKey] = trafficCounterCheckpoint{CounterEpoch: report.CounterEpoch, PeriodKey: report.PeriodKey, Upload: report.ToUpload, Download: report.ToDownload}
-		if stream := state.Streams[report.StreamID]; stream != nil {
-			stream.AcceptedUpload = report.ToUpload
-			stream.AcceptedDownload = report.ToDownload
-			stream.Status = trafficStatusHealthy
-		}
-	}
 }
 
 func applyTrafficLedgerResponse(state *trafficLocalState, resp trafficReportResponse) bool {
@@ -1463,23 +1397,6 @@ func terminalTrafficRejectionReason(reason string) bool {
 	default:
 		return false
 	}
-}
-
-func removeAcceptedTrafficReports(pending []trafficPendingReport, acceptedIDs []string) []trafficPendingReport {
-	if len(pending) == 0 || len(acceptedIDs) == 0 {
-		return pending
-	}
-	accepted := make(map[string]struct{}, len(acceptedIDs))
-	for _, id := range acceptedIDs {
-		accepted[id] = struct{}{}
-	}
-	remaining := pending[:0]
-	for _, report := range pending {
-		if _, ok := accepted[report.ReportID]; !ok {
-			remaining = append(remaining, report)
-		}
-	}
-	return remaining
 }
 
 func (r *Runner) finishLegacyTrafficBridgeLocked(state *trafficLocalState) {
@@ -1805,16 +1722,6 @@ func (r *Runner) saveTrafficState(state trafficLocalState) error {
 
 func atomicWriteFileWithSync(path string, data []byte, perm os.FileMode) error {
 	return securefile.Write(path, data, perm, true)
-}
-
-func sanitizeTrafficKey(key string) string {
-	key = strings.Map(func(r rune) rune {
-		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' {
-			return r
-		}
-		return '-'
-	}, key)
-	return strings.Trim(key, "-")
 }
 
 func newTrafficCounterEpoch() string {

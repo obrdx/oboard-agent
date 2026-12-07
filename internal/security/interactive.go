@@ -99,28 +99,3 @@ func InteractiveProof(secret, sessionID string, serverID int64, nonce, expiresAt
 	payload := fmt.Sprintf("%s|%d|%s|%s", sessionID, serverID, nonce, expiresAt)
 	return sign(secret, payload)
 }
-
-func VerifyInteractiveProof(secret, sessionID string, serverID int64, nonce, expiresAt, proof string) bool {
-	if secret == "" || proof == "" {
-		return false
-	}
-	expected := InteractiveProof(secret, sessionID, serverID, nonce, expiresAt)
-	return hmac.Equal([]byte(expected), []byte(proof))
-}
-
-func ControllerInteractiveWebSocketURL(raw string, sessionID string, devBuild bool, allowInsecure bool) (string, error) {
-	u, err := ValidateControllerURL(raw, devBuild, allowInsecure)
-	if err != nil {
-		return "", err
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "http":
-		u.Scheme = "ws"
-	case "https":
-		u.Scheme = "wss"
-	}
-	u.Path = strings.TrimRight(u.Path, "/") + "/api/v1/agent/interactive/" + sessionID
-	u.RawQuery = ""
-	u.Fragment = ""
-	return u.String(), nil
-}

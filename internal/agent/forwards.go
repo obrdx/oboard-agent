@@ -539,10 +539,6 @@ func (r *Runner) runForwardProbeTask(ctx context.Context, rules []model.PortForw
 	return results, reportErr
 }
 
-func probeForward(rule model.PortForward, mode string) model.PortForwardProbeResult {
-	return probeForwardAt(rule, mode, time.Now)
-}
-
 func (r *Runner) probeForward(rule model.PortForward, mode string) model.PortForwardProbeResult {
 	return probeForwardAt(rule, mode, r.clock.Now)
 }

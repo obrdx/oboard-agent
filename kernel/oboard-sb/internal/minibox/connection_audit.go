@@ -459,12 +459,6 @@ type ConnectionAuditDrain struct {
 	CollectionEndedAt    string                  `json:"collection_ended_at"`
 }
 
-// DrainConnectionAudits atomically advances the in-kernel reporting window.
-// Buckets with active connections remain so their eventual close is tracked.
-func (t *RateLimitTracker) DrainConnectionAudits() []ConnectionAuditBucket {
-	return t.DrainConnectionAuditSnapshot().Items
-}
-
 func (t *RateLimitTracker) DrainConnectionAuditSnapshot() ConnectionAuditDrain {
 	if t == nil || !t.auditEnabled.Load() {
 		return ConnectionAuditDrain{BucketCapacity: maxConnectionAuditBuckets}

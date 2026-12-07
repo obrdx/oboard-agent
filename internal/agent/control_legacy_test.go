@@ -23,10 +23,15 @@ type wsControlConn struct {
 	conn *websocket.Conn
 }
 
+const (
+	testControllerSocketWriteTimeout = 20 * time.Second
+	testControllerSocketReadLimit    = 16 << 20
+)
+
 func (c wsControlConn) Close() error       { return c.conn.Close() }
 func (c wsControlConn) RemoteAddr() string { return c.conn.RemoteAddr().String() }
 func (c wsControlConn) WriteJSON(payload any) error {
-	if err := c.conn.SetWriteDeadline(time.Now().Add(controllerSocketWriteTimeout)); err != nil {
+	if err := c.conn.SetWriteDeadline(time.Now().Add(testControllerSocketWriteTimeout)); err != nil {
 		return err
 	}
 	return c.conn.WriteJSON(payload)
@@ -37,18 +42,27 @@ func (c wsControlConn) ReadMessage() ([]byte, error) {
 }
 func (c wsControlConn) SetReadDeadline(t time.Time) error { return c.conn.SetReadDeadline(t) }
 
-// dialControl establishes the standard WebSocket channel.
+// dialControl establishes the WebSocket test fixture channel.
 func (r *Runner) dialControl(ctx context.Context) (*websocket.Conn, error) {
 	cfg := r.Config()
-	url, err := security.ControllerWebSocketURL(cfg.ControllerURL, version.IsDev(), cfg.AllowInsecureController)
+	u, err := security.ValidateControllerURL(cfg.ControllerURL, version.IsDev(), cfg.AllowInsecureController)
 	if err != nil {
 		return nil, err
 	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		u.Scheme = "ws"
+	case "https":
+		u.Scheme = "wss"
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + "/api/v1/agent/connect"
+	u.RawQuery = ""
+	u.Fragment = ""
 	header := http.Header{"Authorization": []string{"Bearer " + cfg.AgentToken}, "X-Agent-ID": []string{cfg.AgentID}}
 	dialer := websocket.Dialer{ReadBufferSize: 1024, WriteBufferSize: 1024, EnableCompression: false, HandshakeTimeout: 10 * time.Second, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, Time: time.Now}}
-	conn, handshakeResponse, err := dialer.DialContext(ctx, url, header)
+	conn, _, err := dialer.DialContext(ctx, u.String(), header)
 	if err != nil {
-		return nil, newControllerHandshakeError(err, handshakeResponse)
+		return nil, err
 	}
 	return conn, nil
 }
@@ -58,8 +72,8 @@ func (r *Runner) connectTestControl(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	conn.SetReadLimit(controllerSocketReadLimit)
-	configureControllerSocket(conn, controllerSocketReadTimeout)
+	conn.SetReadLimit(testControllerSocketReadLimit)
+	_ = conn.SetReadDeadline(time.Now().Add(controllerSocketReadTimeout))
 	return r.runControlSession(ctx, wsControlConn{conn: conn})
 }
 

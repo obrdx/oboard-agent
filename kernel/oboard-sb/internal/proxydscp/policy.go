@@ -247,9 +247,6 @@ func (m *Manager) Snapshot() Report {
 	if m.policy.Enabled {
 		state = "partial"
 	}
-	if !supported {
-		state = "unsupported"
-	}
 	errText := m.loadError
 	if errText != "" {
 		state = "partial"

@@ -48,11 +48,11 @@ func TestProbeForwardUsesMultipleTargetSamples(t *testing.T) {
 	defer target.Close()
 	go acceptAndClose(target)
 
-	result := probeForward(model.PortForward{
+	result := probeForwardAt(model.PortForward{
 		ID: 7, Protocol: model.ForwardProtocolTCP, ListenIP: "127.0.0.1",
 		ListenPort: listen.Addr().(*net.TCPAddr).Port, TargetAddress: "127.0.0.1", TargetPort: target.Addr().(*net.TCPAddr).Port,
 		UpdatedAt: time.Date(2026, time.August, 24, 8, 30, 0, 123000000, time.UTC),
-	}, "task")
+	}, "task", time.Now)
 	if !result.Available || result.SampleCount != defaultProbeSamples {
 		t.Fatalf("unexpected forward result: %#v", result)
 	}

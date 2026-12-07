@@ -22,7 +22,6 @@ const (
 	interactiveMaxRows     = 150
 	interactiveIdleTimeout = 15 * time.Minute
 	interactiveAbsoluteTTL = time.Hour
-	interactiveMaxMessage  = 64 << 10
 	interactiveMaxSessions = 2
 
 	interactiveReasonPTYStartFailed         = "pty_start_failed"

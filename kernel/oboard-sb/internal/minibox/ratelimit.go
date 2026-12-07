@@ -331,13 +331,6 @@ func (s *runtimeState) loadedPolicy() RuntimeUserLimit {
 	return s.loadedConfig().policy
 }
 
-func (s *runtimeState) currentLimiter() *rate.Limiter {
-	if s == nil {
-		return nil
-	}
-	return s.currentConfig().readLimiter
-}
-
 func (s *runtimeState) currentReadLimiter() *rate.Limiter {
 	if s == nil {
 		return nil
@@ -604,14 +597,6 @@ func (t *RateLimitTracker) stateForKey(key string) *runtimeState {
 	return state
 }
 
-func (t *RateLimitTracker) LimiterForUser(user string) *rate.Limiter {
-	state := t.stateForKey("user:" + user)
-	if state == nil {
-		return nil
-	}
-	return state.currentLimiter()
-}
-
 func (t *RateLimitTracker) RoutedFlow(ctx context.Context, _ adapter.InboundContext, _ adapter.Rule, _ adapter.Outbound) tun.FlowTracker {
 	// oboard-sb never hosts TUN inbounds; flow tracking is not used.
 	return nil
@@ -629,9 +614,6 @@ func (t *RateLimitTracker) RoutedConnection(ctx context.Context, conn net.Conn, 
 	admitted := !state.denied()
 	tracked := &trackedConn{ExtendedConn: bufio.NewExtendedConn(conn), ctx: ctx, tracker: t, state: state, identity: state.identity(), admitted: admitted, activityIdentity: activity.Bind(config.policy.UserID, config.policy.InboundID, config.policy.PathID, metadata.Source.Addr), auditHandle: t.recordConnectionStart(state, metadata, outbound, "tcp", admitted)}
 	t.registerConn(state.key, tracked)
-	if tracked.deny() {
-		_ = tracked.Close()
-	}
 	if config.readLimiter == nil && config.writeLimiter == nil {
 		return &trackedCounterConn{trackedConn: tracked}
 	}
@@ -650,9 +632,6 @@ func (t *RateLimitTracker) RoutedPacketConnection(ctx context.Context, conn N.Pa
 	admitted := !state.denied()
 	tracked := &trackedPacketConn{PacketConn: conn, ctx: ctx, tracker: t, state: state, identity: state.identity(), admitted: admitted, activityIdentity: activity.Bind(config.policy.UserID, config.policy.InboundID, config.policy.PathID, metadata.Source.Addr), auditHandle: t.recordConnectionStart(state, metadata, outbound, "udp", admitted)}
 	t.registerPacketConn(state.key, tracked)
-	if tracked.deny() {
-		_ = tracked.Close()
-	}
 	return tracked
 }
 

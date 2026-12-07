@@ -110,19 +110,6 @@ func (r *Runner) tunnelRuntimeDir() (string, bool) {
 	return filepath.Join("/run", id.StagingPrefix+"-tun"), true
 }
 
-// ensureTunnelRuntimeDir creates (and tightens) the stealth runtime directory.
-func (r *Runner) ensureTunnelRuntimeDir() (string, error) {
-	dir, ok := r.tunnelRuntimeDir()
-	if !ok {
-		return "", nil
-	}
-	// #nosec G301 -- 0700 is intended: only root and the tunnel processes read these files.
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", err
-	}
-	return dir, nil
-}
-
 // writeTunnelArtifact writes a plaintext runtime artifact: into the tmpfs
 // runtime directory in stealth mode, or beside the other tunnel files in the
 // private state directory otherwise.
