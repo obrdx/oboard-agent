@@ -151,6 +151,13 @@ type agentConnectionPresenceState struct {
 	lastEmittedAt   time.Time
 }
 
+func (a *connectionAuditAccumulator) nowUTC() time.Time {
+	if a != nil && a.activityNow != nil {
+		return a.activityNow().UTC()
+	}
+	return time.Now().UTC()
+}
+
 func newConnectionAuditAccumulator(enabled bool, clocks ...func() time.Time) *connectionAuditAccumulator {
 	a := &connectionAuditAccumulator{activityNow: time.Now}
 	if len(clocks) > 0 && clocks[0] != nil {
@@ -159,7 +166,7 @@ func newConnectionAuditAccumulator(enabled bool, clocks ...func() time.Time) *co
 	a.enabled.Store(enabled)
 	a.activity.SetEnabled(enabled)
 	if enabled {
-		a.windowStart = time.Now().UTC()
+		a.windowStart = a.nowUTC()
 	}
 	return a
 }
@@ -173,7 +180,7 @@ func (a *connectionAuditAccumulator) setEnabled(enabled bool) {
 	if enabled {
 		if !wasEnabled {
 			a.mu.Lock()
-			a.windowStart = time.Now().UTC()
+			a.windowStart = a.nowUTC()
 			a.dropped = 0
 			a.mu.Unlock()
 		}
@@ -224,7 +231,7 @@ func (a *connectionAuditAccumulator) startSession(item connectionAuditSnapshotIt
 		item.Network = "tcp"
 	}
 
-	started := time.Now().UTC()
+	started := a.nowUTC()
 	startedNano := started.UnixNano()
 	a.mu.Lock()
 	if !a.enabled.Load() || !a.collection.Load().Allows(item.UserID, a.activityNow()) {
@@ -312,7 +319,7 @@ func (s *connectionAuditSession) addTraffic(upload bool, bytes int64) {
 	if s == nil || s.audit == nil || s.key == "" || bytes <= 0 || !s.audit.collection.Load().Allows(s.activityIdentity.UserID, s.audit.activityNow()) {
 		return
 	}
-	nowTime := time.Now().UTC()
+	nowTime := s.audit.nowUTC()
 	nowNano := nowTime.UnixNano()
 	s.audit.mu.Lock()
 	if bucket := s.audit.buckets[s.key]; bucket != nil {
@@ -392,7 +399,7 @@ func (a *connectionAuditAccumulator) endPresence(key string) {
 		}
 		if presence.ActiveConnections == 0 {
 			presence.State = "inactive"
-			a.enqueuePresenceEventLocked(presence, "last_connection_closed", time.Now().UTC())
+			a.enqueuePresenceEventLocked(presence, "last_connection_closed", a.nowUTC())
 			delete(a.presenceStates, key)
 		}
 	}
@@ -408,7 +415,7 @@ func (a *connectionAuditAccumulator) recordCredentialRejected(item connectionAud
 	}
 	a.mu.Lock()
 	rejected := &agentConnectionPresenceState{connectionPresenceEvent: connectionPresenceEvent{UserID: item.UserID, InboundID: item.InboundID, PathID: item.PathID, DeviceIDHash: item.DeviceIDHash, CredentialEpoch: item.CredentialEpoch, SourceIP: item.SourceIP, Network: item.Network, State: "rejected"}}
-	a.enqueuePresenceEventLocked(rejected, "credential_rejected", time.Now().UTC())
+	a.enqueuePresenceEventLocked(rejected, "credential_rejected", a.nowUTC())
 	a.mu.Unlock()
 }
 
@@ -418,7 +425,7 @@ func (a *connectionAuditAccumulator) drainPresenceEvents() ([]connectionPresence
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	now := time.Now().UTC()
+	now := a.nowUTC()
 	for _, state := range a.presenceStates {
 		if state != nil && state.ActiveConnections > 0 && now.Sub(state.lastEmittedAt) >= agentPresenceRefreshInterval {
 			a.enqueuePresenceEventLocked(state, "activity_refresh", now)
@@ -435,7 +442,7 @@ func (a *connectionAuditAccumulator) endSession(key, presenceKey string, started
 	if a == nil || (key == "" && presenceKey == "") {
 		return
 	}
-	now := time.Now().UTC()
+	now := a.nowUTC()
 	nowNano := now.UnixNano()
 	a.mu.Lock()
 	if key != "" {
@@ -492,12 +499,15 @@ func (a *connectionAuditAccumulator) drain() []connectionAuditSnapshotItem {
 		return nil
 	}
 	a.mu.Lock()
-	nowTime := time.Now().UTC()
-	nowNano := nowTime.UnixNano()
+	nowTime := a.nowUTC()
 	started := a.windowStart
 	if started.IsZero() {
 		started = nowTime
 	}
+	if nowTime.Before(started) {
+		nowTime = started
+	}
+	nowNano := nowTime.UnixNano()
 	startedStr := started.Format(time.RFC3339Nano)
 	now := nowTime.Format(time.RFC3339Nano)
 	items := make([]connectionAuditSnapshotItem, 0, len(a.buckets))
@@ -514,13 +524,19 @@ func (a *connectionAuditAccumulator) drain() []connectionAuditSnapshotItem {
 			item.DroppedBucketCount = a.dropped
 			item.CollectionStartedAt = startedStr
 			item.CollectionEndedAt = now
-			if bucket.startedNano > 0 {
-				item.StartedAt = time.Unix(0, bucket.startedNano).UTC().Format(time.RFC3339Nano)
+			bucketStartNano := bucket.startedNano
+			if bucketStartNano > 0 {
+				item.StartedAt = time.Unix(0, bucketStartNano).UTC().Format(time.RFC3339Nano)
 			} else {
+				bucketStartNano = started.UnixNano()
 				item.StartedAt = startedStr
 			}
-			if bucket.endedNano > 0 {
-				item.EndedAt = time.Unix(0, bucket.endedNano).UTC().Format(time.RFC3339Nano)
+			bucketEndNano := bucket.endedNano
+			if bucketEndNano > 0 {
+				if bucketEndNano < bucketStartNano {
+					bucketEndNano = bucketStartNano
+				}
+				item.EndedAt = time.Unix(0, bucketEndNano).UTC().Format(time.RFC3339Nano)
 			} else {
 				item.EndedAt = now
 			}
@@ -528,7 +544,11 @@ func (a *connectionAuditAccumulator) drain() []connectionAuditSnapshotItem {
 				item.PayloadFirstAt = time.Unix(0, bucket.payloadFirstNano).UTC().Format(time.RFC3339Nano)
 			}
 			if bucket.payloadLastNano > 0 {
-				item.PayloadLastAt = time.Unix(0, bucket.payloadLastNano).UTC().Format(time.RFC3339Nano)
+				payloadLastNano := bucket.payloadLastNano
+				if bucket.payloadFirstNano > 0 && payloadLastNano < bucket.payloadFirstNano {
+					payloadLastNano = bucket.payloadFirstNano
+				}
+				item.PayloadLastAt = time.Unix(0, payloadLastNano).UTC().Format(time.RFC3339Nano)
 			}
 			items = append(items, item)
 		}

@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+
+	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/restrictedtarget"
 )
 
 const (
@@ -58,7 +60,7 @@ func (s *Spec) Normalize() error {
 	if !addr.Is4() {
 		return fmt.Errorf("openvpn server must be an IPv4 address")
 	}
-	if !allowNonPublicServer && !publicAddr(addr) {
+	if !allowNonPublicServer && !restrictedtarget.Public(addr) {
 		return fmt.Errorf("openvpn server must be a public address")
 	}
 	s.Server = addr.String()
@@ -112,8 +114,4 @@ func (s *Spec) Normalize() error {
 		s.Resolvers[i] = resolver.Unmap().String()
 	}
 	return nil
-}
-
-func publicAddr(addr netip.Addr) bool {
-	return addr.IsGlobalUnicast() && !addr.IsPrivate() && !addr.IsLoopback() && !addr.IsLinkLocalUnicast()
 }

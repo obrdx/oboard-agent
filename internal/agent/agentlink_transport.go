@@ -309,7 +309,7 @@ func (r *Runner) transportDownload(ctx context.Context, sessionPtr **agentlink.S
 		}
 	}
 	const (
-		chunkSize         = 512 << 10
+		chunkSize         = 1 << 20
 		maxDownloadRedial = 4
 	)
 	redials := 0
@@ -404,17 +404,21 @@ func (r *Runner) downloadAndInstallSignedReleaseOverTransport(ctx context.Contex
 	}()
 	// Stage next to the target binary when possible so large updates stay off
 	// tiny /tmp tmpfs partitions and partial chunks can resume across retries.
+	stagePrefix := strings.TrimSpace(stagingPrefix)
+	if stagePrefix == "" {
+		stagePrefix = ".oboard-update"
+	}
 	tmpDir := ""
 	cleanTmpDir := true
 	if dir := filepath.Dir(targets.Agent); dir != "" && dir != "." {
-		candidate := filepath.Join(dir, ".oboard-signed-update-stage")
+		candidate := filepath.Join(dir, stagePrefix+"-stage")
 		if mkErr := os.MkdirAll(candidate, 0o700); mkErr == nil {
 			tmpDir = candidate
 			cleanTmpDir = false
 		}
 	}
 	if tmpDir == "" {
-		tmpDir, err = os.MkdirTemp("", "oboard-signed-update.*")
+		tmpDir, err = os.MkdirTemp("", strings.TrimPrefix(stagePrefix, ".")+"-stage.*")
 		if err != nil {
 			return outcome, err
 		}
@@ -489,19 +493,31 @@ func (r *Runner) downloadAndInstallSignedReleaseOverTransport(ctx context.Contex
 	if err := checkUpdateDiskBudget(targets, agentFile.Size, coreFile.Size, realmFile.Size); err != nil {
 		return outcome, err
 	}
-	if err := r.preflightRuntimeSecurityUpdate(filepath.Join(tmpDir, coreName)); err != nil {
+	stagedAgent, err := stagedExecutable(tmpDir, agentName)
+	if err != nil {
 		return outcome, err
 	}
-	state, note, err := r.preflightStagedCore(filepath.Join(tmpDir, coreName), targets.ActiveConfig, coreCheckTimeout)
+	stagedCore, err := stagedExecutable(tmpDir, coreName)
+	if err != nil {
+		return outcome, err
+	}
+	stagedRealm, err := stagedExecutable(tmpDir, realmName)
+	if err != nil {
+		return outcome, err
+	}
+	if err := r.preflightRuntimeSecurityUpdate(stagedCore); err != nil {
+		return outcome, err
+	}
+	state, note, err := r.preflightStagedCore(stagedCore, targets.ActiveConfig, coreCheckTimeout)
 	outcome.CorePreflight = state
 	outcome.CorePreflightNote = note
 	if err != nil {
 		return outcome, err
 	}
 	if err := r.installVerifiedReleaseWithProof(stagingPrefix, manifestPath, signaturePath, []stagedReleaseFile{
-		{source: filepath.Join(tmpDir, agentName), target: targets.Agent},
-		{source: filepath.Join(tmpDir, coreName), target: targets.Core},
-		{source: filepath.Join(tmpDir, realmName), target: targets.Realm},
+		{source: stagedAgent, target: targets.Agent},
+		{source: stagedCore, target: targets.Core},
+		{source: stagedRealm, target: targets.Realm},
 	}); err != nil {
 		return outcome, err
 	}

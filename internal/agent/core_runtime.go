@@ -320,15 +320,11 @@ func stripRuntimeUserFields(root map[string]any, metadata map[string]any) {
 	}
 	if limits, ok := metadata["rate_limits"].(map[string]any); ok {
 		if users, ok := limits["users"].(map[string]any); ok {
-			if len(names) == 0 {
+			for name := range names {
+				delete(users, name)
+			}
+			if len(users) == 0 {
 				delete(limits, "users")
-			} else {
-				for name := range names {
-					delete(users, name)
-				}
-				if len(users) == 0 {
-					delete(limits, "users")
-				}
 			}
 		}
 	}

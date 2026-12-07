@@ -265,7 +265,7 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	ctx, serviceDone := runUnderServiceManager(ctx, runner.Config().AgentService)
+	ctx, serviceDone := runUnderServiceManager(ctx, runner.AgentService())
 	defer serviceDone()
 	if enrollToken != "" {
 		if runner.Config().ControllerAddr == "" {

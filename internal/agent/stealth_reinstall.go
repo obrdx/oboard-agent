@@ -307,7 +307,13 @@ func removePreviousInstall(opts stealthBootstrapOptions, layout stealth.Layout) 
 			return err
 		}
 	}
-	for _, path := range []string{layout.AgentBinary, layout.CoreBinary, layout.RealmBinary, layout.ConfigPath, layout.KeyPath, filepath.Join(layout.ConfigDir, "local-security.json"), layout.AgentLog, layout.CoreLog, layout.CoreSocket} {
+	pathsToRemove := []string{layout.AgentBinary, layout.CoreBinary, layout.RealmBinary, layout.ConfigPath, layout.KeyPath, filepath.Join(layout.ConfigDir, "local-security.json"), layout.AgentLog, layout.CoreLog, layout.CoreSocket}
+	if layout.KeyPath != "" && layout.ConfigDir != "" {
+		if key, err := stealth.LoadKey(layout.KeyPath); err == nil && len(key) == stealth.KeyLen {
+			pathsToRemove = append(pathsToRemove, filepath.Join(layout.ConfigDir, stealth.PhysicalName(key, "local-security.json")))
+		}
+	}
+	for _, path := range pathsToRemove {
 		if path == "" {
 			continue
 		}

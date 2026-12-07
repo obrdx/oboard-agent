@@ -106,7 +106,10 @@ func agentConfigPath(cfg Config) string {
 // logMaintenanceInterval is the rotation sweep cadence for the current storage
 // profile, tightened while a verbose level is active.
 func (r *Runner) logMaintenanceInterval() time.Duration {
-	return verboseAwareInterval(r.logMaintenanceEvery)
+	r.logMu.Lock()
+	base := r.logMaintenanceEvery
+	r.logMu.Unlock()
+	return verboseAwareInterval(base)
 }
 
 func verboseAwareInterval(base time.Duration) time.Duration {

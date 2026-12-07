@@ -230,8 +230,17 @@ type Runner struct {
 	interactiveNonces           map[string]time.Time
 	controlMu                   sync.Mutex
 	controlSend                 func(payload any, wait bool) error
-	agentRestartScheduled       atomic.Bool
+	agentRestartMu              sync.Mutex
+	agentRestartArmedAt         time.Time
+	agentRestartCooldown        time.Duration
+	agentRestartAttempt         atomic.Uint64
 	agentRestartCommand         func() error
+	installedBuildMu            sync.Mutex
+	installedBuildPath          string
+	installedBuildModTime       time.Time
+	installedBuildSize          int64
+	installedBuild              string
+	installedCommit             string
 	// coreRestartCommand overrides the service-manager restart in tests. A
 	// nil value keeps the managed presets.
 	coreRestartCommand func() error
@@ -271,7 +280,8 @@ func New(cfg Config) *Runner {
 	if profile == StorageProfileAuto {
 		profile = detectStorageProfile(cfg.StateDir, StorageProfileAuto)
 	}
-	runner := &Runner{coreClient: unixHTTPClient(coreSocketOrDefault(cfg.CoreSocket)), lastForwardProbe: map[int64]time.Time{}, resources: resources, tuning: tuning, hostInfo: detectHostStaticInfo(), logDir: platformLogDir(), logMaintenanceEvery: logMaintenanceIntervalForProfile(profile), monitoringMode: "lightweight", metricReportWake: make(chan struct{}, 1), forwardTrafficWake: make(chan struct{}, 1), authorizationSyncWake: make(chan struct{}, 1), trafficReportWake: make(chan struct{}, 1), usersSyncWake: make(chan struct{}, 1), connectionAudit: newConnectionAuditAccumulator(cfg.ConnectionAuditEnabled, clock.Now), clock: clock}
+	runner := &Runner{lastForwardProbe: map[int64]time.Time{}, resources: resources, tuning: tuning, hostInfo: detectHostStaticInfo(), logDir: platformLogDir(), logMaintenanceEvery: logMaintenanceIntervalForProfile(profile), monitoringMode: "lightweight", metricReportWake: make(chan struct{}, 1), forwardTrafficWake: make(chan struct{}, 1), authorizationSyncWake: make(chan struct{}, 1), trafficReportWake: make(chan struct{}, 1), usersSyncWake: make(chan struct{}, 1), connectionAudit: newConnectionAuditAccumulator(cfg.ConnectionAuditEnabled, clock.Now), clock: clock}
+	runner.coreClient = unixHTTPClientFunc(runner.coreAPISocketPath)
 	runner.client = &http.Client{Timeout: 20 * time.Second, Transport: runner.lowOverheadTransport()}
 	runner.storeConfig(cfg)
 	runner.refreshLogLevel()
@@ -362,8 +372,14 @@ func (r *Runner) Config() Config {
 }
 
 func (r *Runner) storeConfig(cfg Config) {
+	prev := r.config.Load()
 	copy := cfg
 	r.config.Store(&copy)
+	if prev != nil && strings.TrimSpace(prev.CoreSocket) != strings.TrimSpace(cfg.CoreSocket) && r.coreClient != nil {
+		if tr, ok := r.coreClient.Transport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+	}
 }
 
 func (r *Runner) setControlSend(send func(payload any, wait bool) error) {
@@ -510,6 +526,10 @@ func (r *Runner) invalidateCoreConfigMeta(path string) {
 }
 
 // agentService returns the agent's own service name.
+func (r *Runner) AgentService() string {
+	return r.agentService()
+}
+
 func (r *Runner) agentService() string {
 	if service := strings.TrimSpace(r.Config().AgentService); service != "" {
 		return service
@@ -921,11 +941,16 @@ func (cfg Config) validateCoreBinaryPath() error {
 		if err := validateManagedPath("core_binary", cfg.CoreBinary, map[string][]string{"basenames": {cfg.Stealth.Identity.CoreName}}); err != nil {
 			if executable, exeErr := selfExecutablePath(); exeErr == nil {
 				coreDir := filepath.Dir(filepath.Clean(strings.TrimSpace(cfg.CoreBinary)))
-				if filepath.Dir(executable) == coreDir {
+				canonicalCoreDir := coreDir
+				if resolved, resolveErr := canonicalFilePath(coreDir); resolveErr == nil {
+					canonicalCoreDir = resolved
+				}
+				exeDir := filepath.Dir(executable)
+				if exeDir == coreDir || exeDir == canonicalCoreDir {
 					return nil
 				}
 				if name := cfg.Stealth.Identity.InstallDirName; name != "" {
-					if hidden := filepath.Join(filepath.Dir(filepath.Dir(executable)), name); hidden == coreDir {
+					if hidden := filepath.Join(filepath.Dir(exeDir), name); hidden == coreDir || hidden == canonicalCoreDir {
 						return nil
 					}
 				}
@@ -933,8 +958,15 @@ func (cfg Config) validateCoreBinaryPath() error {
 				// from the hidden directory but the configuration already points
 				// at the restored standard layout; its directory was chosen by the
 				// operator for the agent binary before the switch.
-				if origin := cfg.Stealth.Origin; origin != nil && origin.AgentBinary != "" && filepath.Dir(origin.AgentBinary) == coreDir {
-					return nil
+				if origin := cfg.Stealth.Origin; origin != nil && origin.AgentBinary != "" {
+					originDir := filepath.Dir(origin.AgentBinary)
+					canonicalOriginDir := originDir
+					if resolved, resolveErr := canonicalFilePath(originDir); resolveErr == nil {
+						canonicalOriginDir = resolved
+					}
+					if originDir == coreDir || originDir == canonicalCoreDir || canonicalOriginDir == coreDir || canonicalOriginDir == canonicalCoreDir {
+						return nil
+					}
 				}
 			}
 			return err
@@ -1031,6 +1063,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	r.applyLowMemorySocketTuning()
 	r.reconcileUpdateArtifacts()
 	r.reconcileInstalledAgentBuild()
+	r.startInstalledAgentBuildLoop(ctx)
 	if err := r.restoreManagedPortForwardsOnStartup(); err != nil {
 		logging.Errorf("restore managed port forwards: %v", err)
 	}
@@ -2029,17 +2062,22 @@ func (r *Runner) updateAgentBinary(payloadJSON string) (map[string]any, error) {
 	}
 	switch source {
 	case "panel":
-		if controllerURL == "" {
-			return map[string]any{"message": "agent update failed", "source": source}, errors.New("controller_url missing")
-		}
 		if !r.Config().AllowPanelUpdate && !version.IsDev() {
 			return map[string]any{"message": "agent update blocked", "source": source}, errors.New("当前 Agent 未允许从面板更新，请使用 GitHub 更新，或重新安装时勾选允许从面板更新")
 		}
-		if _, err := security.ValidateControllerURL(controllerURL, version.IsDev(), r.Config().AllowInsecureController); err != nil {
+		if controllerURL != "" {
+			if _, err := security.ValidateControllerURL(controllerURL, version.IsDev(), r.Config().AllowInsecureController); err != nil {
+				return map[string]any{"message": "agent update failed", "source": source}, err
+			}
+		} else if err := r.Config().validateAgentLink(); err != nil {
 			return map[string]any{"message": "agent update failed", "source": source}, err
 		}
 	case "github":
-		if _, err := security.ValidateControllerURL(controllerURL, version.IsDev(), r.Config().AllowInsecureController); err != nil {
+		if controllerURL != "" {
+			if _, err := security.ValidateControllerURL(controllerURL, version.IsDev(), r.Config().AllowInsecureController); err != nil {
+				return map[string]any{"message": "agent update failed", "source": source}, err
+			}
+		} else if err := r.Config().validateAgentLink(); err != nil {
 			return map[string]any{"message": "agent update failed", "source": source}, err
 		}
 	default:
@@ -2137,11 +2175,11 @@ func agentUpdateInstalled(status, result string) bool {
 	return payload.Installed
 }
 
-// scheduleAgentRestart arms a one-shot restart of this Agent. The transient
-// systemd unit is named after the process, so a second call inside the same
-// process would collide with a timer that has not been collected yet. One
-// scheduled restart per process is also the correct behaviour: queueing several
-// would restart the Agent repeatedly after a single update.
+const defaultAgentRestartCooldown = 60 * time.Second
+
+// scheduleAgentRestart arms a bounded-cooldown restart of this Agent so rapid
+// duplicate triggers coalesce into one restart while a silently failed restart
+// helper can still be retried by periodic build reconciliation.
 func (r *Runner) scheduleAgentRestart() error {
 	if schedule := r.agentRestartCommand; schedule != nil {
 		return r.scheduleAgentRestartWith(schedule)
@@ -2150,26 +2188,36 @@ func (r *Runner) scheduleAgentRestart() error {
 }
 
 func (r *Runner) scheduleAgentRestartWith(schedule func() error) error {
-	if !r.agentRestartScheduled.CompareAndSwap(false, true) {
+	r.agentRestartMu.Lock()
+	defer r.agentRestartMu.Unlock()
+	cooldown := r.agentRestartCooldown
+	if cooldown <= 0 {
+		cooldown = defaultAgentRestartCooldown
+	}
+	if !r.agentRestartArmedAt.IsZero() && time.Since(r.agentRestartArmedAt) < cooldown {
 		return nil
 	}
-	err := schedule()
-	if err != nil {
-		r.agentRestartScheduled.Store(false)
+	if err := schedule(); err != nil {
+		return err
 	}
-	return err
+	r.agentRestartArmedAt = time.Now()
+	return nil
 }
 
-// scheduleAgentRestartCommand arms this process's single self-restart. The
-// service name comes from the config so a stealth installation restarts its
-// own generated unit; the PID suffix stays (one restart per process).
+// scheduleAgentRestartCommand arms this process's self-restart. The service
+// name comes from the config so a stealth installation restarts its own
+// generated unit; retries after cooldown use distinct transient unit names.
 func (r *Runner) scheduleAgentRestartCommand() error {
 	service := r.agentService()
 	switch detectServiceManager() {
 	case serviceManagerWindows:
-		return scheduleWindowsAgentRestart(service)
+		return scheduleWindowsAgentRestart(service, r.agentLogPath())
 	case "systemd":
+		attempt := r.agentRestartAttempt.Add(1)
 		unit := fmt.Sprintf("%s-restart-%d", service, os.Getpid())
+		if attempt > 1 {
+			unit = fmt.Sprintf("%s-restart-%d-%d", service, os.Getpid(), attempt)
+		}
 		return runCommand(10*time.Second, "systemd-run", "--quiet", "--collect", "--on-active=5s", "--unit", unit, "systemctl", "restart", service)
 	case "openrc":
 		return runCommand(5*time.Second, "sh", "-c", "nohup sh -c "+shellQuoteValue("sleep 5; rc-service "+service+" restart")+" >/dev/null 2>&1 &")
@@ -2373,7 +2421,9 @@ func (r *Runner) updateAgentConfig(patch Config, fields map[string]json.RawMessa
 	if logSettingsChanged {
 		// Refresh interval from new profile
 		if profile := storageProfileFromConfig(next); profile != "" {
+			r.logMu.Lock()
 			r.logMaintenanceEvery = logMaintenanceIntervalForProfile(profile)
+			r.logMu.Unlock()
 		}
 		r.enforceLogLimits(false)
 	}
@@ -2524,15 +2574,30 @@ func (r *Runner) configPath() string {
 	return DefaultConfigPath()
 }
 
-// agentLogPath returns the agent service log path. In stealth mode the log
-// file carries the generated service name.
-func (r *Runner) agentLogPath() string {
-	return filepath.Join(platformLogDir(), r.agentService()+".log")
+func (r *Runner) agentLogName() string {
+	if cfg := r.Config(); r.stealthOn() && cfg.Stealth != nil && strings.TrimSpace(cfg.Stealth.Identity.AgentLogName) != "" {
+		return strings.TrimSpace(cfg.Stealth.Identity.AgentLogName)
+	}
+	return r.agentService()
 }
 
-// coreLogPath returns the kernel service log path.
+func (r *Runner) coreLogName() string {
+	if cfg := r.Config(); r.stealthOn() && cfg.Stealth != nil && strings.TrimSpace(cfg.Stealth.Identity.CoreLogName) != "" {
+		return strings.TrimSpace(cfg.Stealth.Identity.CoreLogName)
+	}
+	return r.coreService()
+}
+
+// agentLogPath returns the agent service log path. In stealth mode the log
+// file carries the generated AgentLogName from the stealth identity.
+func (r *Runner) agentLogPath() string {
+	return r.logFilePath(r.agentLogName())
+}
+
+// coreLogPath returns the kernel service log path. In stealth mode the log
+// file carries the generated CoreLogName from the stealth identity.
 func (r *Runner) coreLogPath() string {
-	return filepath.Join(platformLogDir(), r.coreService()+".log")
+	return r.logFilePath(r.coreLogName())
 }
 
 func (r *Runner) collectLogs(payloadJSON string) map[string]any {
@@ -3160,6 +3225,9 @@ func (r *Runner) applyCoreConfigWithSSH(version int64, config string, forceResta
 		// The lease is part of the runtime policy the live process enforces:
 		// a snapshot that only changed grants must still reach the kernel.
 		if err := r.applyConfigAuthorization(context.Background(), []byte(config)); err != nil {
+			if restoreErr := r.restoreCoreConfigFile(current, previousConfig); restoreErr != nil {
+				result["rollback_error"] = restoreErr.Error()
+			}
 			result["reload_strategy"] = "runtime_authorization_sync_failed"
 			return result, fmt.Errorf("sync runtime-only authorization: %w", err)
 		}
@@ -3312,18 +3380,20 @@ func (r *Runner) applyCoreConfigWithSSH(version int64, config string, forceResta
 			return result, fmt.Errorf("core did not stay running after restart: %w", err)
 		}
 	}
+	check := r.awaitCoreRuntimeConfig(ctx, []byte(config), r.coreRuntimeVerifyWindow())
+	check.annotate(result)
+	if check.drift() {
+		result["reload_strategy"] = "restart_verification_failed"
+		rollbackConfig()
+		rollbackForwards()
+		return result, fmt.Errorf("core still runs configuration %s after restart, expected %s", check.LoadedDigest, check.DesiredDigest)
+	}
 	if err := commitForwards(); err != nil {
 		result["reload_strategy"] = "rollback"
 		result["forward_commit_error"] = err.Error()
 		rollbackConfig()
 		rollbackForwards()
 		return result, fmt.Errorf("persist forward handoff: %w", err)
-	}
-	check := r.awaitCoreRuntimeConfig(ctx, []byte(config), r.coreRuntimeVerifyWindow())
-	check.annotate(result)
-	if check.drift() {
-		result["reload_strategy"] = "restart_verification_failed"
-		return result, fmt.Errorf("core still runs configuration %s after restart, expected %s", check.LoadedDigest, check.DesiredDigest)
 	}
 	return finishOperationalApply("config applied with restart fallback", "restart_fallback", false)
 }
@@ -3628,7 +3698,10 @@ func (r *Runner) validateSingBox(binary, path string, timeout time.Duration) err
 		return err
 	}
 	if _, err := exec.LookPath(binary); err != nil {
-		return nil
+		if !r.managedRestartEnabled() {
+			return nil
+		}
+		return fmt.Errorf("core binary %q is unavailable: %w", binary, err)
 	}
 	// In stealth mode the core is always the OBoard kernel (third-party cores
 	// cannot read an encrypted configuration), so the oboard-sb flag style is

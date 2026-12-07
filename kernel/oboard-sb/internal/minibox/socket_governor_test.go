@@ -1,6 +1,7 @@
 package minibox
 
 import (
+	"os"
 	"testing"
 	"time"
 )
@@ -50,5 +51,42 @@ func TestSocketGovernorRestoresOnlyAfterStableWindow(t *testing.T) {
 	}
 	if now.Add(9*time.Second).Sub(g.stableSince) >= 10*time.Second {
 		t.Fatal("governor must not restore before ten seconds")
+	}
+}
+
+func TestSocketGovernorObserveDoesNotPromoteSafeAndDisablesOnPermError(t *testing.T) {
+	var writes int
+	g := &SocketBufferGovernor{
+		enabled:       true,
+		profile:       socketGovernorProfile{peakCap: 1677722, balancedCap: 768 << 10, safeCap: 256 << 10, balancedWatermark: 6, highWatermark: 12},
+		pressureBytes: 100,
+		mode:          "safe",
+		currentCap:    256 << 10,
+		applyCap: func(int) error {
+			writes++
+			return nil
+		},
+	}
+	// Dropping from >=highWatermark into [balancedWatermark, highWatermark) must NOT promote safe -> balanced.
+	g.ObserveConnections(8)
+	if g.Snapshot().Mode != "safe" || writes != 0 {
+		t.Fatalf("ObserveConnections promoted safe mode: mode=%s writes=%d", g.Snapshot().Mode, writes)
+	}
+
+	// Permanent permission/ROFS error disables governor after one attempt without repeated retries.
+	var failWrites int
+	g2 := &SocketBufferGovernor{
+		enabled: true,
+		profile: socketGovernorProfile{peakCap: 1677722, balancedCap: 768 << 10, safeCap: 256 << 10, balancedWatermark: 6, highWatermark: 12},
+		applyCap: func(int) error {
+			failWrites++
+			return os.ErrPermission
+		},
+	}
+	g2.ObserveConnections(20)
+	g2.ObserveConnections(20)
+	g2.evaluate(time.Now(), 0)
+	if failWrites != 1 || g2.Snapshot().Enabled {
+		t.Fatalf("expected permanent error to disable after 1 attempt, got writes=%d enabled=%v", failWrites, g2.Snapshot().Enabled)
 	}
 }

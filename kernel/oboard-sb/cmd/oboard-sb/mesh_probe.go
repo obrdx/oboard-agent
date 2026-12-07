@@ -9,8 +9,10 @@ import (
 	"net/netip"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/minibox"
+	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/redact"
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/option"
 	badjson "github.com/sagernet/sing/common/json"
@@ -55,6 +57,7 @@ func newMeshOutboundProbeHandler(clock *minibox.RuntimeClock, sources ...[]strin
 			http.Error(w, "probe busy", http.StatusConflict)
 			return
 		}
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(15 * time.Second))
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()
 		r.Body = http.MaxBytesReader(w, r.Body, 65536)
@@ -223,14 +226,22 @@ func probeMeshOutbound(ctx context.Context, outbound map[string]any, sources []s
 	}
 	exitIP, err := probeOutboundEgressIP(ctx, dialer, sources, clock.Now)
 	if err != nil {
-		msg := strings.TrimSpace(err.Error())
-		if len(msg) > 160 {
-			msg = msg[:160]
-		}
-		if msg == "" {
-			return "", errors.New("mesh protocol verification failed")
-		}
-		return "", fmt.Errorf("mesh protocol verification failed: %s", msg)
+		return "", formatMeshProbeError(err)
 	}
 	return exitIP, nil
+}
+
+func formatMeshProbeError(err error) error {
+	msg := strings.TrimSpace(redact.Text(err.Error()))
+	if len(msg) > 160 {
+		cut := 160
+		for cut > 0 && !utf8.RuneStart(msg[cut]) {
+			cut--
+		}
+		msg = strings.TrimSpace(msg[:cut])
+	}
+	if msg == "" {
+		return errors.New("mesh protocol verification failed")
+	}
+	return fmt.Errorf("mesh protocol verification failed: %s", msg)
 }

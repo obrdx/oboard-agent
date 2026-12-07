@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -130,5 +131,49 @@ func TestMPTCPLimitationIsNotAFullSuccessOrSocketFailure(t *testing.T) {
 	report = m.Snapshot()
 	if report.Errors != 0 || slices.Contains(report.Excluded, "ipv6-mptcp") {
 		t.Fatal("old observation retained after reapply", report)
+	}
+}
+
+func TestTrackTCPListenerDisabledDoesNotMutateAndEnabledDoesNotDoubleCount(t *testing.T) {
+	l, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	// Disabled manager: Track(*net.TCPListener) must not invoke socket apply or flip state.
+	disabled, _ := New("", nil)
+	disabled.Track(l.(*net.TCPListener))
+	snap := disabled.Snapshot()
+	if snap.State != "disabled" && supported {
+		t.Fatalf("disabled Track changed state: %+v", snap)
+	}
+	if snap.Marked != 0 || snap.Errors != 0 {
+		t.Fatalf("disabled Track mutated counters: %+v", snap)
+	}
+
+	// Enabled manager via ControlListener + TrackListener: marks once, never double-counts.
+	if !supported {
+		return
+	}
+	enabled, _ := New("", nil)
+	if err := enabled.Configure(Policy{Enabled: true, Revision: 1}); err != nil {
+		t.Fatal(err)
+	}
+	var marked bool
+	lc := net.ListenConfig{
+		Control: func(network, address string, conn syscall.RawConn) error {
+			marked = enabled.ControlListener(network, address, conn)
+			return nil
+		},
+	}
+	l2, err := lc.Listen(context.Background(), "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l2.Close()
+	enabled.TrackListener(l2.(*net.TCPListener), marked)
+	if got := enabled.Snapshot().Marked; got != 1 {
+		t.Fatalf("expected Marked=1 without double-counting, got %d", got)
 	}
 }

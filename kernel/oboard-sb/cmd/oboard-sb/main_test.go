@@ -125,3 +125,48 @@ func TestOProtoStatsHandlerAndCapabilities(t *testing.T) {
 		t.Fatalf("decode /oproto/stats: %v body=%s", err, getResp.Body.String())
 	}
 }
+
+func TestAgentOnlyHandlersAreUnixOnly(t *testing.T) {
+	tracker := minibox.NewRateLimitTracker(minibox.RuntimeMetadata{})
+	clock := minibox.NewRuntimeClock()
+	started := new(atomic.Bool)
+	started.Store(true)
+	state := runtimeConfigState{OperationalDigest: "digest", StartedAt: time.Now().UTC(), Generation: 1, Started: started}
+
+	tcpMux := buildLocalAPIMux("127.0.0.1:9090", nil, tracker, nil, clock, minibox.RuntimeTuning{}, nil, nil, state)
+	unixMux := buildLocalAPIMux("unix:/run/oboard-sb.sock", nil, tracker, nil, clock, minibox.RuntimeTuning{}, nil, nil, state)
+
+	for _, path := range []string{"/health", "/version", "/resources", "/runtime/status"} {
+		rec := httptest.NewRecorder()
+		tcpMux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("TCP %s status = %d, want 200", path, rec.Code)
+		}
+	}
+
+	agentOnly := []struct {
+		method string
+		path   string
+		body   string
+		want   int
+	}{
+		{http.MethodPost, "/outbounds/egress-ip", `{"outbound_tag":"direct"}`, http.StatusBadRequest},
+		{http.MethodGet, "/traffic/snapshot", "", http.StatusOK},
+		{http.MethodPost, "/connections/drain", "", http.StatusOK},
+		{http.MethodPost, "/connections/presence/drain", "", http.StatusOK},
+		{http.MethodPost, "/connections/config", `{"enabled":false}`, http.StatusOK},
+		{http.MethodPost, "/traffic/policy", `{"policies":{}}`, http.StatusOK},
+	}
+	for _, tc := range agentOnly {
+		tcpRec := httptest.NewRecorder()
+		tcpMux.ServeHTTP(tcpRec, httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(tc.body)))
+		if tcpRec.Code != http.StatusNotFound {
+			t.Fatalf("TCP %s %s status = %d, want 404", tc.method, tc.path, tcpRec.Code)
+		}
+		unixRec := httptest.NewRecorder()
+		unixMux.ServeHTTP(unixRec, httptest.NewRequest(tc.method, tc.path, bytes.NewBufferString(tc.body)))
+		if unixRec.Code != tc.want {
+			t.Fatalf("Unix %s %s status = %d, want %d body=%s", tc.method, tc.path, unixRec.Code, tc.want, unixRec.Body.String())
+		}
+	}
+}

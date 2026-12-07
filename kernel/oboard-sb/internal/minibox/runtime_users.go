@@ -345,7 +345,16 @@ func (r *RuntimeUsers) Install(req UserInstallRequest) (UsersStatus, error) {
 		return fail(err)
 	}
 	if err := r.persist(persistedUsers{Current: snapshot, Commit: "current"}); err != nil {
-		return fail(err)
+		// Best-effort rollback of live runtime state to r.current so memory and
+		// disk remain aligned; fail closed if rollback itself fails.
+		rollback := r.current
+		if rollback == nil {
+			rollback = &UserSnapshot{Scope: snapshot.Scope}
+		}
+		if rbErr := r.publishLocked(rollback); rbErr != nil {
+			return fail(err)
+		}
+		return UsersStatus{}, err
 	}
 	if r.tracker != nil {
 		r.tracker.usersFailed.Store(false)
@@ -619,50 +628,64 @@ func (r *RuntimeUsers) publishLocked(snapshot *UserSnapshot) error {
 	if r.instance == nil {
 		return fmt.Errorf("kernel instance is not available")
 	}
-	byInbound := map[string][]UserInstallEntry{}
-	for _, tag := range snapshot.Scope {
-		byInbound[tag] = []UserInstallEntry{}
+	byInbound := entriesByInbound(snapshot)
+	prevByInbound := entriesByInbound(r.current)
+	sortedScope := uniqueSorted(snapshot.Scope)
+
+	var appliedInbounds []string
+	var appliedSelectors []string
+	rollback := func() {
+		for i := len(appliedSelectors) - 1; i >= 0; i-- {
+			tag := appliedSelectors[i]
+			if selector, ok := r.instance.Outbound().Outbound(userSelectorTag(tag)); ok {
+				if updater, ok := selector.(runtimeuser.Selector); ok {
+					_, routes := buildRuntimeUserSpecsAndRoutes(prevByInbound[tag])
+					_ = updater.UpdateUsers(routes)
+				}
+			}
+		}
+		for i := len(appliedInbounds) - 1; i >= 0; i-- {
+			tag := appliedInbounds[i]
+			if inbound, ok := r.instance.Inbound().Get(tag); ok {
+				if runtimeInbound, ok := inbound.(runtimeuser.Inbound); ok {
+					specs, _ := buildRuntimeUserSpecsAndRoutes(prevByInbound[tag])
+					_ = runtimeInbound.UpdateRuntimeUsers(specs)
+				}
+			}
+		}
 	}
-	for _, entry := range snapshot.Entries {
-		byInbound[entry.InboundTag] = append(byInbound[entry.InboundTag], entry)
-	}
-	for tag, entries := range byInbound {
+
+	for _, tag := range sortedScope {
+		entries := byInbound[tag]
 		if len(r.scope) > 0 {
 			if _, declared := r.scope[tag]; !declared {
+				rollback()
 				return fmt.Errorf("%w: %s", ErrUserInstallMissingInbound, tag)
 			}
 		}
 		inbound, ok := r.instance.Inbound().Get(tag)
 		if !ok {
+			rollback()
 			return fmt.Errorf("%w: %s", ErrUserInstallMissingInbound, tag)
 		}
 		runtimeInbound, ok := inbound.(runtimeuser.Inbound)
 		if !ok || runtimeInbound.RuntimeUsersCapability() == "" {
+			rollback()
 			return fmt.Errorf("%w: %s", ErrUserInstallCapability, tag)
 		}
-		specs := make([]runtimeuser.Spec, 0, len(entries))
-		routes := map[string]string{}
-		for _, entry := range entries {
-			specs = append(specs, runtimeuser.Spec{
-				Name:     entry.AuthUser,
-				UUID:     entry.Credential.UUID,
-				Password: entry.Credential.Password,
-				UserKey:  entry.Credential.UserKey,
-				PSK:      entry.Credential.PSK,
-				Flow:     entry.Credential.Flow,
-			})
-			if entry.RouteOutbound != "" {
-				routes[entry.AuthUser] = entry.RouteOutbound
-			}
-		}
+		specs, routes := buildRuntimeUserSpecsAndRoutes(entries)
 		if err := runtimeInbound.UpdateRuntimeUsers(specs); err != nil {
+			rollback()
 			return err
 		}
+		appliedInbounds = append(appliedInbounds, tag)
 		if selector, ok := r.instance.Outbound().Outbound(userSelectorTag(tag)); ok {
 			if updater, ok := selector.(runtimeuser.Selector); ok {
 				if err := updater.UpdateUsers(routes); err != nil {
+					rollback()
 					return err
 				}
+				appliedSelectors = append(appliedSelectors, tag)
 			}
 		}
 	}
@@ -671,6 +694,39 @@ func (r *RuntimeUsers) publishLocked(snapshot *UserSnapshot) error {
 		r.tracker.publishSnellUsers(snapshot)
 	}
 	return nil
+}
+
+func entriesByInbound(snapshot *UserSnapshot) map[string][]UserInstallEntry {
+	byInbound := map[string][]UserInstallEntry{}
+	if snapshot == nil {
+		return byInbound
+	}
+	for _, tag := range snapshot.Scope {
+		byInbound[tag] = []UserInstallEntry{}
+	}
+	for _, entry := range snapshot.Entries {
+		byInbound[entry.InboundTag] = append(byInbound[entry.InboundTag], entry)
+	}
+	return byInbound
+}
+
+func buildRuntimeUserSpecsAndRoutes(entries []UserInstallEntry) ([]runtimeuser.Spec, map[string]string) {
+	specs := make([]runtimeuser.Spec, 0, len(entries))
+	routes := map[string]string{}
+	for _, entry := range entries {
+		specs = append(specs, runtimeuser.Spec{
+			Name:     entry.AuthUser,
+			UUID:     entry.Credential.UUID,
+			Password: entry.Credential.Password,
+			UserKey:  entry.Credential.UserKey,
+			PSK:      entry.Credential.PSK,
+			Flow:     entry.Credential.Flow,
+		})
+		if entry.RouteOutbound != "" {
+			routes[entry.AuthUser] = entry.RouteOutbound
+		}
+	}
+	return specs, routes
 }
 
 func (r *RuntimeUsers) inboundCapability(tag string) string {
@@ -835,8 +891,27 @@ func (r *RuntimeUsers) validateSnapshot(snapshot *UserSnapshot) error {
 		if _, ok := r.instance.Outbound().Outbound(entry.RouteOutbound); !ok {
 			return fmt.Errorf("%w: %s", ErrUserInstallMissingOutbound, entry.RouteOutbound)
 		}
-		if r.inboundCapability(entry.InboundTag) == runtimeuser.CapabilityOProto {
-			c := entry.Credential
+		c := entry.Credential
+		switch r.inboundCapability(entry.InboundTag) {
+		case runtimeuser.CapabilityVLESS:
+			if strings.TrimSpace(c.UUID) == "" || c.Password != "" || c.PSK != "" || c.UserKey != "" {
+				return ErrUserInstallIllegal
+			}
+		case runtimeuser.CapabilityHysteria2:
+			if strings.TrimSpace(c.Password) == "" || c.UUID != "" || c.PSK != "" || c.UserKey != "" || c.Flow != "" {
+				return ErrUserInstallIllegal
+			}
+		case runtimeuser.CapabilityShadowsocksMulti:
+			if strings.TrimSpace(c.Password) == "" || c.UUID != "" || c.PSK != "" || c.UserKey != "" || c.Flow != "" {
+				return ErrUserInstallIllegal
+			}
+			in, _ := r.instance.Inbound().Get(entry.InboundTag)
+			if validator, ok := in.(interface{ ValidatePassword(string) error }); ok {
+				if err := validator.ValidatePassword(c.Password); err != nil {
+					return fmt.Errorf("%w: %v", ErrUserInstallIllegal, err)
+				}
+			}
+		case runtimeuser.CapabilityOProto:
 			if c.Password == "" || c.UserKey != "" || c.PSK != "" || c.UUID != "" || c.Flow != "" {
 				return ErrUserInstallIllegal
 			}
@@ -853,9 +928,7 @@ func (r *RuntimeUsers) validateSnapshot(snapshot *UserSnapshot) error {
 				return ErrUserInstallIllegal
 			}
 			keys[entry.InboundTag][c.Password] = true
-		}
-		if r.inboundCapability(entry.InboundTag) == runtimeuser.CapabilitySnellPSK {
-			c := entry.Credential
+		case runtimeuser.CapabilitySnellPSK:
 			if len(c.PSK) < 8 || len(c.PSK) > 255 || c.UserKey != "" || c.Password != "" || c.UUID != "" || c.Flow != "" {
 				return ErrUserInstallIllegal
 			}
@@ -876,6 +949,8 @@ func (r *RuntimeUsers) validateSnapshot(snapshot *UserSnapshot) error {
 				return fmt.Errorf("snell_duplicate_psk")
 			}
 			keys[entry.InboundTag][c.PSK] = true
+		default:
+			return ErrUserInstallCapability
 		}
 	}
 	return nil

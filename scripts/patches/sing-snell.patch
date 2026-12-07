@@ -17,9 +17,14 @@
 +}
 --- a/go.mod
 +++ b/go.mod
-@@ -3 +3 @@
+@@ -1,6 +1,6 @@
+ module github.com/sagernet/sing-snell
+ 
 -go 1.24.0
-+go 1.27.3
++go 1.27.4
+ 
+ require (
+ 	github.com/sagernet/sing v0.8.12-0.20260727003324-d096a164bc7f
 --- /dev/null
 +++ b/multipsk/benchmark_test.go
 @@ -0,0 +1,58 @@
@@ -83,7 +88,7 @@
 +}
 --- /dev/null
 +++ b/multipsk/interop_test.go
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,400 @@
 +package multipsk_test
 +
 +import (
@@ -354,6 +359,132 @@
 +				}
 +			case <-time.After(time.Second):
 +				t.Fatal("session leaked")
++			}
++		})
++	}
++}
++
++type deadlineTrackingConn struct {
++	net.Conn
++	mu           sync.Mutex
++	lastDeadline time.Time
++}
++
++func (c *deadlineTrackingConn) SetDeadline(t time.Time) error {
++	c.mu.Lock()
++	c.lastDeadline = t
++	c.mu.Unlock()
++	return c.Conn.SetDeadline(t)
++}
++
++func (c *deadlineTrackingConn) LastDeadline() time.Time {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return c.lastDeadline
++}
++
++type udpInspectHandler struct {
++	echo
++	onUDP func()
++}
++
++func (h *udpInspectHandler) NewPacketConnectionEx(ctx context.Context, c N.PacketConn, src, dst M.Socksaddr, done N.CloseHandlerFunc) {
++	if h.onUDP != nil {
++		h.onUDP()
++	}
++	h.echo.NewPacketConnectionEx(ctx, c, src, dst, done)
++}
++
++func TestUDPDisarmsHandshakeDeadlineBeforeHandler(t *testing.T) {
++	for _, tc := range []struct {
++		name    string
++		version int
++		mode    snellv6.Mode
++	}{
++		{name: "v5", version: 4},
++		{name: "v6-default", version: 6, mode: snellv6.ModeDefault},
++		{name: "v6-unshaped", version: 6, mode: snellv6.ModeUnshaped},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var pendingAtHandler int64 = -1
++			var deadlineAtHandler time.Time
++			var tracked *deadlineTrackingConn
++			var metrics *multipsk.Metrics
++
++			h := &udpInspectHandler{
++				echo: echo{users: make(chan string, 8)},
++				onUDP: func() {
++					pendingAtHandler = metrics.Pending.Load()
++					deadlineAtHandler = tracked.LastDeadline()
++				},
++			}
++			ns := fmt.Sprintf("%s-%d", t.Name(), time.Now().UnixNano())
++			var svc multiService
++			var err error
++			if tc.version == 4 {
++				ps, e := snellv5.NewPSKService(snellv5.ServiceOptions{Handler: h}, ns, nil)
++				err = e
++				if ps != nil {
++					metrics = ps.Metrics()
++					svc = ps
++				}
++			} else {
++				ps, e := snellv6.NewPSKService(snellv6.ServerOptions{Mode: tc.mode, Handler: h}, ns, nil)
++				err = e
++				if ps != nil {
++					metrics = ps.Metrics()
++					svc = ps
++				}
++			}
++			if err != nil {
++				t.Fatal(err)
++			}
++			t.Cleanup(h.wg.Wait)
++			u := multipsk.User{Name: "udp-user", PSK: []byte("udp-handshake-deadline-key")}
++			if err := svc.UpdatePSKs([]multipsk.User{u}); err != nil {
++				t.Fatal(err)
++			}
++			client, server := net.Pipe()
++			tracked = &deadlineTrackingConn{Conn: server}
++			defer client.Close()
++			defer server.Close()
++			_ = client.SetDeadline(time.Now().Add(3 * time.Second))
++			done := make(chan error, 1)
++			go func() {
++				e := svc.NewConnection(context.Background(), tracked, M.ParseSocksaddr("192.0.2.99:9000"), nil)
++				if e != nil {
++					server.Close()
++				}
++				done <- e
++			}()
++			m := method(t, tc.version, tc.mode, 0, string(u.PSK), "")
++			pc, err := m.DialPacketConn(client)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if _, err := pc.WriteTo([]byte("hello"), M.ParseSocksaddr("192.0.2.200:443").UDPAddr()); err != nil {
++				t.Fatal(err)
++			}
++			bufResp := make([]byte, 64)
++			n, _, err := pc.ReadFrom(bufResp)
++			if err != nil || string(bufResp[:n]) != "hello" {
++				t.Fatalf("udp resp %q err %v", bufResp[:n], err)
++			}
++			pc.Close()
++			server.Close()
++			select {
++			case err := <-done:
++				if err != nil {
++					t.Fatalf("NewConnection err: %v", err)
++				}
++			case <-time.After(time.Second):
++				t.Fatal("session timed out")
++			}
++			if pendingAtHandler != 0 {
++				t.Fatalf("handshake pending slot not released before NewPacketConnectionEx: pending=%d", pendingAtHandler)
++			}
++			if !deadlineAtHandler.IsZero() {
++				t.Fatalf("handshake deadline still armed when entering NewPacketConnectionEx: %v", deadlineAtHandler)
 +			}
 +		})
 +	}
@@ -1112,26 +1243,50 @@
 +var _ snell.Service = (multiService)(nil)
 --- a/obfs.go
 +++ b/obfs.go
-@@ -159,0 +160 @@
+@@ -157,7 +157,13 @@
+ 		reader := bufio.NewReader(h.upstream)
+ 		const terminator = "\r\n\r\n"
+ 		matched := 0
 +		read := 0
-@@ -160,0 +162,5 @@
+ 		for matched < len(terminator) {
 +			read++
 +			if read > 8192 {
 +				h.access.Unlock()
 +				return 0, E.New("http obfs head too large")
 +			}
-@@ -241 +247 @@
+ 			value, err := reader.ReadByte()
+ 			if err != nil {
+ 				h.access.Unlock()
+@@ -238,7 +244,7 @@
+ 	}
+ 	c.responseSent = true
+ 	fakeResponse := httpObfsServerResponse()
 -	response := make([]byte, 0, len(fakeResponse)+len(p))
 +	response := make([]byte, 0, len(p))
-@@ -346 +352 @@
+ 	response = append(append(response, fakeResponse...), p...)
+ 	_, err := c.Conn.Write(response)
+ 	if err != nil {
+@@ -343,7 +349,7 @@
+ 	// Surge 6.4.4 (10661): -[SGObfsHelperTLS encodeObfsData:] patches this ClientHello template with
+ 	// the current time, fresh randomness, the first 0x400 payload bytes as a session ticket and the
+ 	// obfs hostname as the server name, then appends the remaining payload as normal records.
 -	out := make([]byte, 0, tlsObfsClientHelloOverhead+len(host)+len(p)+tlsObfsRecordHeaderLen)
 +	out := make([]byte, 0, len(p))
-@@ -454 +460 @@
+ 	out = append(out, 0x16, 0x03, 0x01)
+ 	out = binary.BigEndian.AppendUint16(out, uint16(tlsObfsClientRecordOverhead+len(host)+len(payload)))
+ 	out = append(out, 0x01, 0x00)
+@@ -451,7 +457,7 @@
+ 	common.Must1(rand.Read(sessionID[:]))
+ 	// Surge 6.4.4 (10661): -[SGObfsHelperTLS decodeObfsData:outData:] never parses this response, it
+ 	// only requires the first payload length at 0x69 and the payload itself at 0x6b.
 -	out := make([]byte, 0, tlsObfsServerHelloPayloadOffset+len(p)+tlsObfsRecordHeaderLen)
 +	out := make([]byte, 0, len(p))
+ 	out = append(out, 0x16, 0x03, 0x01)
+ 	out = binary.BigEndian.AppendUint16(out, 91)
+ 	out = append(out, 0x02, 0x00, 0x00, 0x57, 0x03, 0x03)
 --- /dev/null
 +++ b/snellv5/multi_psk.go
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,143 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +package snellv5
 +
@@ -1246,13 +1401,14 @@
 +		bound.handler.NewConnectionEx(admitted, &serverConn{Conn: conn, service: bound, reader: r}, source, request.Destination, onClose)
 +		return nil
 +	case snell.CommandUDP:
-+
 +		record.Release()
-+		err = bound.newPacketConnection(admitted, &serverPacketConn{Conn: conn, service: bound, reader: r}, source, onClose)
-+		if err == nil {
-+			finish(true)
++		cachedConn, destination, err := bound.preparePacketConnection(&serverPacketConn{Conn: conn, service: bound, reader: r})
++		if err != nil {
++			return err
 +		}
-+		return err
++		finish(true)
++		bound.handler.NewPacketConnectionEx(admitted, cachedConn, source, destination, onClose)
++		return nil
 +	case snell.CommandPing:
 +		record.Release()
 +		err = bound.writePong(conn)
@@ -1301,9 +1457,18 @@
 +}
 --- a/snellv5/reuse.go
 +++ b/snellv5/reuse.go
-@@ -13,0 +14 @@
+@@ -11,6 +11,7 @@
+ 
+ 	snell "github.com/sagernet/sing-snell"
+ 	"github.com/sagernet/sing-snell/internal/reuse"
 +	"github.com/sagernet/sing-snell/multipsk"
-@@ -45,0 +47,8 @@
+ 	"github.com/sagernet/sing/common"
+ 	"github.com/sagernet/sing/common/buf"
+ 	"github.com/sagernet/sing/common/bufio"
+@@ -43,28 +44,42 @@
+ 	}
+ 	for {
+ 		requestCtx := ctx
 +		if s.service.admit != nil {
 +			requestCtx, err = s.service.admit(ctx)
 +			if err != nil {
@@ -1312,19 +1477,112 @@
 +				return err
 +			}
 +		}
-@@ -67,0 +77 @@
-+			multipsk.Release(requestCtx)
-@@ -75,0 +86 @@
-+			defer multipsk.Release(requestCtx)
-@@ -100,0 +112 @@
-+		multipsk.Release(requestCtx)
++		admittedCtx := requestCtx
+ 		switch request.Command {
+ 		case snell.CommandConnect, snell.CommandConnectV2:
+ 			if s.multiService != nil {
+-				requestCtx, err = s.multiService.authenticate(ctx, request)
+-				if err != nil {
++				authCtx, authErr := s.multiService.authenticate(requestCtx, request)
++				if authErr != nil {
++					multipsk.Release(admittedCtx)
+ 					record.Release()
+ 					s.Conn.Close()
+-					return err
++					return authErr
+ 				}
++				requestCtx = authCtx
+ 			}
+ 		case snell.CommandUDP:
+ 			if s.multiService != nil {
+-				requestCtx, err = s.multiService.authenticate(ctx, request)
+-				if err != nil {
++				authCtx, authErr := s.multiService.authenticate(requestCtx, request)
++				if authErr != nil {
++					multipsk.Release(admittedCtx)
+ 					record.Release()
+ 					s.Conn.Close()
+-					return err
++					return authErr
+ 				}
++				requestCtx = authCtx
+ 			}
+ 			record.Release()
+ 			packetConn := &serverPacketConn{Conn: s.Conn, service: s.service, reader: s.reader, writer: s.writer}
+ 			err = s.service.newPacketConnection(requestCtx, packetConn, source, onClose)
++			multipsk.Release(admittedCtx)
+ 			if err != nil {
+ 				s.Conn.Close()
+ 				return err
+@@ -73,6 +88,7 @@
+ 			callOnClose = false
+ 			return nil
+ 		case snell.CommandPing:
++			defer multipsk.Release(admittedCtx)
+ 			record.Release()
+ 			pong := [1]byte{snell.ReplyPong}
+ 			if s.writer == nil {
+@@ -87,6 +103,7 @@
+ 			s.Conn.Close()
+ 			return nil
+ 		default:
++			multipsk.Release(admittedCtx)
+ 			record.Release()
+ 			s.Conn.Close()
+ 			return E.Extend(snell.ErrUnsupportedCommand, request.Command)
+@@ -98,6 +115,7 @@
+ 			s.reader.SetCache(record)
+ 		}
+ 		s.service.handler.NewConnectionEx(requestCtx, serverConn, source, request.Destination, serverConn.completeLogicalConnection)
++		multipsk.Release(admittedCtx)
+ 		select {
+ 		case <-serverConn.completion:
+ 		case <-requestCtx.Done():
 --- a/snellv5/server.go
 +++ b/snellv5/server.go
-@@ -134,0 +135 @@
+@@ -132,6 +132,7 @@
+ }
+ 
+ type Service struct {
 +	admit     func(context.Context) (context.Context, error)
+ 	psk       []byte
+ 	obfs      snell.ObfsConfig
+ 	handler   snell.Handler
+@@ -320,18 +321,26 @@
+ 	}
+ }
+ 
+-func (s *Service) newPacketConnection(ctx context.Context, packetConn *serverPacketConn, source M.Socksaddr, onClose N.CloseHandlerFunc) error {
++func (s *Service) preparePacketConnection(packetConn *serverPacketConn) (N.PacketConn, M.Socksaddr, error) {
+ 	err := packetConn.writeTunnelReply()
+ 	if err != nil {
+-		return err
++		return nil, M.Socksaddr{}, err
+ 	}
+ 	firstPacket := buf.NewPacket()
+ 	destination, err := packetConn.ReadPacket(firstPacket)
+ 	if err != nil {
+ 		firstPacket.Release()
+-		return E.Cause(err, "read first packet")
+-	}
+-	s.handler.NewPacketConnectionEx(ctx, bufio.NewCachedPacketConn(packetConn, firstPacket, destination), source, destination, onClose)
++		return nil, M.Socksaddr{}, E.Cause(err, "read first packet")
++	}
++	return bufio.NewCachedPacketConn(packetConn, firstPacket, destination), destination, nil
++}
++
++func (s *Service) newPacketConnection(ctx context.Context, packetConn *serverPacketConn, source M.Socksaddr, onClose N.CloseHandlerFunc) error {
++	cachedConn, destination, err := s.preparePacketConnection(packetConn)
++	if err != nil {
++		return err
++	}
++	s.handler.NewPacketConnectionEx(ctx, cachedConn, source, destination, onClose)
+ 	return nil
+ }
+ 
 --- /dev/null
 +++ b/snellv6/multi_psk.go
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,222 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +package snellv6
 +
@@ -1502,11 +1760,13 @@
 +			return errInvalidUDPTunnelRequest
 +		}
 +		record.Release()
-+		err = bound.newPacketConnection(admitted, &serverPacketConn{Conn: conn, service: bound, reader: r}, source, onClose)
-+		if err == nil {
-+			finish(true)
++		cachedConn, destination, err := bound.preparePacketConnection(&serverPacketConn{Conn: conn, service: bound, reader: r})
++		if err != nil {
++			return err
 +		}
-+		return err
++		finish(true)
++		bound.handler.NewPacketConnectionEx(admitted, cachedConn, source, destination, onClose)
++		return nil
 +	case snell.CommandPing:
 +		record.Release()
 +		_, err = writeFirstRecord(conn, s.mode, matched.PSK, profile, []byte{snell.ReplyPong})
@@ -1572,43 +1832,124 @@
 +}
 --- a/snellv6/reuse.go
 +++ b/snellv6/reuse.go
-@@ -13,0 +14 @@
+@@ -11,6 +11,7 @@
+ 
+ 	snell "github.com/sagernet/sing-snell"
+ 	"github.com/sagernet/sing-snell/internal/reuse"
 +	"github.com/sagernet/sing-snell/multipsk"
-@@ -617,0 +619,8 @@
+ 	"github.com/sagernet/sing/common"
+ 	"github.com/sagernet/sing/common/buf"
+ 	"github.com/sagernet/sing/common/bufio"
+@@ -615,13 +616,24 @@
+ 	}
+ 	for {
+ 		requestCtx := ctx
+-		if s.multiService != nil && request.Command != snell.CommandPing {
+-			requestCtx, err = s.multiService.authenticate(ctx, request)
 +		if s.service.admit != nil {
 +			requestCtx, err = s.service.admit(ctx)
-+			if err != nil {
+ 			if err != nil {
+ 				record.Release()
+ 				s.Conn.Close()
+ 				return err
+ 			}
++		}
++		admittedCtx := requestCtx
++		if s.multiService != nil && request.Command != snell.CommandPing {
++			authCtx, authErr := s.multiService.authenticate(requestCtx, request)
++			if authErr != nil {
++				multipsk.Release(admittedCtx)
 +				record.Release()
 +				s.Conn.Close()
-+				return err
++				return authErr
 +			}
-+		}
-@@ -633,0 +643 @@
-+				multipsk.Release(requestCtx)
-@@ -638,0 +649 @@
-+			multipsk.Release(requestCtx)
-@@ -646,0 +658 @@
-+			defer multipsk.Release(requestCtx)
-@@ -671,0 +684 @@
-+		multipsk.Release(requestCtx)
-@@ -720 +733 @@
++			requestCtx = authCtx
+ 		}
+ 		switch request.Command {
+ 		case snell.CommandConnect, snell.CommandConnectV2:
+@@ -631,11 +643,13 @@
+ 			if !record.IsEmpty() {
+ 				record.Release()
+ 				s.Conn.Close()
++				multipsk.Release(admittedCtx)
+ 				return errInvalidUDPTunnelRequest
+ 			}
+ 			record.Release()
+ 			packetConn := &serverPacketConn{Conn: s.Conn, service: s.service, reader: s.reader, writer: s.writer}
+ 			err = s.service.newPacketConnection(requestCtx, packetConn, source, onClose)
++			multipsk.Release(admittedCtx)
+ 			if err != nil {
+ 				s.Conn.Close()
+ 				return err
+@@ -644,6 +658,7 @@
+ 			callOnClose = false
+ 			return nil
+ 		case snell.CommandPing:
++			defer multipsk.Release(admittedCtx)
+ 			record.Release()
+ 			pong := [1]byte{snell.ReplyPong}
+ 			if s.writer == nil {
+@@ -658,6 +673,7 @@
+ 			s.Conn.Close()
+ 			return nil
+ 		default:
++			multipsk.Release(admittedCtx)
+ 			record.Release()
+ 			s.Conn.Close()
+ 			return E.Extend(snell.ErrUnsupportedCommand, request.Command)
+@@ -669,6 +685,7 @@
+ 			s.reader.SetCache(record)
+ 		}
+ 		s.service.handler.NewConnectionEx(requestCtx, serverConn, source, request.Destination, serverConn.completeLogicalConnection)
++		multipsk.Release(admittedCtx)
+ 		select {
+ 		case <-serverConn.completion:
+ 		case <-requestCtx.Done():
+@@ -717,7 +734,7 @@
+ 			s.Conn.Close()
+ 			return E.Cause(err, "read request")
+ 		}
 -		request, err = s.service.readRequest(record)
 +		request, record, err = s.service.readRequestRecords(s.reader, record)
-@@ -751,3 +764,3 @@
+ 		if err != nil {
+ 			record.Release()
+ 			s.Conn.Close()
+@@ -748,9 +765,9 @@
+ 	if len(first) > maxPayload-1 {
+ 		first = payload[:maxPayload-1]
+ 	}
 -	reply := make([]byte, 1+len(first))
 -	reply[0] = snell.ReplyTunnel
 -	copy(reply[1:], first)
 +	reply := make([]byte, 0, len(first))
 +	reply = append(reply, snell.ReplyTunnel)
 +	reply = append(reply, first...)
+ 	var err error
+ 	if c.session.writer == nil {
+ 		c.session.writer, err = writeFirstRecord(c.session.Conn, c.session.service.mode, c.session.service.psk, c.session.service.profile, reply)
 --- a/snellv6/server.go
 +++ b/snellv6/server.go
-@@ -19,0 +20 @@
+@@ -17,6 +17,7 @@
+ )
+ 
+ type Service struct {
 +	admit   func(context.Context) (context.Context, error)
-@@ -115 +116 @@
+ 	psk     []byte
+ 	mode    Mode
+ 	profile *Profile
+@@ -112,7 +113,7 @@
+ 	return auth.ContextWithUser(ctx, user), nil
+ }
+ 
 -func (s *Service) readRequest(record *buf.Buffer) (snell.Request, error) {
 +func (s *Service) readRequest(record io.Reader) (snell.Request, error) {
-@@ -150,0 +152,35 @@
+ 	prefix := make([]byte, 3)
+ 	_, err := io.ReadFull(record, prefix)
+ 	if err != nil {
+@@ -148,12 +149,47 @@
+ 	return request, nil
+ }
+ 
 +// Request fields are length-prefixed and bounded to 516 bytes. Keep the
 +// unconsumed bytes of the final record as application payload.
 +func (s *Service) readRequestRecords(reader reuse.RecordReader, record *buf.Buffer) (snell.Request, *buf.Buffer, error) {
@@ -1644,19 +1985,70 @@
 +	return r.record.Read(p)
 +}
 +
-@@ -156 +192 @@
+ func (s *Service) newConnection(ctx context.Context, conn net.Conn, source M.Socksaddr, onClose N.CloseHandlerFunc) error {
+ 	reader, record, err := readFirstRecord(conn, s.mode, s.psk, s.profile, N.ReadWaitOptions{})
+ 	if err != nil {
+ 		return E.Cause(err, "read request")
+ 	}
 -	request, err := s.readRequest(record)
 +	request, record, err := s.readRequestRecords(reader, record)
-@@ -220 +256 @@
+ 	if err != nil {
+ 		record.Release()
+ 		return E.Cause(err, "decode request")
+@@ -197,18 +233,26 @@
+ 	}
+ }
+ 
+-func (s *Service) newPacketConnection(ctx context.Context, packetConn *serverPacketConn, source M.Socksaddr, onClose N.CloseHandlerFunc) error {
++func (s *Service) preparePacketConnection(packetConn *serverPacketConn) (N.PacketConn, M.Socksaddr, error) {
+ 	err := packetConn.writeTunnelReply()
+ 	if err != nil {
+-		return err
++		return nil, M.Socksaddr{}, err
+ 	}
+ 	firstPacket := buf.NewPacket()
+ 	destination, err := packetConn.ReadPacket(firstPacket)
+ 	if err != nil {
+ 		firstPacket.Release()
+-		return E.Cause(err, "read first packet")
+-	}
+-	s.handler.NewPacketConnectionEx(ctx, bufio.NewCachedPacketConn(packetConn, firstPacket, destination), source, destination, onClose)
++		return nil, M.Socksaddr{}, E.Cause(err, "read first packet")
++	}
++	return bufio.NewCachedPacketConn(packetConn, firstPacket, destination), destination, nil
++}
++
++func (s *Service) newPacketConnection(ctx context.Context, packetConn *serverPacketConn, source M.Socksaddr, onClose N.CloseHandlerFunc) error {
++	cachedConn, destination, err := s.preparePacketConnection(packetConn)
++	if err != nil {
++		return err
++	}
++	s.handler.NewPacketConnectionEx(ctx, cachedConn, source, destination, onClose)
+ 	return nil
+ }
+ 
+@@ -217,7 +261,7 @@
+ 	if err != nil {
+ 		return E.Cause(err, "read request")
+ 	}
 -	request, err := s.readRequest(record)
 +	request, record, err := s.readRequestRecords(reader, record)
-@@ -296,3 +332,3 @@
+ 	if err != nil {
+ 		record.Release()
+ 		return E.Cause(err, "decode request")
+@@ -293,9 +337,9 @@
+ 	if len(first) > maxPayload-1 {
+ 		first = payload[:maxPayload-1]
+ 	}
 -	reply := make([]byte, 1+len(first))
 -	reply[0] = snell.ReplyTunnel
 -	copy(reply[1:], first)
 +	reply := make([]byte, 0, len(first))
 +	reply = append(reply, snell.ReplyTunnel)
 +	reply = append(reply, first...)
+ 	writer, err := writeFirstRecord(c.Conn, c.service.mode, c.service.psk, c.service.profile, reply)
+ 	if err != nil {
+ 		return E.Cause(err, "write reply")
 --- /dev/null
 +++ b/snellv6/request_records_test.go
 @@ -0,0 +1,121 @@
@@ -1976,3 +2368,95 @@
 +{"psk":"34n8w5GAzQBe9bPWtr7PSc5_SrhFqTCYONUGTuvoeZQ","generator":2,"pad_max":388,"first_record_cap":453,"records":[{"payload_len":0,"total_len":1022,"fixed_ones":3512,"random_len":39},{"payload_len":8,"total_len":796,"fixed_ones":2573,"random_len":63},{"payload_len":20,"total_len":570,"fixed_ones":1737,"random_len":75},{"payload_len":40,"total_len":565,"fixed_ones":1641,"random_len":95},{"payload_len":70,"total_len":1022,"fixed_ones":3178,"random_len":125},{"payload_len":120,"total_len":889,"fixed_ones":2526,"random_len":175},{"payload_len":200,"total_len":810,"fixed_ones":1946,"random_len":255},{"payload_len":300,"total_len":908,"fixed_ones":1966,"random_len":355},{"payload_len":400,"total_len":1198,"fixed_ones":2652,"random_len":455},{"payload_len":453,"total_len":983,"fixed_ones":1708,"random_len":508},{"payload_len":453,"total_len":983,"fixed_ones":1708,"random_len":508}]},
 +{"psk":"N1p3lWT_YReoYjQEgFGjrFVI61I1tiGdDqhpOH2MXUY","generator":0,"pad_max":677,"first_record_cap":553,"records":[{"payload_len":0,"total_len":1125,"fixed_ones":4367,"random_len":39},{"payload_len":8,"total_len":1378,"fixed_ones":5283,"random_len":63},{"payload_len":20,"total_len":1103,"fixed_ones":4135,"random_len":75},{"payload_len":40,"total_len":1112,"fixed_ones":4091,"random_len":95},{"payload_len":70,"total_len":1125,"fixed_ones":4023,"random_len":125},{"payload_len":120,"total_len":754,"fixed_ones":2339,"random_len":175},{"payload_len":200,"total_len":1347,"fixed_ones":4391,"random_len":255},{"payload_len":300,"total_len":1362,"fixed_ones":4051,"random_len":355},{"payload_len":400,"total_len":1262,"fixed_ones":3251,"random_len":455},{"payload_len":520,"total_len":1465,"fixed_ones":3583,"random_len":575},{"payload_len":553,"total_len":1825,"fixed_ones":4891,"random_len":608}]}
 +]
+--- /dev/null
++++ b/snellv5/reuse_admission_test.go
+@@ -0,0 +1,43 @@
++package snellv5
++
++import (
++	"context"
++	"errors"
++	"net"
++	"sync"
++	"testing"
++
++	snell "github.com/sagernet/sing-snell"
++	"github.com/sagernet/sing-snell/multipsk"
++	"github.com/sagernet/sing/common/buf"
++	M "github.com/sagernet/sing/common/metadata"
++)
++
++func TestServerReuseUnknownCommandReleasesAdmission(t *testing.T) {
++	var barrier sync.RWMutex
++	svc := &Service{
++		admit: func(ctx context.Context) (context.Context, error) {
++			if !barrier.TryRLock() {
++				return nil, errors.New("barrier locked")
++			}
++			return multipsk.WithRelease(ctx, barrier.RUnlock), nil
++		},
++	}
++	client, server := net.Pipe()
++	defer client.Close()
++	defer server.Close()
++
++	session := &serverReuseSession[struct{}]{
++		Conn:    server,
++		service: svc,
++	}
++	record := buf.NewSize(16)
++	err := session.Serve(context.Background(), M.ParseSocksaddr("192.0.2.1:1234"), nil, record, snell.Request{Command: 0xfe})
++	if !errors.Is(err, snell.ErrUnsupportedCommand) {
++		t.Fatalf("expected ErrUnsupportedCommand, got %v", err)
++	}
++	if !barrier.TryLock() {
++		t.Fatal("admission RLock leaked on unsupported command")
++	}
++	barrier.Unlock()
++}
+--- /dev/null
++++ b/snellv6/reuse_admission_test.go
+@@ -0,0 +1,43 @@
++package snellv6
++
++import (
++	"context"
++	"errors"
++	"net"
++	"sync"
++	"testing"
++
++	snell "github.com/sagernet/sing-snell"
++	"github.com/sagernet/sing-snell/multipsk"
++	"github.com/sagernet/sing/common/buf"
++	M "github.com/sagernet/sing/common/metadata"
++)
++
++func TestServerReuseUnknownCommandReleasesAdmission(t *testing.T) {
++	var barrier sync.RWMutex
++	svc := &Service{
++		admit: func(ctx context.Context) (context.Context, error) {
++			if !barrier.TryRLock() {
++				return nil, errors.New("barrier locked")
++			}
++			return multipsk.WithRelease(ctx, barrier.RUnlock), nil
++		},
++	}
++	client, server := net.Pipe()
++	defer client.Close()
++	defer server.Close()
++
++	session := &serverReuseSession[struct{}]{
++		Conn:    server,
++		service: svc,
++	}
++	record := buf.NewSize(16)
++	err := session.Serve(context.Background(), M.ParseSocksaddr("192.0.2.1:1234"), nil, record, snell.Request{Command: 0xfe})
++	if !errors.Is(err, snell.ErrUnsupportedCommand) {
++		t.Fatalf("expected ErrUnsupportedCommand, got %v", err)
++	}
++	if !barrier.TryLock() {
++		t.Fatal("admission RLock leaked on unsupported command")
++	}
++	barrier.Unlock()
++}

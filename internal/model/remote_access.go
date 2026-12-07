@@ -101,6 +101,7 @@ type RemoteOperationTaskPayload struct {
 	IssuedAt  time.Time `json:"issued_at"`
 	ExpiresAt time.Time `json:"expires_at"`
 	Service   string    `json:"service,omitempty"`
+	Services  string    `json:"services,omitempty"`
 	Lines     int       `json:"lines,omitempty"`
 }
 

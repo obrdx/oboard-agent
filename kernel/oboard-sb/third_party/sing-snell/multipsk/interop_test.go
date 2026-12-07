@@ -272,3 +272,129 @@ func TestV6LongRequestPSKService(t *testing.T) {
 		})
 	}
 }
+
+type deadlineTrackingConn struct {
+	net.Conn
+	mu           sync.Mutex
+	lastDeadline time.Time
+}
+
+func (c *deadlineTrackingConn) SetDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.lastDeadline = t
+	c.mu.Unlock()
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *deadlineTrackingConn) LastDeadline() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastDeadline
+}
+
+type udpInspectHandler struct {
+	echo
+	onUDP func()
+}
+
+func (h *udpInspectHandler) NewPacketConnectionEx(ctx context.Context, c N.PacketConn, src, dst M.Socksaddr, done N.CloseHandlerFunc) {
+	if h.onUDP != nil {
+		h.onUDP()
+	}
+	h.echo.NewPacketConnectionEx(ctx, c, src, dst, done)
+}
+
+func TestUDPDisarmsHandshakeDeadlineBeforeHandler(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		version int
+		mode    snellv6.Mode
+	}{
+		{name: "v5", version: 4},
+		{name: "v6-default", version: 6, mode: snellv6.ModeDefault},
+		{name: "v6-unshaped", version: 6, mode: snellv6.ModeUnshaped},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var pendingAtHandler int64 = -1
+			var deadlineAtHandler time.Time
+			var tracked *deadlineTrackingConn
+			var metrics *multipsk.Metrics
+
+			h := &udpInspectHandler{
+				echo: echo{users: make(chan string, 8)},
+				onUDP: func() {
+					pendingAtHandler = metrics.Pending.Load()
+					deadlineAtHandler = tracked.LastDeadline()
+				},
+			}
+			ns := fmt.Sprintf("%s-%d", t.Name(), time.Now().UnixNano())
+			var svc multiService
+			var err error
+			if tc.version == 4 {
+				ps, e := snellv5.NewPSKService(snellv5.ServiceOptions{Handler: h}, ns, nil)
+				err = e
+				if ps != nil {
+					metrics = ps.Metrics()
+					svc = ps
+				}
+			} else {
+				ps, e := snellv6.NewPSKService(snellv6.ServerOptions{Mode: tc.mode, Handler: h}, ns, nil)
+				err = e
+				if ps != nil {
+					metrics = ps.Metrics()
+					svc = ps
+				}
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(h.wg.Wait)
+			u := multipsk.User{Name: "udp-user", PSK: []byte("udp-handshake-deadline-key")}
+			if err := svc.UpdatePSKs([]multipsk.User{u}); err != nil {
+				t.Fatal(err)
+			}
+			client, server := net.Pipe()
+			tracked = &deadlineTrackingConn{Conn: server}
+			defer client.Close()
+			defer server.Close()
+			_ = client.SetDeadline(time.Now().Add(3 * time.Second))
+			done := make(chan error, 1)
+			go func() {
+				e := svc.NewConnection(context.Background(), tracked, M.ParseSocksaddr("192.0.2.99:9000"), nil)
+				if e != nil {
+					server.Close()
+				}
+				done <- e
+			}()
+			m := method(t, tc.version, tc.mode, 0, string(u.PSK), "")
+			pc, err := m.DialPacketConn(client)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := pc.WriteTo([]byte("hello"), M.ParseSocksaddr("192.0.2.200:443").UDPAddr()); err != nil {
+				t.Fatal(err)
+			}
+			bufResp := make([]byte, 64)
+			n, _, err := pc.ReadFrom(bufResp)
+			if err != nil || string(bufResp[:n]) != "hello" {
+				t.Fatalf("udp resp %q err %v", bufResp[:n], err)
+			}
+			pc.Close()
+			server.Close()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("NewConnection err: %v", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("session timed out")
+			}
+			if pendingAtHandler != 0 {
+				t.Fatalf("handshake pending slot not released before NewPacketConnectionEx: pending=%d", pendingAtHandler)
+			}
+			if !deadlineAtHandler.IsZero() {
+				t.Fatalf("handshake deadline still armed when entering NewPacketConnectionEx: %v", deadlineAtHandler)
+			}
+		})
+	}
+}

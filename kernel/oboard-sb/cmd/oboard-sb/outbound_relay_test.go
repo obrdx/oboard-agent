@@ -151,3 +151,73 @@ func TestOutboundRelayUDPFramesDatagrams(t *testing.T) {
 		t.Fatal("max reply payload was corrupted")
 	}
 }
+
+func TestOutboundRelayTCPPreservesHalfClose(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	serverErr := make(chan error, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		defer conn.Close()
+		req, err := io.ReadAll(conn)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		if string(req) != "half-close-request" {
+			serverErr <- errors.New("unexpected request: " + string(req))
+			return
+		}
+		if _, err := io.WriteString(conn, "response-after-client-fin"); err != nil {
+			serverErr <- err
+			return
+		}
+		serverErr <- nil
+	}()
+
+	handler := newOutboundRelayHandler("tcp", func(tag string) (N.Dialer, bool) {
+		if tag != "path-7-step-1" {
+			return nil, false
+		}
+		dialed, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+		if err != nil {
+			t.Errorf("dial target: %v", err)
+			return nil, false
+		}
+		return &testOutboundRelayDialer{conn: dialed}, true
+	})
+
+	client, reader := connectRelayForTest(t, handler, "tcp")
+	defer client.Close()
+	if err := client.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(client, "half-close-request"); err != nil {
+		t.Fatal(err)
+	}
+	tcpClient, ok := client.(*net.TCPConn)
+	if !ok {
+		t.Fatalf("expected *net.TCPConn, got %T", client)
+	}
+	if err := tcpClient.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("read reply after CloseWrite: %v", err)
+	}
+	if string(reply) != "response-after-client-fin" {
+		t.Fatalf("reply = %q, want %q", string(reply), "response-after-client-fin")
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatalf("target server error: %v", err)
+	}
+}

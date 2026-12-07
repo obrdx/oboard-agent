@@ -4,6 +4,7 @@ package vpngatepool
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/protocol/openvpn"
+	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/restrictedtarget"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -54,10 +56,17 @@ type ProbeResult struct {
 // Probe measures candidates with throwaway sessions over this pool's
 // underlay. It never touches the pool's members or live traffic.
 func (p *Pool) Probe(ctx context.Context, candidates []ProbeCandidate) ([]ProbeResult, error) {
-	return probeCandidates(ctx, p.connect, candidates)
+	return probeCandidatesWithClock(ctx, p.connect, candidates, p.now)
 }
 
 func probeCandidates(ctx context.Context, connect connectFunc, candidates []ProbeCandidate) ([]ProbeResult, error) {
+	return probeCandidatesWithClock(ctx, connect, candidates, time.Now)
+}
+
+func probeCandidatesWithClock(ctx context.Context, connect connectFunc, candidates []ProbeCandidate, now func() time.Time) ([]ProbeResult, error) {
+	if now == nil {
+		now = time.Now
+	}
 	if len(candidates) == 0 {
 		return nil, errors.New("no probe candidates")
 	}
@@ -94,14 +103,14 @@ func probeCandidates(ctx context.Context, connect connectFunc, candidates []Prob
 			}
 			candidateCtx, cancel := context.WithTimeout(batchCtx, probeCandidateLimit)
 			defer cancel()
-			results[i] = probeOne(candidateCtx, connect, candidate)
+			results[i] = probeOne(candidateCtx, connect, candidate, now)
 		}(i, candidate)
 	}
 	wg.Wait()
 	return results, nil
 }
 
-func probeOne(ctx context.Context, connect connectFunc, candidate ProbeCandidate) ProbeResult {
+func probeOne(ctx context.Context, connect connectFunc, candidate ProbeCandidate, now func() time.Time) ProbeResult {
 	result := ProbeResult{ProbeID: candidate.ProbeID, Status: "failed"}
 	sess, err := connect(ctx, candidate.Spec)
 	if err != nil {
@@ -119,7 +128,7 @@ func probeOne(ctx context.Context, connect connectFunc, candidate ProbeCandidate
 		result.RTTMS = append(result.RTTMS, rtt.Milliseconds())
 	}
 	started := time.Now()
-	egress, err := egressIP(ctx, sess)
+	egress, err := egressIP(ctx, sess, now)
 	if err != nil {
 		result.Stage, result.Error = "egress", boundError(err.Error())
 		return result
@@ -130,12 +139,19 @@ func probeOne(ctx context.Context, connect connectFunc, candidate ProbeCandidate
 	return result
 }
 
-func egressIP(ctx context.Context, sess session) (string, error) {
+func egressIP(ctx context.Context, sess session, now func() time.Time) (string, error) {
+	if now == nil {
+		now = time.Now
+	}
 	client := &http.Client{
 		Timeout: 10 * time.Second,
 		Transport: &http.Transport{
 			Proxy:             nil,
 			DisableKeepAlives: true,
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+				Time:       now,
+			},
 			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 				return sess.DialContext(ctx, N.NetworkTCP, M.ParseSocksaddr(address))
 			},
@@ -153,9 +169,13 @@ func egressIP(ctx context.Context, sess session) (string, error) {
 			lastErr = err
 			continue
 		}
-		body, err := io.ReadAll(io.LimitReader(response.Body, probeBodyLimit))
+		body, readErr := io.ReadAll(io.LimitReader(response.Body, probeBodyLimit))
 		_ = response.Body.Close()
-		if err != nil || response.StatusCode != http.StatusOK {
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		if response.StatusCode != http.StatusOK {
 			lastErr = fmt.Errorf("egress source returned %d", response.StatusCode)
 			continue
 		}
@@ -164,7 +184,12 @@ func egressIP(ctx context.Context, sess session) (string, error) {
 			lastErr = errors.New("egress source returned an invalid address")
 			continue
 		}
-		return addr.Unmap().String(), nil
+		addr = addr.Unmap()
+		if !restrictedtarget.Public(addr) {
+			lastErr = errors.New("egress source returned a non-public address")
+			continue
+		}
+		return addr.String(), nil
 	}
 	return "", lastErr
 }

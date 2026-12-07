@@ -233,18 +233,26 @@ func (s *Service) newConnection(ctx context.Context, conn net.Conn, source M.Soc
 	}
 }
 
-func (s *Service) newPacketConnection(ctx context.Context, packetConn *serverPacketConn, source M.Socksaddr, onClose N.CloseHandlerFunc) error {
+func (s *Service) preparePacketConnection(packetConn *serverPacketConn) (N.PacketConn, M.Socksaddr, error) {
 	err := packetConn.writeTunnelReply()
 	if err != nil {
-		return err
+		return nil, M.Socksaddr{}, err
 	}
 	firstPacket := buf.NewPacket()
 	destination, err := packetConn.ReadPacket(firstPacket)
 	if err != nil {
 		firstPacket.Release()
-		return E.Cause(err, "read first packet")
+		return nil, M.Socksaddr{}, E.Cause(err, "read first packet")
 	}
-	s.handler.NewPacketConnectionEx(ctx, bufio.NewCachedPacketConn(packetConn, firstPacket, destination), source, destination, onClose)
+	return bufio.NewCachedPacketConn(packetConn, firstPacket, destination), destination, nil
+}
+
+func (s *Service) newPacketConnection(ctx context.Context, packetConn *serverPacketConn, source M.Socksaddr, onClose N.CloseHandlerFunc) error {
+	cachedConn, destination, err := s.preparePacketConnection(packetConn)
+	if err != nil {
+		return err
+	}
+	s.handler.NewPacketConnectionEx(ctx, cachedConn, source, destination, onClose)
 	return nil
 }
 

@@ -9,7 +9,6 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // TargetRule matches a canonical OProto destination (IPv4, IPv6, or ASCII DNS host + port).
@@ -273,7 +272,7 @@ func (p TargetPolicy) AllowRequest(target string, isDatagram bool) bool {
 	if isDatagram && !p.AllowUDP || !isDatagram && !p.AllowTCP {
 		return false
 	}
-	if p.ExpiresAt > 0 && time.Now().Unix() > p.ExpiresAt {
+	if p.ExpiresAt > 0 && currentTime().Unix() > p.ExpiresAt {
 		return false
 	}
 	host, portText, err := net.SplitHostPort(target)

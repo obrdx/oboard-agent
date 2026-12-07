@@ -185,11 +185,11 @@ func (r *Runner) cfMeshIsRoot() bool {
 }
 
 func (r *Runner) cfMeshStatePath() string {
-	return filepath.Join(r.stateDir(), cfMeshStateFilename)
+	return r.statePath(cfMeshStateFilename)
 }
 
 func (r *Runner) loadCFMeshLocalState() (cfMeshLocalState, bool) {
-	raw, err := os.ReadFile(r.cfMeshStatePath())
+	raw, err := r.stateRead(cfMeshStateFilename)
 	if err != nil {
 		return cfMeshLocalState{}, false
 	}
@@ -211,17 +211,13 @@ func (r *Runner) saveCFMeshLocalState(st cfMeshLocalState) error {
 		st.MeshCIDR = cfMeshDefaultCIDR
 	}
 	if st.ManagedAt == "" {
-		st.ManagedAt = time.Now().UTC().Format(time.RFC3339)
+		st.ManagedAt = r.clock.Now().UTC().Format(time.RFC3339)
 	}
 	raw, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := r.cfMeshStatePath() + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, r.cfMeshStatePath())
+	return r.stateWrite(cfMeshStateFilename, raw, 0o600)
 }
 
 func (r *Runner) clearCFMeshLocalState() {
@@ -291,19 +287,8 @@ func firstNonEmptyString(values ...string) string {
 	return ""
 }
 
-func (r *Runner) refreshCFMeshHealthSnapshot(st cfMeshLocalState) *model.CFMeshHealthReport {
-	if !r.cfMeshOpMu.TryLock() {
-		return nil
-	}
-	defer r.cfMeshOpMu.Unlock()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	snap := r.inspectCFMeshState(ctx, st.Organization, st.MeshCIDR, &st)
-	if ctx.Err() != nil && !snap.Connected {
-		return nil
-	}
-	report := &model.CFMeshHealthReport{
+func cfMeshHealthReportFromSnapshot(snap model.CFMeshManageTaskResult, st cfMeshLocalState) *model.CFMeshHealthReport {
+	return &model.CFMeshHealthReport{
 		Managed:           true,
 		Installed:         snap.Installed,
 		Registered:        snap.Registered,
@@ -324,12 +309,42 @@ func (r *Runner) refreshCFMeshHealthSnapshot(st cfMeshLocalState) *model.CFMeshH
 		CheckedAt:         snap.CheckedAt,
 		Error:             snap.Error,
 	}
+}
+
+func (r *Runner) storeCFMeshHealthReport(report *model.CFMeshHealthReport) {
 	r.cfMeshMu.Lock()
 	r.cfMeshCached = report
 	r.cfMeshCachedAt = time.Now()
 	r.cfMeshMu.Unlock()
+}
+
+func (r *Runner) refreshCFMeshHealthSnapshot(st cfMeshLocalState) *model.CFMeshHealthReport {
+	if !r.cfMeshOpMu.TryLock() {
+		return nil
+	}
+	defer r.cfMeshOpMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	snap := r.inspectCFMeshState(ctx, st.Organization, st.MeshCIDR, &st)
+	if ctx.Err() != nil {
+		return nil
+	}
+	report := cfMeshHealthReportFromSnapshot(snap, st)
+	r.storeCFMeshHealthReport(report)
 	copied := *report
 	return &copied
+}
+
+func (r *Runner) triggerCFMeshHealthRefreshAsync(st cfMeshLocalState) {
+	go func() {
+		defer func() {
+			r.cfMeshMu.Lock()
+			r.cfMeshRefreshing = false
+			r.cfMeshMu.Unlock()
+		}()
+		_ = r.refreshCFMeshHealthSnapshot(st)
+	}()
 }
 
 func (r *Runner) cachedCFMeshHealth() *model.CFMeshHealthReport {
@@ -344,22 +359,20 @@ func (r *Runner) cachedCFMeshHealth() *model.CFMeshHealthReport {
 		if stale && !r.cfMeshRefreshing {
 			r.cfMeshRefreshing = true
 			r.cfMeshMu.Unlock()
-			go func() {
-				defer func() {
-					r.cfMeshMu.Lock()
-					r.cfMeshRefreshing = false
-					r.cfMeshMu.Unlock()
-				}()
-				_ = r.refreshCFMeshHealthSnapshot(st)
-			}()
+			r.triggerCFMeshHealthRefreshAsync(st)
 			return &copied
 		}
 		r.cfMeshMu.Unlock()
 		return &copied
 	}
+	if !r.cfMeshRefreshing {
+		r.cfMeshRefreshing = true
+		r.cfMeshMu.Unlock()
+		r.triggerCFMeshHealthRefreshAsync(st)
+		return nil
+	}
 	r.cfMeshMu.Unlock()
-
-	return r.refreshCFMeshHealthSnapshot(st)
+	return nil
 }
 
 func (r *Runner) reconcileCFMeshOnStartup(ctx context.Context) {
@@ -368,10 +381,7 @@ func (r *Runner) reconcileCFMeshOnStartup(ctx context.Context) {
 		return
 	}
 	r.cfMeshOpMu.Lock()
-	defer r.cfMeshOpMu.Unlock()
-
 	opCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
 	meshCIDR := strings.TrimSpace(st.MeshCIDR)
 	if meshCIDR == "" {
 		meshCIDR = cfMeshDefaultCIDR
@@ -382,7 +392,10 @@ func (r *Runner) reconcileCFMeshOnStartup(ctx context.Context) {
 			_, _ = r.runCFMeshCommand(opCtx, "warp-cli", "--accept-tos", "disconnect")
 		}
 	}
+	cancel()
+	r.cfMeshOpMu.Unlock()
 	r.invalidateCFMeshHealthCache()
+	_ = r.refreshCFMeshHealthSnapshot(st)
 }
 
 func (r *Runner) invalidateCFMeshHealthCache() {
@@ -392,10 +405,21 @@ func (r *Runner) invalidateCFMeshHealthCache() {
 	r.cfMeshMu.Unlock()
 }
 
-func (r *Runner) runCFMeshManageTask(ctx context.Context, payload model.CFMeshManageTaskPayload) (model.CFMeshManageTaskResult, error) {
+func (r *Runner) runCFMeshManageTask(ctx context.Context, payload model.CFMeshManageTaskPayload) (taskRes model.CFMeshManageTaskResult, taskErr error) {
 	r.cfMeshOpMu.Lock()
-	defer r.cfMeshOpMu.Unlock()
-	defer r.invalidateCFMeshHealthCache()
+	defer func() {
+		r.cfMeshOpMu.Unlock()
+		st, managed := r.loadCFMeshLocalState()
+		if !managed {
+			r.invalidateCFMeshHealthCache()
+			return
+		}
+		if taskErr == nil && taskRes.CheckedAt != "" && ctx.Err() == nil {
+			r.storeCFMeshHealthReport(cfMeshHealthReportFromSnapshot(taskRes, st))
+			return
+		}
+		r.invalidateCFMeshHealthCache()
+	}()
 
 	action := strings.ToLower(strings.TrimSpace(payload.Action))
 	meshCIDR := strings.TrimSpace(payload.MeshCIDR)

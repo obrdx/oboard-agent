@@ -160,6 +160,6 @@ func (r *Runner) applyLowMemorySocketTuning() {
 func (r *Runner) writeSocketTuningStatus(status socketTuningStatus) {
 	data, err := json.MarshalIndent(status, "", "  ")
 	if err == nil {
-		_ = atomicWriteFile(r.stateDir()+"/socket-tuning.json", data, 0o600)
+		_ = r.stateWrite("socket-tuning.json", data, 0o600)
 	}
 }

@@ -1621,10 +1621,14 @@ func (r *Runner) pushCoreTrafficPolicy(ctx context.Context, policies map[string]
 }
 
 func unixHTTPClient(socket string) *http.Client {
+	return unixHTTPClientFunc(func() string { return socket })
+}
+
+func unixHTTPClientFunc(socketFn func() string) *http.Client {
 	dialer := &net.Dialer{Timeout: 3 * time.Second}
 	return &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "unix", socket)
+			return dialer.DialContext(ctx, "unix", socketFn())
 		},
 		MaxIdleConns:        4,
 		MaxIdleConnsPerHost: 4,

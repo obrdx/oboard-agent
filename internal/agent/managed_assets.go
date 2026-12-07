@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -156,7 +157,7 @@ func managedAssetStateMatches(state managedAssetState, desired map[string]model.
 func (r *Runner) managedAssetFilesReady(reference model.ManagedAssetReference) bool {
 	dir := r.managedAssetDir(reference)
 	info, err := os.Lstat(dir)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0o700 {
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o700) {
 		return false
 	}
 	files := map[string][]byte{}
@@ -166,7 +167,7 @@ func (r *Runner) managedAssetFilesReady(reference model.ManagedAssetReference) b
 		if errors.Is(err, os.ErrNotExist) && reference.Kind == "routing_rule_set" {
 			continue
 		}
-		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || info.Size() == 0 {
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o600) || info.Size() == 0 {
 			return false
 		}
 		content, err := os.ReadFile(filepath.Join(dir, name)) // #nosec G304 -- fixed filenames below a validated managed asset directory.

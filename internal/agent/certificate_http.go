@@ -12,6 +12,7 @@ import (
 
 	"github.com/OboardProject/oboard-agent/internal/core"
 	"github.com/OboardProject/oboard-agent/internal/model"
+	"github.com/OboardProject/oboard-agent/internal/redact"
 )
 
 func (r *Runner) issueCertificateHTTP(taskID int64, payload model.IssueCertificateHTTPTaskPayload) (map[string]any, error) {
@@ -40,7 +41,11 @@ func (r *Runner) issueCertificateHTTP(taskID int64, payload model.IssueCertifica
 		args = append(args, "--force")
 	}
 	if payload.AccountEmail != "" {
-		args = append(args, "--accountemail", payload.AccountEmail)
+		email := strings.TrimSpace(payload.AccountEmail)
+		if !validACMEAccountEmail(email) {
+			return nil, fmt.Errorf("invalid ACME account email")
+		}
+		args = append(args, "--accountemail", email)
 	}
 	for _, domain := range payload.Domains {
 		args = append(args, "-d", domain)
@@ -95,8 +100,22 @@ func runAgentACME(home string, args ...string) (string, error) {
 	return string(output), err
 }
 
+func validACMEAccountEmail(email string) bool {
+	if email == "" || len(email) > 254 || strings.HasPrefix(email, "-") {
+		return false
+	}
+	if strings.ContainsAny(email, " \t\r\n\x00") {
+		return false
+	}
+	local, domain, ok := strings.Cut(email, "@")
+	if !ok || local == "" || domain == "" || strings.Contains(domain, "@") {
+		return false
+	}
+	return core.ValidateSafeHost(domain) == nil
+}
+
 func trimAgentACMEOutput(value string) string {
-	value = strings.TrimSpace(value)
+	value = strings.TrimSpace(redact.Text(value))
 	if len(value) > 4000 {
 		value = value[len(value)-4000:]
 	}

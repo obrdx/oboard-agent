@@ -792,7 +792,11 @@ func (r *Runner) reconcileSSHServerAccount(dir string, tunnels []model.Tunnel) e
 			return fmt.Errorf("ssh tunnel %q authorized key: %w", tunnel.Name, err)
 		}
 		canonicalKey := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(publicKey)))
-		lines = append(lines, fmt.Sprintf("command=\"/bin/false\",no-agent-forwarding,no-X11-forwarding,no-pty,no-user-rc,permitopen=\"%s\" %s oboard-tunnel-%d", cfg.PermitOpen, canonicalKey, tunnel.ID))
+		keyComment := fmt.Sprintf("oboard-tunnel-%d", tunnel.ID)
+		if r.stealthOn() {
+			keyComment = fmt.Sprintf("tunnel-%d", tunnel.ID)
+		}
+		lines = append(lines, fmt.Sprintf("command=\"/bin/false\",no-agent-forwarding,no-X11-forwarding,no-pty,no-user-rc,permitopen=\"%s\" %s %s", cfg.PermitOpen, canonicalKey, keyComment))
 	}
 	authorizedKeys := filepath.Join(sshDir, "authorized_keys")
 	content := ""
@@ -962,7 +966,7 @@ func (r *Runner) ensureManagedSSHAccount(marker string, identity managedSSHIdent
 	if err := setManagedSSHPasswordHash(identity.User); err != nil {
 		return nil, err
 	}
-	account, err := user.Lookup(managedSSHUser)
+	account, err := user.Lookup(identity.User)
 	if err != nil {
 		return nil, err
 	}

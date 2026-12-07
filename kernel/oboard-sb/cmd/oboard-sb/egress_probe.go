@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/minibox"
+	"github.com/OboardProject/oboard-agent/kernel/oboard-sb/internal/restrictedtarget"
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/option"
 	badjson "github.com/sagernet/sing/common/json"
@@ -32,7 +33,7 @@ var outboundEgressSources = []string{
 
 type outboundEgressLookup func(tag string) (N.Dialer, bool)
 
-func registerOutboundEgressHandler(mux *http.ServeMux, instance *box.Box) {
+func registerOutboundEgressHandler(mux *http.ServeMux, instance *box.Box, clock *minibox.RuntimeClock) {
 	lookup := func(tag string) (N.Dialer, bool) {
 		if instance == nil {
 			return nil, false
@@ -43,10 +44,14 @@ func registerOutboundEgressHandler(mux *http.ServeMux, instance *box.Box) {
 		}
 		return outbound, true
 	}
-	mux.Handle("/outbounds/egress-ip", newOutboundEgressHandler(lookup, outboundEgressSources))
+	mux.Handle("/outbounds/egress-ip", newOutboundEgressHandler(lookup, outboundEgressSources, clock))
 }
 
-func newOutboundEgressHandler(lookup outboundEgressLookup, sources []string) http.Handler {
+func newOutboundEgressHandler(lookup outboundEgressLookup, sources []string, clocks ...*minibox.RuntimeClock) http.Handler {
+	var nowFunc func() time.Time
+	if len(clocks) > 0 && clocks[0] != nil {
+		nowFunc = clocks[0].Now
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -71,9 +76,10 @@ func newOutboundEgressHandler(lookup outboundEgressLookup, sources []string) htt
 			http.Error(w, "outbound not found", http.StatusNotFound)
 			return
 		}
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(12 * time.Second))
 		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 		defer cancel()
-		exitIP, err := probeOutboundEgressIP(ctx, dialer, sources)
+		exitIP, err := probeOutboundEgressIP(ctx, dialer, sources, nowFunc)
 		if err != nil {
 			http.Error(w, "egress probe failed", http.StatusBadGateway)
 			return
@@ -96,7 +102,7 @@ func probeOutboundEgressIP(ctx context.Context, dialer N.Dialer, sources []strin
 		MaxConnsPerHost:       1,
 		IdleConnTimeout:       time.Second,
 	}
-	if len(clocks) > 0 {
+	if len(clocks) > 0 && clocks[0] != nil {
 		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, Time: clocks[0]}
 	}
 	defer transport.CloseIdleConnections()
@@ -138,7 +144,7 @@ func probeOutboundEgressIP(ctx context.Context, dialer N.Dialer, sources []strin
 			continue
 		}
 		addr = addr.Unmap()
-		if !isPublicOutboundEgressAddr(addr) {
+		if !restrictedtarget.Public(addr) {
 			lastErr = errors.New("source returned a non-public IP")
 			continue
 		}
@@ -148,22 +154,6 @@ func probeOutboundEgressIP(ctx context.Context, dialer N.Dialer, sources []strin
 		lastErr = errors.New("no egress probe sources configured")
 	}
 	return "", lastErr
-}
-
-func isPublicOutboundEgressAddr(addr netip.Addr) bool {
-	if !addr.IsValid() || !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() || addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() {
-		return false
-	}
-	for _, raw := range []string{
-		"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24",
-		"198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4",
-		"2001:2::/48", "2001:10::/28", "2001:db8::/32",
-	} {
-		if netip.MustParsePrefix(raw).Contains(addr) {
-			return false
-		}
-	}
-	return true
 }
 
 func newStandaloneOutboundCheckHandler(clock *minibox.RuntimeClock) http.Handler {
@@ -180,6 +170,7 @@ func newStandaloneOutboundCheckHandler(clock *minibox.RuntimeClock) http.Handler
 			http.Error(w, "probe busy", 409)
 			return
 		}
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(15 * time.Second))
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()
 		r.Body = http.MaxBytesReader(w, r.Body, 65536)
@@ -213,7 +204,7 @@ func checkStandaloneOutbound(ctx context.Context, outbound map[string]any, clock
 		return "", errProbeAddress
 	}
 	for _, address := range addresses {
-		if !isPublicOutboundEgressAddr(address.Unmap()) {
+		if !restrictedtarget.Public(address.Unmap()) {
 			return "", errProbeAddress
 		}
 	}
@@ -244,6 +235,9 @@ func checkStandaloneOutbound(ctx context.Context, outbound map[string]any, clock
 }
 
 func probeStandaloneOutbound(ctx context.Context, outbound map[string]any, sources []string, clock *minibox.RuntimeClock) (string, error) {
+	if clock == nil {
+		clock = minibox.NewRuntimeClock()
+	}
 	boxCtx := minibox.Context(ctx, clock)
 	list := "outbounds"
 	if outbound["type"] == "wireguard" {

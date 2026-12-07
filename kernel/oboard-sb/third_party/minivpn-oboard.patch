@@ -1,5 +1,5 @@
 diff --git upstream/go.mod fork/go.mod
-index 4cd7b54..fa25fe3 100644
+index 4cd7b54..a7dd5e3 100644
 --- upstream/go.mod
 +++ fork/go.mod
 @@ -1,71 +1,3 @@
@@ -74,7 +74,7 @@ index 4cd7b54..fa25fe3 100644
 -	gopkg.in/yaml.v3 v3.0.1 // indirect
 -	gotest.tools/v3 v3.4.0 // indirect
 -)
-+go 1.27.3
++go 1.27.4
 diff --git upstream/internal/datachannel/controller.go fork/internal/datachannel/controller.go
 index 19481f1..abf8c27 100644
 --- upstream/internal/datachannel/controller.go
@@ -538,10 +538,10 @@ index 0000000..0b61ff4
 +	}
 +}
 diff --git upstream/internal/tlssession/tlshandshake.go fork/internal/tlssession/tlshandshake.go
-index c79585d..71b3e0d 100644
+index c79585d..1cf9afb 100644
 --- upstream/internal/tlssession/tlshandshake.go
 +++ fork/internal/tlssession/tlshandshake.go
-@@ -2,7 +2,6 @@ package tlssession
+@@ -2,16 +2,16 @@ package tlssession
  
  import (
  	"crypto/x509"
@@ -549,7 +549,9 @@ index c79585d..71b3e0d 100644
  	"errors"
  	"fmt"
  	"net"
-@@ -11,7 +10,7 @@ import (
+ 	"os"
++	"time"
+ 
  	"github.com/ooni/minivpn/internal/runtimex"
  	"github.com/ooni/minivpn/pkg/config"
  
@@ -558,7 +560,7 @@ index c79585d..71b3e0d 100644
  )
  
  var (
-@@ -27,9 +26,6 @@ var (
+@@ -27,9 +27,6 @@ var (
  	// ErrBadKeypair is returned when the key or cert file cannot be found or is not valid.
  	ErrBadKeypair = errors.New("bad keypair conf")
  
@@ -568,7 +570,36 @@ index c79585d..71b3e0d 100644
  	// ErrCannotVerifyCertChain is returned for certificate chain validation errors.
  	ErrCannotVerifyCertChain = errors.New("cannot verify chain")
  )
-@@ -160,6 +156,9 @@ func customVerifyFactory(pinner authorityPinner) verifyFun {
+@@ -114,6 +111,7 @@ type authorityPinner interface {
+ type certConfig struct {
+ 	cert tls.Certificate
+ 	ca   *x509.CertPool
++	now  func() time.Time
+ }
+ 
+ // newCertConfigFromOptions is a constructor that returns a certConfig object initialized
+@@ -136,6 +134,9 @@ func newCertConfigFromOptions(o *config.OpenVPNOptions) (*certConfig, error) {
+ 			ca:   o.CA,
+ 		})
+ 	}
++	if err == nil && cfg != nil {
++		cfg.now = o.TimeFunc
++	}
+ 	return cfg, err
+ }
+ 
+@@ -144,6 +145,10 @@ func (c *certConfig) authority() *x509.CertPool {
+ 	return c.ca
+ }
+ 
++func (c *certConfig) timeFunc() func() time.Time {
++	return c.now
++}
++
+ // ensure certConfig implements authorityPinner.
+ var _ authorityPinner = &certConfig{}
+ 
+@@ -160,6 +165,9 @@ func customVerifyFactory(pinner authorityPinner) verifyFun {
  	// setting InsecureSkipVerify, [...] then this callback will be considered but
  	// the verifiedChains argument will always be nil.
  	customVerify := func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
@@ -578,8 +609,15 @@ index c79585d..71b3e0d 100644
  		// we assume (from docs) that we're always given the
  		// leaf certificate as the first cert in the array.
  		leaf, _ := x509.ParseCertificate(rawCerts[0])
-@@ -170,6 +169,16 @@ func customVerifyFactory(pinner authorityPinner) verifyFun {
+@@ -168,8 +176,23 @@ func customVerifyFactory(pinner authorityPinner) verifyFun {
+ 		}
+ 		// By default has DNSName verification disabled.
  		opts := certVerifyOptions()
++		if timed, ok := pinner.(interface{ timeFunc() func() time.Time }); ok {
++			if nowFn := timed.timeFunc(); nowFn != nil {
++				opts.CurrentTime = nowFn()
++			}
++		}
  		// Set the configured CA(s) as the certificate pool to verify against.
  		opts.Roots = pinner.authority()
 +		// Servers commonly send their intermediate CA after the leaf; OpenSSL
@@ -595,7 +633,7 @@ index c79585d..71b3e0d 100644
  
  		if _, err := leaf.Verify(opts); err != nil {
  			return fmt.Errorf("%w: %s", ErrCannotVerifyCertChain, err)
-@@ -196,11 +205,8 @@ func initTLS(cfg *certConfig) (*tls.Config, error) {
+@@ -196,11 +219,9 @@ func initTLS(cfg *certConfig) (*tls.Config, error) {
  		InsecureSkipVerify: true,
  		// ...but we pass our own verification function that verifies against the CA and ignores the ServerName
  		VerifyPeerCertificate: customVerify,
@@ -604,12 +642,13 @@ index c79585d..71b3e0d 100644
 -		// uTLS does not pick min/max version from the passed spec
 -		MinVersion: tls.VersionTLS12,
 -		MaxVersion: tls.VersionTLS13,
++		Time:                  cfg.now,
 +		MinVersion:            tls.VersionTLS12,
 +		MaxVersion:            tls.VersionTLS13,
  	} //#nosec G402
  
  	return tlsConf, nil
-@@ -236,34 +242,9 @@ func defaultTLSFactory(conn net.Conn, config *tls.Config) (handshaker, error) {
+@@ -236,34 +257,9 @@ func defaultTLSFactory(conn net.Conn, config *tls.Config) (handshaker, error) {
  	return c, nil
  }
  
@@ -937,10 +976,10 @@ index 61930dc..00a36b3 100644
  	}
  	for _, opt := range options {
 diff --git upstream/pkg/config/vpnoptions.go fork/pkg/config/vpnoptions.go
-index 06d8ef3..001f4ad 100644
+index 06d8ef3..ac01cf7 100644
 --- upstream/pkg/config/vpnoptions.go
 +++ fork/pkg/config/vpnoptions.go
-@@ -34,7 +34,6 @@ import (
+@@ -34,10 +34,10 @@ import (
  	"errors"
  	"fmt"
  	"io"
@@ -948,7 +987,19 @@ index 06d8ef3..001f4ad 100644
  	"os"
  	"path/filepath"
  	"strings"
-@@ -378,7 +377,7 @@ func parseOption(opt *OpenVPNOptions, dir, key string, p []string, lineno int) (
++	"time"
+ 
+ 	"github.com/ooni/minivpn/internal/runtimex"
+ )
+@@ -118,6 +118,7 @@ type OpenVPNOptions struct {
+ 
+ 	Compress   Compression
+ 	ProxyOBFS4 string
++	TimeFunc   func() time.Time
+ }
+ 
+ // ReadConfigFile expects a string with a path to a valid config file,
+@@ -378,7 +379,7 @@ func parseOption(opt *OpenVPNOptions, dir, key string, p []string, lineno int) (
  			return updatedOpt, e
  		}
  	default:

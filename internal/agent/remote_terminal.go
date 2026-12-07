@@ -242,16 +242,31 @@ func startInteractivePTY(cols, rows int, mode terminal.Mode) (terminal.Session, 
 }
 
 func (r *Runner) runTerminalSession(env model.InteractivePrepareEnvelope, cols, rows int, mode terminal.Mode, secret string) {
+	// Reserve the session slot under interactiveMu before spawning the PTY or
+	// dialing AgentLink so concurrent prepare requests cannot exceed
+	// interactiveMaxSessions (TOCTOU).
+	placeholder := &terminalSession{id: env.SessionID, created: time.Now(), stop: make(chan struct{})}
 	r.interactiveMu.Lock()
 	if r.terminalSessions == nil {
 		r.terminalSessions = map[string]*terminalSession{}
 	}
-	if len(r.terminalSessions) >= interactiveMaxSessions {
+	if _, exists := r.terminalSessions[env.SessionID]; exists || len(r.terminalSessions) >= interactiveMaxSessions {
 		r.interactiveMu.Unlock()
 		r.reportInteractiveFailed(env.SessionID, interactiveReasonSessionLimit, "interactive session rejected: session limit")
 		return
 	}
+	r.terminalSessions[env.SessionID] = placeholder
 	r.interactiveMu.Unlock()
+	committed := false
+	defer func() {
+		if !committed {
+			r.interactiveMu.Lock()
+			if r.terminalSessions[env.SessionID] == placeholder {
+				delete(r.terminalSessions, env.SessionID)
+			}
+			r.interactiveMu.Unlock()
+		}
+	}()
 
 	if err := r.Config().validateAgentLink(); err != nil {
 		r.reportInteractiveFailed(env.SessionID, interactiveReasonAgentLinkConfigInvalid, err.Error())
@@ -286,7 +301,15 @@ func (r *Runner) runTerminalSession(env model.InteractivePrepareEnvelope, cols, 
 	session := &terminalSession{id: env.SessionID, pty: ptmx, spec: spec, conn: conn, created: now, stop: make(chan struct{})}
 	session.lastUnix.Store(now.UnixNano())
 	r.interactiveMu.Lock()
+	if r.terminalSessions[env.SessionID] != placeholder {
+		// Session was cancelled/closed while dialing; tear down cleanly.
+		r.interactiveMu.Unlock()
+		_ = conn.Close()
+		_ = ptmx.Close()
+		return
+	}
 	r.terminalSessions[env.SessionID] = session
+	committed = true
 	r.interactiveMu.Unlock()
 	defer func() {
 		reason := session.getCloseReason()

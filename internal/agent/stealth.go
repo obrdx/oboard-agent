@@ -500,6 +500,9 @@ var stateTopLevelFiles = []string{
 	"dns-benchmark.json",
 	runtimeClockStateFile,
 	"socket-tuning.json",
+	"account-activity-pending.json",
+	"vpngate-state.json",
+	cfMeshStateFilename,
 	"host-power-journal.json",
 	hostCoreLockName,
 }
@@ -591,7 +594,11 @@ func (r *Runner) enableStealthLocked(manager string) (map[string]any, error) {
 	if installParent == "/" || installDir == "/" {
 		return map[string]any{"message": "stealth switch failed"}, fmt.Errorf("install dir %s must be nested below a parent directory so the hidden layout can randomize it", installDir)
 	}
-	configParent := filepath.Dir(r.configPath())
+	configDir := filepath.Dir(r.configPath())
+	configParent := filepath.Dir(configDir)
+	if configDir == "/" || configParent == "" {
+		return map[string]any{"message": "stealth switch failed"}, fmt.Errorf("config dir %s must be nested below a parent directory", configDir)
+	}
 	stateParent := filepath.Dir(r.stateDir())
 	identity, err := stealth.GenerateIdentity(stealth.CollisionCheck{
 		InstallDir:    installDir,
@@ -666,8 +673,8 @@ func (r *Runner) enableStealthLocked(manager string) (map[string]any, error) {
 	next.AgentService = layout.AgentService
 	next.CoreSocket = layout.CoreSocket
 	previousConfigDir := "/etc/oboard-agent"
-	if strings.TrimSpace(configParent) != "" {
-		previousConfigDir = configParent
+	if strings.TrimSpace(configDir) != "" {
+		previousConfigDir = configDir
 	}
 	previousLayout := stealth.PreviousLayout{
 		InstallDir:   installDir,
@@ -708,11 +715,14 @@ func (r *Runner) enableStealthLocked(manager string) (map[string]any, error) {
 	if err := units.enable(); err != nil {
 		return map[string]any{"message": "stealth switch failed"}, err
 	}
-	// From here the runner speaks the new layout.
+	// From here the runner speaks the new layout. Capture the previous core
+	// unit before storing next so switchCoreService stops the old unit and
+	// starts the new one.
+	previousCoreService := r.coreService()
 	r.storeConfig(next)
 	// Switch the kernel onto the new unit. The configuration bytes are
 	// identical, so this is a restart, not a redeploy.
-	coreSwitch := r.switchCoreService(manager, r.coreService(), layout.CoreService, layout)
+	coreSwitch := r.switchCoreService(manager, previousCoreService, layout.CoreService, layout)
 	if coreSwitch != nil {
 		return map[string]any{"message": "stealth switch failed", "agent_service": layout.AgentService, "core_service": layout.CoreService}, coreSwitch
 	}
@@ -1465,12 +1475,12 @@ func (r *Runner) reconcileStealthSwitchCleanup() {
 	}
 	// Remove previous binaries, directories, logs, socket, and key file.
 	current := map[string]bool{
-		selfPath:        true,
-		r.coreBinary():  true,
-		r.realmBinary(): true,
-		r.configPath():  true,
-		r.stateDir():    true,
-		agentsecurity.PathForConfig(r.configPath()): true,
+		selfPath:              true,
+		r.coreBinary():        true,
+		r.realmBinary():       true,
+		r.configPath():        true,
+		r.stateDir():          true,
+		r.localSecurityPath(): true,
 	}
 	if cfg.Stealth != nil {
 		current[cfg.Stealth.KeyPath] = true

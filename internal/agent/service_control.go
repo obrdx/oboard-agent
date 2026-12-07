@@ -6,19 +6,32 @@ import (
 	"time"
 )
 
+// resolveManagedService maps either a canonical unit alias ("oboard-agent",
+// "oboard-sb") or this installation's active stealth unit name onto the real
+// service name managed by the host service manager.
+func (r *Runner) resolveManagedService(name string) (string, bool) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", false
+	}
+	agentSvc := r.agentService()
+	coreSvc := r.coreService()
+	switch name {
+	case "oboard-agent", agentSvc:
+		return agentSvc, true
+	case "oboard-sb", coreSvc:
+		return coreSvc, true
+	default:
+		return "", false
+	}
+}
+
 // allowedManagedService reports whether name is one of this installation's
 // managed units. In stealth mode the two units carry generated identity
 // names, so the configured names are accepted alongside the fixed ones.
 func (r *Runner) allowedManagedService(name string) bool {
-	name = strings.TrimSpace(name)
-	switch name {
-	case "oboard-agent", "oboard-sb":
-		return true
-	}
-	if name != "" && (name == r.agentService() || name == r.coreService()) {
-		return true
-	}
-	return false
+	_, ok := r.resolveManagedService(name)
+	return ok
 }
 
 func (r *Runner) managedServiceStatus(name string) (map[string]any, error) {
@@ -28,19 +41,21 @@ func (r *Runner) managedServiceStatus(name string) (map[string]any, error) {
 		core, _ := inspectManagedService(manager, r.coreService())
 		return map[string]any{"manager": manager, "agent": agent, "core": core}, nil
 	}
-	if !r.allowedManagedService(name) {
+	resolved, ok := r.resolveManagedService(name)
+	if !ok {
 		return nil, errors.New("service is not an OBoard managed unit")
 	}
-	status, err := inspectManagedService(manager, name)
-	return map[string]any{"manager": manager, "service": name, "status": status}, err
+	status, err := inspectManagedService(manager, resolved)
+	return map[string]any{"manager": manager, "service": resolved, "status": status}, err
 }
 
 func (r *Runner) restartManagedService(name string) (map[string]any, error) {
-	if !r.allowedManagedService(name) {
+	resolved, ok := r.resolveManagedService(name)
+	if !ok {
 		return nil, errors.New("service is not an OBoard managed unit")
 	}
 	manager := detectServiceManager()
-	if name == r.coreService() {
+	if resolved == r.coreService() {
 		lock, err := r.acquireHostCoreLock(hostCoreLockWait)
 		if err != nil {
 			return nil, err
@@ -48,18 +63,18 @@ func (r *Runner) restartManagedService(name string) (map[string]any, error) {
 		defer lock.release()
 		r.coreLifecycleMu.Lock()
 		defer r.coreLifecycleMu.Unlock()
-		if err := stopManagedService(manager, name); err != nil {
+		if err := stopManagedService(manager, resolved); err != nil {
 			return nil, err
 		}
-		if err := startManagedService(manager, name); err != nil {
+		if err := startManagedService(manager, resolved); err != nil {
 			return nil, err
 		}
-		return map[string]any{"accepted": true, "service": name, "manager": manager}, nil
+		return map[string]any{"accepted": true, "service": resolved, "manager": manager}, nil
 	}
 	if err := r.scheduleAgentRestart(); err != nil {
 		return nil, err
 	}
-	return map[string]any{"accepted": true, "service": name, "manager": manager, "deferred": true}, nil
+	return map[string]any{"accepted": true, "service": resolved, "manager": manager, "deferred": true}, nil
 }
 
 func inspectManagedService(manager, name string) (string, error) {

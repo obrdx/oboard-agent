@@ -14,21 +14,24 @@ import (
 )
 
 const (
-	remoteExecStateRunning   = "running"
-	remoteExecStateCompleted = "completed"
-	remoteExecJournalKeep    = 100
-	remoteExecJournalTTL     = 24 * time.Hour
+	remoteExecStateRunning     = "running"
+	remoteExecStateCompleted   = "completed"
+	remoteExecStateInterrupted = "interrupted"
+	remoteExecJournalKeep      = 100
+	remoteExecJournalTTL       = 24 * time.Hour
 )
 
 var (
-	errRemoteExecRunning  = errors.New("request_id is already running")
-	errRemoteExecConflict = errors.New("request_id_conflict")
+	errRemoteExecRunning     = errors.New("request_id is already running")
+	errRemoteExecInterrupted = errors.New("request_id was interrupted by an agent restart")
+	errRemoteExecConflict    = errors.New("request_id_conflict")
 )
 
 type remoteExecJournalRecord struct {
 	RequestID  string    `json:"request_id"`
 	Digest     string    `json:"digest"`
 	State      string    `json:"state"`
+	OwnerPID   int       `json:"owner_pid,omitempty"`
 	StartedAt  time.Time `json:"started_at"`
 	FinishedAt time.Time `json:"finished_at,omitempty"`
 	ResultJSON []byte    `json:"result_json,omitempty"`
@@ -59,14 +62,23 @@ func (j *remoteExecJournal) Begin(requestID, digest string) (*remoteExecJournalR
 			return nil, errRemoteExecConflict
 		}
 		if record.State == remoteExecStateRunning {
+			if record.OwnerPID != 0 && record.OwnerPID != os.Getpid() {
+				record.State = remoteExecStateInterrupted
+				record.FinishedAt = time.Now().UTC()
+				_ = j.writeLocked(record)
+				return nil, errRemoteExecInterrupted
+			}
 			return nil, errRemoteExecRunning
+		}
+		if record.State == remoteExecStateInterrupted {
+			return nil, errRemoteExecInterrupted
 		}
 		return record, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	record = &remoteExecJournalRecord{RequestID: requestID, Digest: digest, State: remoteExecStateRunning, StartedAt: time.Now().UTC()}
+	record = &remoteExecJournalRecord{RequestID: requestID, Digest: digest, State: remoteExecStateRunning, OwnerPID: os.Getpid(), StartedAt: time.Now().UTC()}
 	return nil, j.writeLocked(record)
 }
 
@@ -89,7 +101,10 @@ func (j *remoteExecJournal) readLocked(requestID string) (*remoteExecJournalReco
 	if err != nil {
 		return nil, err
 	}
-	if len(j.key) > 0 && stealth.IsEncrypted(raw) {
+	if len(j.key) > 0 {
+		if !stealth.IsEncrypted(raw) {
+			return nil, errors.New("unencrypted remote exec journal rejected in stealth mode")
+		}
 		if raw, err = stealth.Decrypt(j.key, raw); err != nil {
 			return nil, err
 		}

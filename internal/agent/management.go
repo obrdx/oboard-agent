@@ -273,8 +273,25 @@ func (c *managementConsole) printLogs(service string) {
 	}
 }
 
+func (c *managementConsole) logPathForService(service string) string {
+	name := strings.TrimSpace(service)
+	if c.config.Stealth != nil {
+		switch name {
+		case c.agentService(), managementAgentService:
+			if logName := strings.TrimSpace(c.config.Stealth.Identity.AgentLogName); logName != "" {
+				name = logName
+			}
+		case c.coreService(), managementCoreService:
+			if logName := strings.TrimSpace(c.config.Stealth.Identity.CoreLogName); logName != "" {
+				name = logName
+			}
+		}
+	}
+	return filepath.Join(platformLogDir(), name+".log")
+}
+
 func (c *managementConsole) logFileContent(service string) (string, error) {
-	path := filepath.Join("/var/log", service+".log")
+	path := c.logPathForService(service)
 	item := readDiagnosticTail(path, managementLogLines)
 	if ok, _ := item["ok"].(bool); ok {
 		content, _ := item["content"].(string)

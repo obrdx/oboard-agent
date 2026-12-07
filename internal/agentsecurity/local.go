@@ -107,7 +107,10 @@ func (s *Store) loadLocked() (Policy, error) {
 		}
 		return Policy{}, err
 	}
-	if len(s.key) > 0 && stealth.IsEncrypted(raw) {
+	if len(s.key) > 0 {
+		if !stealth.IsEncrypted(raw) {
+			return Policy{}, errors.New("unencrypted local security policy rejected in stealth mode")
+		}
 		if raw, err = stealth.Decrypt(s.key, raw); err != nil {
 			return Policy{}, err
 		}

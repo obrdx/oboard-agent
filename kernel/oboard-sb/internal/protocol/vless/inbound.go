@@ -77,6 +77,7 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 			Options: common.PtrValueOrDefault(options.TLS),
 			KTLSCompatible: common.PtrValueOrDefault(options.Transport).Type == "" &&
 				!common.PtrValueOrDefault(options.Multiplex).Enabled &&
+				len(options.Users) > 0 &&
 				common.All(options.Users, func(it option.VLESSUser) bool {
 					return it.Flow == ""
 				}),

@@ -93,18 +93,29 @@ func newOutboundRelayHandler(network string, lookup outboundRelayLookup) http.Ha
 	})
 }
 
+func closeRelayWrite(conn net.Conn, copyErr error) {
+	if copyErr == nil {
+		if wc, ok := N.UnwrapWriter(conn).(N.WriteCloser); ok {
+			if err := wc.CloseWrite(); err == nil {
+				return
+			}
+		}
+	}
+	_ = conn.Close()
+}
+
 func relayTCPStream(client net.Conn, reader *bufio.Reader, target net.Conn) {
 	defer client.Close()
 	defer target.Close()
 	done := make(chan struct{}, 2)
 	go func() {
-		_, _ = io.Copy(target, reader)
-		_ = target.Close()
+		_, err := io.Copy(target, reader)
+		closeRelayWrite(target, err)
 		done <- struct{}{}
 	}()
 	go func() {
-		_, _ = io.Copy(client, target)
-		_ = client.Close()
+		_, err := io.Copy(client, target)
+		closeRelayWrite(client, err)
 		done <- struct{}{}
 	}()
 	<-done
@@ -116,6 +127,7 @@ func relayFramedUDP(client net.Conn, reader *bufio.Reader, target net.Conn) {
 	defer target.Close()
 	done := make(chan struct{}, 2)
 	go func() {
+		payloadBuf := make([]byte, math.MaxUint16)
 		var size [2]byte
 		for {
 			if _, err := io.ReadFull(reader, size[:]); err != nil {
@@ -125,7 +137,7 @@ func relayFramedUDP(client net.Conn, reader *bufio.Reader, target net.Conn) {
 			if length == 0 {
 				continue
 			}
-			payload := make([]byte, length)
+			payload := payloadBuf[:length]
 			if _, err := io.ReadFull(reader, payload); err != nil {
 				break
 			}

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"strings"
 	"syscall"
 	"time"
 	"unicode/utf16"
@@ -123,24 +122,74 @@ func windowsServiceRestart(name string, timeout time.Duration) error {
 
 // scheduleWindowsAgentRestart restarts the Agent's own service from a detached
 // process. A service cannot stop and start itself, and SCM does not terminate
-// a child that left the service's console, so the helper outlives the stop.
-func scheduleWindowsAgentRestart(service string) error {
-	return runDetachedPowerShell(fmt.Sprintf("Start-Sleep -Seconds 5; Restart-Service -Name '%s' -Force", strings.ReplaceAll(service, "'", "''")))
+// a child that broke away from the service's console/job, so the helper
+// outlives the stop and retries Start-Service if SCM is briefly busy.
+func scheduleWindowsAgentRestart(service, logPath string) error {
+	if err := runDetachedPowerShell(windowsAgentRestartScript(service, logPath)); err == nil {
+		return nil
+	} else if fallbackErr := runDetachedWindowsSCMRestart(service); fallbackErr == nil {
+		return nil
+	} else {
+		return fmt.Errorf("schedule windows restart via powershell (%v) and sc.exe fallback (%v)", err, fallbackErr)
+	}
+}
+
+func windowsSystemBinary(relPath string) (string, error) {
+	system, err := windows.GetSystemDirectory()
+	if err != nil {
+		return "", err
+	}
+	path := system + `\` + relPath
+	if _, err := os.Stat(path); err != nil {
+		return "", fmt.Errorf("windows system binary %s is unavailable: %w", relPath, err)
+	}
+	return path, nil
 }
 
 // windowsPowerShell resolves Windows PowerShell from the system directory
 // instead of PATH, so a writable PATH entry cannot substitute the binary that
 // runs with the Agent's privileges.
 func windowsPowerShell() (string, error) {
-	system, err := windows.GetSystemDirectory()
+	path, err := windowsSystemBinary(`WindowsPowerShell\v1.0\powershell.exe`)
 	if err != nil {
-		return "", err
-	}
-	path := system + `\WindowsPowerShell\v1.0\powershell.exe`
-	if _, err := os.Stat(path); err != nil {
 		return "", fmt.Errorf("windows powershell is unavailable: %w", err)
 	}
 	return path, nil
+}
+
+func runDetachedWindowsSCMRestart(service string) error {
+	if err := validateServiceName(service); err != nil {
+		return err
+	}
+	cmdExe, err := windowsSystemBinary("cmd.exe")
+	if err != nil {
+		return err
+	}
+	scExe, err := windowsSystemBinary("sc.exe")
+	if err != nil {
+		return err
+	}
+	command := fmt.Sprintf(`ping -n 6 127.0.0.1 >nul & "%s" stop "%s" >nul 2>&1 & ping -n 6 127.0.0.1 >nul & "%s" start "%s" >nul 2>&1`, scExe, service, scExe, service)
+	return startDetachedWindowsCommand(cmdExe, "/d", "/c", command)
+}
+
+func startDetachedWindowsCommand(exe string, args ...string) error {
+	flags := []uint32{
+		windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS | windows.CREATE_BREAKAWAY_FROM_JOB,
+		windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS,
+	}
+	var lastErr error
+	for _, creationFlags := range flags {
+		// #nosec G204 -- exe resolves inside the Windows system directory and arguments are Agent-rendered.
+		cmd := exec.Command(exe, args...)
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: creationFlags}
+		if err := cmd.Start(); err != nil {
+			lastErr = err
+			continue
+		}
+		return cmd.Process.Release()
+	}
+	return lastErr
 }
 
 // runDetachedPowerShell starts script in a hidden PowerShell that outlives the
@@ -156,11 +205,5 @@ func runDetachedPowerShell(script string) error {
 	for _, unit := range encoded {
 		raw = append(raw, byte(unit), byte(unit>>8))
 	}
-	// #nosec G204 -- powershell resolves to the system installation and the script is Agent-rendered.
-	cmd := exec.Command(powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", base64.StdEncoding.EncodeToString(raw))
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS}
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	return cmd.Process.Release()
+	return startDetachedWindowsCommand(powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", base64.StdEncoding.EncodeToString(raw))
 }

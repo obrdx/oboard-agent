@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -259,37 +261,51 @@ func cleanStalePrivateUpdateTemps() {
 	}
 }
 
+// truncateLogToTail trims path in place to its last maxBytes so processes
+// holding open append file descriptors (systemd StandardOutput=append / OpenRC)
+// keep writing to the live inode and actually reclaim disk blocks.
 func truncateLogToTail(path string, maxBytes int64) error {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
 	fi, err := os.Stat(path)
 	if err != nil || fi.Size() <= maxBytes {
 		return err
 	}
-	f, err := os.Open(path)
+	// #nosec G304 -- path is a managed Agent or kernel log path.
+	f, err := os.OpenFile(path, os.O_RDWR, 0o600)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	start := fi.Size() - maxBytes
-	if _, err := f.Seek(start, 0); err != nil {
+	currentInfo, err := f.Stat()
+	if err != nil || currentInfo.Size() <= maxBytes {
 		return err
 	}
-	tmp := path + ".tmp-truncate"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	start := currentInfo.Size() - maxBytes
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return err
+	}
+	if maxBytes == 0 {
+		if err := f.Truncate(0); err != nil {
+			return err
+		}
+		return f.Sync()
+	}
+	tail, err := io.ReadAll(io.LimitReader(f, maxBytes))
 	if err != nil {
 		return err
 	}
-	if _, err := copyWithLimit(out, f, maxBytes); err != nil {
-		_ = out.Close()
-		_ = os.Remove(tmp)
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	_ = out.Sync()
-	_ = out.Close()
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
+	if _, err := f.Write(tail); err != nil {
 		return err
 	}
-	return nil
+	if err := f.Truncate(int64(len(tail))); err != nil {
+		return err
+	}
+	return f.Sync()
 }
 
 func copyWithLimit(dst *os.File, src *os.File, limit int64) (int64, error) {
@@ -308,7 +324,7 @@ func copyWithLimit(dst *os.File, src *os.File, limit int64) (int64, error) {
 			total += int64(n)
 		}
 		if err != nil {
-			if err.Error() == "EOF" {
+			if errors.Is(err, io.EOF) {
 				break
 			}
 			return total, err
@@ -357,6 +373,7 @@ func (r *Runner) reconcileUpdateArtifacts() {
 	// Startup recovery cleanup: remove stale update sidecars and temps older than 24h.
 	// Do not delete files with recovery_required marker (not implemented as separate file).
 	now := time.Now()
+	stagePrefix := r.updateStagingPrefix() + "-"
 	if targets, err := r.signedReleaseTargets(); err == nil {
 		for _, dir := range []string{filepath.Dir(targets.Agent), filepath.Dir(targets.Core)} {
 			entries, err := os.ReadDir(dir)
@@ -365,7 +382,7 @@ func (r *Runner) reconcileUpdateArtifacts() {
 			}
 			for _, e := range entries {
 				name := e.Name()
-				if !strings.HasPrefix(name, ".oboard-update-") {
+				if !strings.HasPrefix(name, ".oboard-update-") && !strings.HasPrefix(name, ".oboard-signed-update-stage") && !strings.HasPrefix(name, stagePrefix) {
 					continue
 				}
 				info, err := e.Info()

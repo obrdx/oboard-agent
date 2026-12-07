@@ -4,6 +4,7 @@ package shadowsocks
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"strings"
 
@@ -22,7 +23,8 @@ func RegisterInbound(registry *inbound.Registry) {
 
 type runtimeInbound struct {
 	adapter.Inbound
-	multi *upstream.MultiInbound
+	multi  *upstream.MultiInbound
+	method string
 }
 
 var _ runtimeuser.Inbound = (*runtimeInbound)(nil)
@@ -45,7 +47,30 @@ func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLo
 		}
 		return inner, nil
 	}
-	return &runtimeInbound{Inbound: inner, multi: multi}, nil
+	return &runtimeInbound{Inbound: inner, multi: multi, method: options.Method}, nil
+}
+
+func (h *runtimeInbound) ValidatePassword(password string) error {
+	if strings.TrimSpace(password) == "" {
+		return fmt.Errorf("shadowsocks runtime user requires password")
+	}
+	var wantLen int
+	switch h.method {
+	case "2022-blake3-aes-128-gcm":
+		wantLen = 16
+	case "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305":
+		wantLen = 32
+	default:
+		return nil
+	}
+	decoded, err := base64.StdEncoding.DecodeString(password)
+	if err != nil {
+		return fmt.Errorf("invalid shadowsocks 2022 password: %w", err)
+	}
+	if len(decoded) != wantLen {
+		return fmt.Errorf("invalid shadowsocks 2022 password length: got %d, want %d", len(decoded), wantLen)
+	}
+	return nil
 }
 
 func (h *runtimeInbound) UpdateRuntimeUsers(users []runtimeuser.Spec) error {

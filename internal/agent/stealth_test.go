@@ -272,6 +272,15 @@ func TestApplyStealthEnableDisableRoundTrip(t *testing.T) {
 		t.Fatalf("switch finalizer = %+v", pending)
 	}
 
+	// The hidden config directory must be a sibling of /etc/oboard-agent (under
+	// configParent), NEVER nested inside the old config directory.
+	hiddenConfigDir := filepath.Dir(runner.configPath())
+	if filepath.Dir(hiddenConfigDir) != filepath.Dir(filepath.Dir(configPath)) {
+		t.Fatalf("hidden config dir %q must be sibling of old config dir %q", hiddenConfigDir, filepath.Dir(configPath))
+	}
+	if strings.HasPrefix(hiddenConfigDir, filepath.Dir(configPath)+string(filepath.Separator)) {
+		t.Fatalf("hidden config dir %q is nested inside old config dir %q", hiddenConfigDir, filepath.Dir(configPath))
+	}
 	// Simulate the restarted process: the executable now resolves to the
 	// hidden binary, so the cleanup may remove the old layout.
 	osExecutable = func() (string, error) { return filepath.Join(hiddenInstallDir, newService), nil }
@@ -281,6 +290,12 @@ func TestApplyStealthEnableDisableRoundTrip(t *testing.T) {
 	}
 	if _, err := os.Stat(configPath); !os.IsNotExist(err) {
 		t.Fatalf("old config dir must be removed by cleanup: %v", err)
+	}
+	if _, err := os.Stat(runner.configPath()); err != nil {
+		t.Fatalf("hidden encrypted config must survive cleanup: %v", err)
+	}
+	if _, err := os.Stat(runner.Config().Stealth.KeyPath); err != nil {
+		t.Fatalf("hidden stealth key must survive cleanup: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(installDir, "oboard-agent")); !os.IsNotExist(err) {
 		t.Fatal("old agent binary must be removed by cleanup")

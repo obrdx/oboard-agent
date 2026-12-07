@@ -76,6 +76,12 @@ func (s *Session) Request(ctx context.Context, path string, body any, out any) (
 
 func (s *Session) RequestWithHeaders(ctx context.Context, path string, body any, out any, headers map[string][]string) (*ResponseFrame, error) {
 	s.pendingMu.Lock()
+	select {
+	case <-s.closed:
+		s.pendingMu.Unlock()
+		return nil, s.closedErr()
+	default:
+	}
 	s.nextReqID++
 	id := s.nextReqID
 	ch := make(chan *ResponseFrame, 1)
@@ -95,6 +101,9 @@ func (s *Session) RequestWithHeaders(ctx context.Context, path string, body any,
 	req := RequestFrame{ID: id, Path: path, Body: raw, Headers: headers}
 	payload, err := json.Marshal(req)
 	if err != nil {
+		s.pendingMu.Lock()
+		delete(s.pending, id)
+		s.pendingMu.Unlock()
 		return nil, err
 	}
 	if err := s.writePadded(frame{frameType: frameTypeRequest, flags: flagPayloadJSON}, payload); err != nil {

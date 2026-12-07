@@ -3,9 +3,13 @@
 package sourceprefix
 
 import (
+	"context"
 	"net/netip"
 	"strings"
 	"testing"
+
+	"github.com/sagernet/sing-box/adapter"
+	M "github.com/sagernet/sing/common/metadata"
 )
 
 func TestParsePrefixCanonicalizesNetwork(t *testing.T) {
@@ -42,5 +46,32 @@ func TestSelectSourceFailsClosedWithoutMatch(t *testing.T) {
 	)
 	if err == nil || !strings.Contains(err.Error(), "no active global-unicast address") {
 		t.Fatalf("expected no-match error, got %v", err)
+	}
+}
+
+type stubDNSRouter struct {
+	adapter.DNSRouter
+	answers []netip.Addr
+}
+
+func (s *stubDNSRouter) Lookup(_ context.Context, _ string, _ adapter.DNSQueryOptions) ([]netip.Addr, error) {
+	return s.answers, nil
+}
+
+func TestSourcePrefixRestrictedSSHEnforcesPublicAndUnmapsIPv4Mapped(t *testing.T) {
+	o := &Outbound{
+		prefix:    netip.MustParsePrefix("93.184.216.0/24"),
+		dnsRouter: &stubDNSRouter{answers: []netip.Addr{netip.MustParseAddr("100.96.0.1")}},
+	}
+	sshCtx := adapter.WithContext(context.Background(), &adapter.InboundContext{InboundType: "ssh"})
+	if _, err := o.resolve(sshCtx, M.Socksaddr{Fqdn: "mesh.internal", Port: 443}); err == nil {
+		t.Fatal("restricted SSH accepted CGNAT/CF-Mesh DNS answer through source-prefix")
+	}
+	if _, err := o.resolve(sshCtx, M.SocksaddrFrom(netip.MustParseAddr("::ffff:100.96.0.1"), 443)); err == nil {
+		t.Fatal("restricted SSH accepted IPv4-mapped CGNAT literal through source-prefix")
+	}
+	addrs, err := o.resolve(sshCtx, M.SocksaddrFrom(netip.MustParseAddr("::ffff:1.1.1.1"), 443))
+	if err != nil || len(addrs) != 1 || !addrs[0].Is4() || addrs[0].String() != "1.1.1.1" {
+		t.Fatalf("expected unmapped IPv4 literal 1.1.1.1, got addrs=%v err=%v", addrs, err)
 	}
 }
