@@ -1613,6 +1613,17 @@ func TestRecommendMTUUsesLowestVerifiedSignalAndOverhead(t *testing.T) {
 	if got := recommendMTU(0, 0, 0, 1280, 9000); got != 0 {
 		t.Fatalf("recommendMTU empty = %d, want 0", got)
 	}
+	// An unmeasured Jumbo NIC MTU (9000) must never be treated as a path MTU.
+	if got := recommendMTU(9000, 0, 80, 1280, 9000); got != 1420 {
+		t.Fatalf("recommendMTU unmeasured jumbo + wg overhead = %d, want 1420", got)
+	}
+	if got := recommendMTU(9000, 0, 0, 1280, 9000); got != 1500 {
+		t.Fatalf("recommendMTU unmeasured jumbo = %d, want 1500", got)
+	}
+	// A genuinely measured Jumbo path MTU is still honored.
+	if got := recommendMTU(9000, 8920, 80, 1280, 9000); got != 8840 {
+		t.Fatalf("recommendMTU measured jumbo = %d, want 8840", got)
+	}
 }
 
 func TestFormatCoreVersionJSON(t *testing.T) {

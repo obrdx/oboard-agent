@@ -406,6 +406,46 @@ func (r *Runner) restoreLastGoodForwards(path string) error {
 	return r.applyResolvedForwards(resolved, &forwardApplyResult{})
 }
 
+func (r *Runner) stopActiveForwardsForRollback() error {
+	r.forwardLifecycleMu.Lock()
+	defer r.forwardLifecycleMu.Unlock()
+	r.forwardDesiredState = ""
+	return r.applyResolvedForwards(nil, &forwardApplyResult{})
+}
+
+func (r *Runner) restoreForwardsSnapshot(previous []byte, hadPrevious bool) error {
+	r.forwardLifecycleMu.Lock()
+	defer r.forwardLifecycleMu.Unlock()
+	current := r.statePath(portForwardsCurrent)
+	r.forwardDesiredState = ""
+	if !hadPrevious || len(bytes.TrimSpace(previous)) == 0 {
+		applyErr := r.applyResolvedForwards(nil, &forwardApplyResult{})
+		removeErr := os.Remove(current)
+		if errors.Is(removeErr, os.ErrNotExist) {
+			removeErr = nil
+		}
+		return errors.Join(applyErr, removeErr)
+	}
+	var plan model.PortForwardPlan
+	if err := json.Unmarshal(previous, &plan); err != nil {
+		return err
+	}
+	resolved, err := resolveForwardBackends(plan.Rules, r.detectForwardCapabilities())
+	if err != nil {
+		return err
+	}
+	if err := r.applyResolvedForwards(resolved, &forwardApplyResult{}); err != nil {
+		return err
+	}
+	if err := r.stateWritePath(current, previous, 0o600); err != nil {
+		return err
+	}
+	if desiredState, err := portForwardDesiredStateID(plan); err == nil {
+		r.forwardDesiredState = desiredState
+	}
+	return nil
+}
+
 func (r *Runner) applyResolvedForwards(rules []forwardRule, result *forwardApplyResult) error {
 	sort.SliceStable(rules, func(i, j int) bool {
 		if rules[i].Priority == rules[j].Priority {

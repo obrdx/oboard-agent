@@ -82,176 +82,184 @@ type Config struct {
 }
 
 type Runner struct {
-	nextTraceOnce               sync.Once
-	nextTraceGeo                *nexttrace.Client
-	runtimeSecurityMu           sync.Mutex
-	runtimeStorageMu            sync.RWMutex
-	runtimeSecurityReport       atomic.Pointer[model.RuntimeSecurityReport]
-	runtimeSecurityIntegrity    atomic.Pointer[[]model.RuntimeSecurityCheck]
-	authorizationMu             sync.Mutex
-	authorizationStore          *authorization.Store
-	authorizationApplyMu        sync.Mutex
-	authorizationSyncWake       chan struct{}
-	vpngateOnce                 sync.Once
-	vpngateState                *vpngateState
-	runtimeUsersMu              sync.Mutex
-	runtimeUsersApplyMu         sync.Mutex
-	runtimeUsersCurrent         *model.UsersInstallRequest
-	runtimeUsersApplied         *model.UsersAppliedSnapshot
-	runtimeUsersBootID          string
-	usersSyncWake               chan struct{}
-	config                      atomic.Pointer[Config]
-	client                      *http.Client
-	coreClient                  *http.Client
-	mu                          sync.Mutex
-	probeMu                     sync.Mutex
-	trafficMu                   sync.Mutex
-	trafficReportWake           chan struct{}
-	connectionAuditMu           sync.Mutex
-	latencyProbeMu              sync.Mutex
-	metricReportMu              sync.Mutex
-	connectionAuditCoreMu       sync.Mutex
-	deploymentMu                sync.Mutex
-	sshInboundLifecycleMu       sync.Mutex
-	tunnelLifecycleMu           sync.Mutex
-	coreLifecycleMu             sync.Mutex
-	forwardLifecycleMu          sync.Mutex
-	cfMeshOpMu                  sync.Mutex
-	cfMeshMu                    sync.Mutex
-	cfMeshCached                *model.CFMeshHealthReport
-	cfMeshCachedAt              time.Time
-	cfMeshRefreshing            bool
-	cfMeshExec                  cfMeshCommandRunner
-	cfMeshLookPath              func(string) bool
-	cfMeshFileExists            func(string) bool
-	cfMeshFetchURL              func(context.Context, string, int64) ([]byte, error)
-	cfMeshDialController        func(context.Context, string) error
-	cfMeshResolveIP             func(context.Context, string) ([]netip.Addr, error)
-	cfMeshCodenameOverride      string
-	cfMeshRootDir               string
-	cfMeshInstallerSocketPath   string
-	cfMeshInstallerLockPath     string
-	cfMeshInstallerSetupHook    func(context.Context, string) error
-	cfMeshVerifyAptReadable     func(context.Context, string) error
-	cfMeshLatencyProbeFunc      latencyProbeSamplesFunc
-	cfMeshInstallerCapMu        sync.Mutex
-	cfMeshInstallerCapOK        bool
-	cfMeshInstallerCapAt        time.Time
-	cfMeshRootOverride          *bool
-	cfMeshOSOverride            string
-	cfMeshArchOverride          string
-	logMu                       sync.Mutex
-	syncLogMu                   sync.Mutex
-	syncLogStates               map[string]syncLogState
-	trafficHealthMu             sync.Mutex
-	controllerAuth              controllerAuthBackoff
-	trafficReportFailures       int
-	trafficReportFailingSince   time.Time
-	trafficReportLastLoggedAt   time.Time
-	logDir                      string
-	logMaintenanceEvery         time.Duration
-	trafficState                trafficLocalState
-	trafficStateLoaded          bool
-	connectionAuditState        connectionAuditLocalState
-	connectionAuditStateLoaded  bool
-	activityPending             []auditwire.Report
-	activityPendingLoaded       bool
-	auditPolicyMu               sync.Mutex
-	auditPolicySynced           atomic.Bool
-	periodicDNSRunning          atomic.Bool
-	periodicForwardRunning      atomic.Bool
-	latencyProbeState           latencyProbeLocalState
-	latencyProbeStateLoaded     bool
-	metricReportState           metricReportLocalState
-	metricReportStateLoaded     bool
-	metricReportWake            chan struct{}
-	forwardTrafficMu            sync.Mutex
-	forwardTrafficState         forwardTrafficLocalState
-	forwardTrafficStateLoaded   bool
-	forwardTrafficRules         []forwardTrafficRule
-	forwardTrafficRulesDigest   string
-	forwardTrafficWake          chan struct{}
+	nextTraceOnce                 sync.Once
+	nextTraceGeo                  *nexttrace.Client
+	runtimeSecurityMu             sync.Mutex
+	runtimeStorageMu              sync.RWMutex
+	runtimeSecurityReport         atomic.Pointer[model.RuntimeSecurityReport]
+	runtimeSecurityIntegrity      atomic.Pointer[[]model.RuntimeSecurityCheck]
+	authorizationMu               sync.Mutex
+	authorizationStore            *authorization.Store
+	authorizationApplyMu          sync.Mutex
+	authorizationSyncWake         chan struct{}
+	vpngateOnce                   sync.Once
+	vpngateState                  *vpngateState
+	runtimeUsersMu                sync.Mutex
+	runtimeUsersApplyMu           sync.Mutex
+	runtimeUsersCurrent           *model.UsersInstallRequest
+	runtimeUsersApplied           *model.UsersAppliedSnapshot
+	runtimeUsersBootID            string
+	usersSyncWake                 chan struct{}
+	config                        atomic.Pointer[Config]
+	client                        *http.Client
+	coreClient                    *http.Client
+	mu                            sync.Mutex
+	probeMu                       sync.Mutex
+	trafficMu                     sync.Mutex
+	trafficReportWake             chan struct{}
+	connectionAuditMu             sync.Mutex
+	latencyProbeMu                sync.Mutex
+	metricReportMu                sync.Mutex
+	connectionAuditCoreMu         sync.Mutex
+	deploymentMu                  sync.Mutex
+	sshInboundLifecycleMu         sync.Mutex
+	tunnelLifecycleMu             sync.Mutex
+	coreLifecycleMu               sync.Mutex
+	forwardLifecycleMu            sync.Mutex
+	cfMeshOpMu                    sync.Mutex
+	cfMeshMu                      sync.Mutex
+	cfMeshCached                  *model.CFMeshHealthReport
+	cfMeshCachedAt                time.Time
+	cfMeshRefreshing              bool
+	cfMeshExec                    cfMeshCommandRunner
+	cfMeshLookPath                func(string) bool
+	cfMeshFileExists              func(string) bool
+	cfMeshFetchURL                func(context.Context, string, int64) ([]byte, error)
+	cfMeshDialController          func(context.Context, string) error
+	cfMeshResolveIP               func(context.Context, string) ([]netip.Addr, error)
+	cfMeshCodenameOverride        string
+	cfMeshRootDir                 string
+	cfMeshInstallerSocketPath     string
+	cfMeshInstallerLockPath       string
+	cfMeshInstallerSetupHook      func(context.Context, string) error
+	cfMeshVerifyAptReadable       func(context.Context, string) error
+	cfMeshLatencyProbeFunc        latencyProbeSamplesFunc
+	cfMeshInstallerCapMu          sync.Mutex
+	cfMeshInstallerCapOK          bool
+	cfMeshInstallerCapAt          time.Time
+	cfMeshRootOverride            *bool
+	cfMeshOSOverride              string
+	cfMeshArchOverride            string
+	logMu                         sync.Mutex
+	syncLogMu                     sync.Mutex
+	syncLogStates                 map[string]syncLogState
+	trafficHealthMu               sync.Mutex
+	controllerAuth                controllerAuthBackoff
+	trafficReportFailures         int
+	trafficReportFailingSince     time.Time
+	trafficReportLastLoggedAt     time.Time
+	logDir                        string
+	logMaintenanceEvery           time.Duration
+	trafficState                  trafficLocalState
+	trafficStateLoaded            bool
+	connectionAuditState          connectionAuditLocalState
+	connectionAuditStateLoaded    bool
+	activityPending               []auditwire.Report
+	activityPendingLoaded         bool
+	auditPolicyMu                 sync.Mutex
+	auditPolicySynced             atomic.Bool
+	periodicDNSRunning            atomic.Bool
+	periodicForwardRunning        atomic.Bool
+	latencyProbeState             latencyProbeLocalState
+	latencyProbeStateLoaded       bool
+	metricReportState             metricReportLocalState
+	metricReportStateLoaded       bool
+	metricReportWake              chan struct{}
+	forwardTrafficMu              sync.Mutex
+	forwardTrafficState           forwardTrafficLocalState
+	forwardTrafficStateLoaded     bool
+	forwardTrafficRules           []forwardTrafficRule
+	forwardTrafficRulesDigest     string
+	forwardTrafficWake            chan struct{}
 	forwardTrafficBackendOverride forwardTrafficBackend
-	connectionAudit             *connectionAuditAccumulator
-	connectionAuditCoreKnown    bool
-	connectionAuditCoreEnabled  bool
-	presenceCapabilityKnown     bool
-	presenceCapabilityEnabled   bool
-	presenceSequence            atomic.Uint64
-	presencePendingMu           sync.Mutex
-	presencePendingEvents       []connectionPresenceEvent
-	presencePendingDropped      int64
-	lastProbe                   model.HealthReport
-	lastProbeAt                 time.Time
-	lastLocalMetricsAt          time.Time
-	lastPublicIPAt              time.Time
-	lastPublicIPv4              string
-	lastPublicIPv6              string
-	lastRegionCode              string
-	lastCoreVersion             string
-	lastKernelCapabilities      []string
-	lastCoreVersionAt           time.Time
-	hostInfo                    hostStaticInfo
-	lastCPUSample               procCPU
-	lastNetworkSample           networkCounterSample
-	monitoringMode              string
-	coreBinaryCache             string
-	coreServiceCache            string
-	coreBinaryIdentityMu        sync.Mutex
-	coreBinaryIdentity          coreBinaryIdentityCache
-	coreConfigMetaMu            sync.Mutex
-	coreConfigMeta              coreConfigMetaCache
-	coreWatchdogWriteMu         sync.Mutex
-	coreWatchdogLast            coreWatchdogStatus
-	coreWatchdogHasLast         bool
-	coreWatchdogLastWrite       time.Time
-	forwardProbeRules           []model.PortForward
-	lastForwardProbe            map[int64]time.Time
-	clock                       *runtimeClock
-	controllerClockMu           sync.RWMutex
-	controllerReference         time.Time
-	controllerReferenceAnchor   time.Time
-	logicalClockReconciling     atomic.Bool
-	logicalClockCheckedAt       atomic.Int64
-	resources                   ResourceInfo
-	tuning                      RuntimeTuning
-	sshInboundManager           *sshInboundManager
-	sshOutboundRelayDial        outboundRelayDialFunc
-	sshRouteRelayDial           routeRelayDialFunc
-	forwardDesiredState         string
-	tunnelDesiredState          string
-	sshInboundDesiredState      string
-	sshInboundPendingPolicyPlan *model.SSHInboundPlan
-	remoteExecMu                sync.Mutex
-	remoteExecRuns              map[string]*remoteExecRun
-	remoteExecLog               *remoteExecJournal
-	interactiveMu               sync.Mutex
-	terminalSessions            map[string]*terminalSession
-	interactiveNonces           map[string]time.Time
-	controlMu                   sync.Mutex
-	controlSend                 func(payload any, wait bool) error
-	agentRestartMu              sync.Mutex
-	agentRestartArmedAt         time.Time
-	agentRestartCooldown        time.Duration
-	agentRestartAttempt         atomic.Uint64
-	agentRestartCommand         func() error
-	installedBuildMu            sync.Mutex
-	installedBuildPath          string
-	installedBuildModTime       time.Time
-	installedBuildSize          int64
-	installedBuild              string
-	installedCommit             string
+	connectionAudit               *connectionAuditAccumulator
+	connectionAuditCoreKnown      bool
+	connectionAuditCoreEnabled    bool
+	presenceCapabilityKnown       bool
+	presenceCapabilityEnabled     bool
+	presenceSequence              atomic.Uint64
+	presencePendingMu             sync.Mutex
+	presencePendingEvents         []connectionPresenceEvent
+	presencePendingDropped        int64
+	lastProbe                     model.HealthReport
+	lastProbeAt                   time.Time
+	lastLocalMetricsAt            time.Time
+	lastPublicIPAt                time.Time
+	lastPublicIPv4                string
+	lastPublicIPv6                string
+	lastRegionCode                string
+	lastCoreVersion               string
+	lastKernelCapabilities        []string
+	lastCoreVersionAt             time.Time
+	hostInfo                      hostStaticInfo
+	lastCPUSample                 procCPU
+	lastNetworkSample             networkCounterSample
+	monitoringMode                string
+	coreBinaryCache               string
+	coreServiceCache              string
+	coreBinaryIdentityMu          sync.Mutex
+	coreBinaryIdentity            coreBinaryIdentityCache
+	coreConfigMetaMu              sync.Mutex
+	coreConfigMeta                coreConfigMetaCache
+	coreWatchdogWriteMu           sync.Mutex
+	coreWatchdogLast              coreWatchdogStatus
+	coreWatchdogHasLast           bool
+	coreWatchdogLastWrite         time.Time
+	forwardProbeRules             []model.PortForward
+	lastForwardProbe              map[int64]time.Time
+	clock                         *runtimeClock
+	controllerClockMu             sync.RWMutex
+	controllerReference           time.Time
+	controllerReferenceAnchor     time.Time
+	logicalClockReconciling       atomic.Bool
+	logicalClockCheckedAt         atomic.Int64
+	resources                     ResourceInfo
+	tuning                        RuntimeTuning
+	sshInboundManager             *sshInboundManager
+	sshOutboundRelayDial          outboundRelayDialFunc
+	sshRouteRelayDial             routeRelayDialFunc
+	forwardDesiredState           string
+	tunnelDesiredState            string
+	sshInboundDesiredState        string
+	sshInboundPendingPolicyPlan   *model.SSHInboundPlan
+	remoteExecMu                  sync.Mutex
+	remoteExecRuns                map[string]*remoteExecRun
+	remoteExecLog                 *remoteExecJournal
+	interactiveMu                 sync.Mutex
+	terminalSessions              map[string]*terminalSession
+	interactiveNonces             map[string]time.Time
+	controlMu                     sync.Mutex
+	controlSend                   func(payload any, wait bool) error
+	agentRestartMu                sync.Mutex
+	agentRestartArmedAt           time.Time
+	agentRestartCooldown          time.Duration
+	agentRestartAttempt           atomic.Uint64
+	agentRestartCommand           func() error
+	installedBuildMu              sync.Mutex
+	installedBuildPath            string
+	installedBuildModTime         time.Time
+	installedBuildSize            int64
+	installedBuild                string
+	installedCommit               string
 	// coreRestartCommand overrides the service-manager restart in tests. A
 	// nil value keeps the managed presets.
 	coreRestartCommand func() error
 	// coreServiceActiveCheck overrides the service liveness probe in tests.
 	coreServiceActiveCheck func() error
-	controllerLinkMu       sync.Mutex
-	controllerLink         controllerLinkDiagnostics
-	controlSessionMu       sync.Mutex
-	controlSessionLink     *agentlink.Session
-	stealthSwitchMu        sync.Mutex
-	stealthSwitchPending   *stealthSwitchFinalizer
+	// Tunnel test hooks override OS-level WireGuard/route/port checks in tests.
+	tunnelPreflightCheck    func([]model.Tunnel) (map[string]any, error)
+	wireGuardKernelCheck    func() (string, error)
+	wireGuardInterfaceCheck func(iface string, expectedMTU int) (int, error)
+	wireGuardRouteCheck     func(iface string, peer netip.Addr) (string, error)
+	wireGuardHandshakeWait  func(iface, peerAddress string, timeout time.Duration, freshOnly bool) error
+	tunnelVerifyPortDial    func(network, address string, timeout time.Duration) error
+	tunnelVerifyTimeout     time.Duration
+	controllerLinkMu        sync.Mutex
+	controllerLink          controllerLinkDiagnostics
+	controlSessionMu        sync.Mutex
+	controlSessionLink      *agentlink.Session
+	stealthSwitchMu         sync.Mutex
+	stealthSwitchPending    *stealthSwitchFinalizer
 
 	// coreClockPID is the kernel process last given the logical clock; guarded by coreLifecycleMu.
 	coreClockPID int
@@ -3399,6 +3407,48 @@ func (r *Runner) restoreCoreConfigFile(path string, previous []byte) error {
 	return nil
 }
 
+func (r *Runner) restoreCoreConfigSnapshot(ctx context.Context, previous []byte, hadPrevious bool) (map[string]any, error) {
+	r.coreLifecycleMu.Lock()
+	defer r.coreLifecycleMu.Unlock()
+	hostLock, hostLockErr := r.acquireHostCoreLock(hostCoreLockWait)
+	if hostLockErr != nil {
+		return map[string]any{"rollback_strategy": "host_lock_busy"}, hostLockErr
+	}
+	defer hostLock.release()
+	current := r.statePath(singBoxConfigFile)
+	result := map[string]any{}
+	if !hadPrevious || len(bytes.TrimSpace(previous)) == 0 {
+		if err := r.restoreCoreConfigFile(current, nil); err != nil {
+			result["rollback_error"] = err.Error()
+			return result, err
+		}
+		result["rollback_strategy"] = "removed_new_config"
+		return result, nil
+	}
+	if err := r.restoreCoreConfigFile(current, previous); err != nil {
+		result["rollback_error"] = err.Error()
+		return result, err
+	}
+	r.restoreCoreRuntime(ctx, previous, result)
+	strategy, _ := result["rollback_strategy"].(string)
+	if strategy == "restart_failed" || strategy == "restart_verification_failed" {
+		if msg, ok := result["rollback_restart_error"].(string); ok && msg != "" {
+			return result, fmt.Errorf("restore core runtime (%s): %s", strategy, msg)
+		}
+		return result, fmt.Errorf("restore core runtime failed (%s)", strategy)
+	}
+	if err := r.applyConfigAuthorization(ctx, previous); err != nil {
+		result["rollback_authorization_error"] = err.Error()
+	}
+	if err := r.reapplyPersistedRuntimeUsers(ctx, previous); err != nil {
+		result["rollback_runtime_users_error"] = err.Error()
+	}
+	if err := r.reconcileSharedCoreAndSSHTrafficPolicies(ctx, previous); err != nil {
+		result["rollback_runtime_policy_error"] = err.Error()
+	}
+	return result, nil
+}
+
 func embeddedCoreTrafficPolicies(config []byte) (map[string]interface{}, error) {
 	var root struct {
 		OBoard struct {
@@ -4002,8 +4052,12 @@ func (r *Runner) agentCapabilities(kernelCapabilities []string) []string {
 		model.AgentCapabilityStealth, model.RuntimeSecurityCapability, model.ProxyDSCPCapability,
 		model.AgentCapabilityLocalPolicyRemote,
 		model.AgentCapabilityPortForwardTraffic,
+		model.AgentCapabilityTunnelPreflight,
 		model.AgentCapabilityCFMesh,
 		model.AgentCapabilityCFMeshLatency)
+	if detectTunnelCapabilities()["wireguard"] {
+		capabilities = append(capabilities, model.AgentCapabilityTunnelWireGuard)
+	}
 	if r.checkCFMeshInstallerReady(context.Background()) {
 		capabilities = append(capabilities, model.AgentCapabilityCFMeshInstaller)
 	}

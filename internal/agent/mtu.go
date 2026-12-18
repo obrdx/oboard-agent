@@ -327,7 +327,13 @@ func choosePathMTU(methods []model.MTUDetectionMethod) int {
 func recommendMTU(current, path, overhead, minMTU, maxMTU int) int {
 	candidates := []int{}
 	if current > 0 {
-		candidates = append(candidates, current)
+		effectiveCurrent := current
+		// Never treat an unmeasured Jumbo NIC MTU (such as 9000 on cloud eth0)
+		// as a cross-host path MTU when active PMTU measurements yielded nothing.
+		if path <= 0 && effectiveCurrent > 1500 {
+			effectiveCurrent = 1500
+		}
+		candidates = append(candidates, effectiveCurrent)
 	}
 	if path > 0 {
 		candidates = append(candidates, path)

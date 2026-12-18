@@ -69,7 +69,7 @@ func TestProcessFaultHelper(t *testing.T) {
 		if err := json.Unmarshal([]byte(raw), &result); err != nil {
 			t.Fatal(err)
 		}
-		coreOK, forwardFailed := false, false
+		coreOK, forwardFailed, rolledBack := false, false, false
 		for _, step := range result.Steps {
 			if step.Key == "config" && step.Status == "succeeded" {
 				coreOK = true
@@ -77,9 +77,12 @@ func TestProcessFaultHelper(t *testing.T) {
 			if step.Key == "port_forwards" && step.Status == "failed" {
 				forwardFailed = true
 			}
+			if step.Key == "rollback" && step.Status == "succeeded" {
+				rolledBack = true
+			}
 		}
-		if status != "failed" || !coreOK || !forwardFailed {
-			t.Fatalf("expected core success then forward failure: status=%s core=%v forward=%v", status, coreOK, forwardFailed)
+		if status != "failed" || !coreOK || !forwardFailed || !rolledBack {
+			t.Fatalf("expected core success then forward failure with rollback: status=%s core=%v forward=%v rollback=%v raw=%s", status, coreOK, forwardFailed, rolledBack, raw)
 		}
 		return
 	}
@@ -299,7 +302,9 @@ func TestRealKernelProcessFaults(t *testing.T) {
 			t.Fatal(err)
 		}
 		run(t, "partial-deployment", 13, config("v13"))
-		check(t, config("v13"))
+		// A failed critical step after switching core config must roll back
+		// to v12 instead of leaving v13 half-applied.
+		check(t, config("v12"))
 		after, err := os.ReadFile(filepath.Join(state, appliedVersionStateFile))
 		if err != nil || string(before) != string(after) {
 			t.Fatal("failed deployment advanced version state")

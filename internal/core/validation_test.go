@@ -63,6 +63,16 @@ func TestValidateTunnelConfigRejectsUnsafeValues(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "not an IP/CIDR") {
 		t.Fatalf("expected CIDR validation error, got %v", err)
 	}
+	for _, validMTU := range []string{`{"private_key":"k","peer_public_key":"p"}`, `{"private_key":"k","peer_public_key":"p","mtu":1280}`, `{"private_key":"k","peer_public_key":"p","mtu":1420}`, `{"private_key":"k","peer_public_key":"p","mtu":9000}`} {
+		if err := ValidateTunnelConfig(model.Tunnel{Type: model.TunnelTypeWireGuard, ConfigJSON: validMTU}); err != nil {
+			t.Fatalf("valid wireguard MTU config %s rejected: %v", validMTU, err)
+		}
+	}
+	for _, invalidMTU := range []string{`{"private_key":"k","peer_public_key":"p","mtu":1279}`, `{"private_key":"k","peer_public_key":"p","mtu":-1}`, `{"private_key":"k","peer_public_key":"p","mtu":9001}`} {
+		if err := ValidateTunnelConfig(model.Tunnel{Type: model.TunnelTypeWireGuard, ConfigJSON: invalidMTU}); err == nil || !strings.Contains(err.Error(), "mtu") {
+			t.Fatalf("invalid wireguard MTU config %s error = %v", invalidMTU, err)
+		}
+	}
 }
 
 func FuzzValidateTunnelConfig(f *testing.F) {

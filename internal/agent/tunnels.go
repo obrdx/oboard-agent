@@ -1,8 +1,11 @@
 package agent
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,12 +27,15 @@ import (
 )
 
 const (
-	tunnelsCurrent         = "tunnels.json"
-	tunnelsLastGood        = "tunnels.last-good.json"
-	tunnelsDir             = "tunnels"
-	managedSSHUser         = "oboard_tunnel"
-	managedSSHHome         = "/var/lib/oboard-ssh"
-	managedSSHReadyTimeout = 150 * time.Second
+	tunnelsCurrent             = "tunnels.json"
+	tunnelsLastGood            = "tunnels.last-good.json"
+	tunnelsDir                 = "tunnels"
+	managedSSHUser             = "oboard_tunnel"
+	managedSSHHome             = "/var/lib/oboard-ssh"
+	managedSSHReadyTimeout     = 150 * time.Second
+	wireGuardHandshakeTimeout  = 40 * time.Second
+	wireGuardHandshakeMaxAge   = 3 * time.Minute
+	wireGuardPeerServiceWindow = 35 * time.Second
 	// managedSSHProcessName is the process identity of the managed tunnel
 	// sshd: the host sshd binary is executed through a same-named symlink so
 	// comm, argv[0], and the sshd proctitle all identify the daemon as
@@ -63,6 +69,24 @@ type tunnelApplyResult struct {
 	Capabilities map[string]bool   `json:"capabilities"`
 	Warnings     []string          `json:"warnings,omitempty"`
 	Tunnels      map[string]string `json:"tunnels,omitempty"`
+	MTUs         map[string]int    `json:"mtus,omitempty"`
+}
+
+type tunnelVerifyEntry struct {
+	TunnelID      int64    `json:"tunnel_id"`
+	Type          string   `json:"type"`
+	Interface     string   `json:"interface,omitempty"`
+	MTU           int      `json:"mtu,omitempty"`
+	RouteDev      string   `json:"route_dev,omitempty"`
+	Handshake     string   `json:"handshake,omitempty"`
+	PeerServices  []string `json:"peer_services,omitempty"`
+	SkippedChecks []string `json:"skipped_checks,omitempty"`
+}
+
+type tunnelVerifyResult struct {
+	Version int64               `json:"version"`
+	Checked int                 `json:"checked"`
+	Entries []tunnelVerifyEntry `json:"entries,omitempty"`
 }
 
 // managedSSHIdentity bundles the names the managed tunnel SSH machinery uses
@@ -142,12 +166,12 @@ func (r *Runner) tunnelArtifactPath(dir, name string) string {
 func (r *Runner) applyTunnels(plan model.TunnelPlan) (tunnelApplyResult, error) {
 	r.tunnelLifecycleMu.Lock()
 	defer r.tunnelLifecycleMu.Unlock()
-	result := tunnelApplyResult{Version: plan.Version, Capabilities: detectTunnelCapabilities(), Tunnels: map[string]string{}}
+	result := tunnelApplyResult{Version: plan.Version, Capabilities: detectTunnelCapabilities(), Tunnels: map[string]string{}, MTUs: map[string]int{}}
 	desiredState, err := tunnelDesiredStateID(plan)
 	if err != nil {
 		return result, err
 	}
-	if desiredState != "" && desiredState == r.tunnelDesiredState {
+	if desiredState != "" && desiredState == r.tunnelDesiredState && r.wireGuardTunnelsCurrent(plan.Tunnels) {
 		result.Unchanged = true
 		return result, nil
 	}
@@ -155,10 +179,10 @@ func (r *Runner) applyTunnels(plan model.TunnelPlan) (tunnelApplyResult, error) 
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		return tunnelApplyResult{}, err
 	}
-	if err := r.prepareTunnelDependencies(plan.Tunnels); err != nil {
+	if _, err := r.preflightTunnels(plan.Tunnels); err != nil {
 		return result, err
 	}
-	result.Capabilities = detectTunnelCapabilities()
+	result.Capabilities = r.tunnelCapabilitiesForPlan(plan.Tunnels)
 	current := r.statePath(tunnelsCurrent)
 	backup := r.statePath(tunnelsLastGood)
 	if b, err := r.stateReadPath(current); err == nil {
@@ -191,6 +215,40 @@ func (r *Runner) applyTunnels(plan model.TunnelPlan) (tunnelApplyResult, error) 
 	return result, nil
 }
 
+func (r *Runner) restoreTunnelsSnapshot(previous []byte, hadPrevious bool) error {
+	r.tunnelLifecycleMu.Lock()
+	defer r.tunnelLifecycleMu.Unlock()
+	current := r.statePath(tunnelsCurrent)
+	caps := detectTunnelCapabilities()
+	if !hadPrevious || len(bytes.TrimSpace(previous)) == 0 {
+		result := tunnelApplyResult{Capabilities: caps, Tunnels: map[string]string{}, MTUs: map[string]int{}}
+		r.tunnelDesiredState = ""
+		applyErr := r.applyTunnelSet(nil, &result)
+		removeErr := os.Remove(current)
+		if errors.Is(removeErr, os.ErrNotExist) {
+			removeErr = nil
+		}
+		return errors.Join(applyErr, removeErr)
+	}
+	var plan model.TunnelPlan
+	if err := json.Unmarshal(previous, &plan); err != nil {
+		return err
+	}
+	caps = r.tunnelCapabilitiesForPlan(plan.Tunnels)
+	result := tunnelApplyResult{Version: plan.Version, Capabilities: caps, Tunnels: map[string]string{}, MTUs: map[string]int{}}
+	r.tunnelDesiredState = ""
+	if err := r.applyTunnelSet(plan.Tunnels, &result); err != nil {
+		return err
+	}
+	if err := r.stateWritePath(current, previous, 0o600); err != nil {
+		return err
+	}
+	if desiredState, err := tunnelDesiredStateID(plan); err == nil {
+		r.tunnelDesiredState = desiredState
+	}
+	return nil
+}
+
 func (r *Runner) restoreManagedTunnelsOnStartup() error {
 	b, err := r.stateRead(tunnelsCurrent)
 	if errors.Is(err, os.ErrNotExist) {
@@ -208,9 +266,10 @@ func (r *Runner) restoreManagedTunnelsOnStartup() error {
 }
 
 func (r *Runner) restoreLastGoodTunnels(path string) error {
+	caps := detectTunnelCapabilities()
 	b, err := r.stateReadPath(path)
 	if errors.Is(err, os.ErrNotExist) {
-		result := tunnelApplyResult{Capabilities: detectTunnelCapabilities(), Tunnels: map[string]string{}}
+		result := tunnelApplyResult{Capabilities: caps, Tunnels: map[string]string{}, MTUs: map[string]int{}}
 		return r.applyTunnelSet(nil, &result)
 	}
 	if err != nil {
@@ -220,25 +279,129 @@ func (r *Runner) restoreLastGoodTunnels(path string) error {
 	if err := json.Unmarshal(b, &plan); err != nil {
 		return err
 	}
-	result := tunnelApplyResult{Version: plan.Version, Capabilities: detectTunnelCapabilities(), Tunnels: map[string]string{}}
+	caps = r.tunnelCapabilitiesForPlan(plan.Tunnels)
+	result := tunnelApplyResult{Version: plan.Version, Capabilities: caps, Tunnels: map[string]string{}, MTUs: map[string]int{}}
 	return r.applyTunnelSet(plan.Tunnels, &result)
+}
+
+// tunnelCapabilitiesForPlan turns a successful WireGuard preflight into the
+// capability used by the mutating apply and rollback paths. Passive module
+// discovery can miss kernels with WireGuard built in, while an rtnetlink probe
+// still proves that the interface type is available.
+func (r *Runner) tunnelCapabilitiesForPlan(tunnels []model.Tunnel) map[string]bool {
+	caps := detectTunnelCapabilities()
+	needsWireGuard := false
+	for _, tunnel := range tunnels {
+		if tunnel.Type == model.TunnelTypeWireGuard {
+			needsWireGuard = true
+			break
+		}
+	}
+	if needsWireGuard {
+		if r.wireGuardKernelCheck != nil {
+			caps["wireguard"] = true
+			caps["wireguard_kernel"] = true
+		} else if _, err := r.checkWireGuardKernelSupport(); err == nil {
+			caps["wireguard"] = caps["wg"] && caps["wg_quick"] && caps["ip"]
+			caps["wireguard_kernel"] = true
+		}
+	}
+	return caps
 }
 
 func detectTunnelCapabilities() map[string]bool {
 	_, wgQuickErr := exec.LookPath("wg-quick")
 	_, wgErr := exec.LookPath("wg")
+	_, ipErr := exec.LookPath("ip")
 	_, sshErr := exec.LookPath("ssh")
+	wgKernel := wireGuardKernelSupportedPassive()
 	return map[string]bool{
-		"wireguard":  runtime.GOOS == "linux" && wgQuickErr == nil && wgErr == nil,
-		"ssh":        sshErr == nil,
-		"ssh_server": sshServerBinary() != "",
-		"linux":      runtime.GOOS == "linux",
+		"wireguard":        runtime.GOOS == "linux" && wgQuickErr == nil && wgErr == nil && ipErr == nil && wgKernel,
+		"wireguard_kernel": wgKernel,
+		"wg":               wgErr == nil,
+		"wg_quick":         wgQuickErr == nil,
+		"ip":               ipErr == nil,
+		"ssh":              sshErr == nil,
+		"ssh_server":       sshServerBinary() != "",
+		"linux":            runtime.GOOS == "linux",
 	}
 }
 
-func (r *Runner) prepareTunnelDependencies(tunnels []model.Tunnel) error {
+func wireGuardKernelSupportedPassive() bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	if _, err := os.Stat("/sys/module/wireguard"); err == nil {
+		return true
+	}
+	if b, err := os.ReadFile("/proc/modules"); err == nil {
+		for _, line := range strings.Split(string(b), "\n") {
+			if fields := strings.Fields(line); len(fields) > 0 && fields[0] == "wireguard" {
+				return true
+			}
+		}
+	}
+	if relBytes, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
+		release := strings.TrimSpace(string(relBytes))
+		if release != "" && !strings.ContainsAny(release, "/\\") {
+			for _, file := range []string{"modules.builtin", "modules.dep"} {
+				// #nosec G304 -- release comes from /proc/sys/kernel/osrelease and is checked for path separators.
+				if content, readErr := os.ReadFile(filepath.Join("/lib/modules", release, file)); readErr == nil {
+					if strings.Contains(string(content), "wireguard.ko") {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (r *Runner) checkWireGuardKernelSupport() (string, error) {
+	if r.wireGuardKernelCheck != nil {
+		return r.wireGuardKernelCheck()
+	}
+	if runtime.GOOS != "linux" {
+		return "", fmt.Errorf("WireGuard 隧道仅支持 Linux（当前系统：%s）", runtime.GOOS)
+	}
+	if _, err := os.Stat("/sys/module/wireguard"); err == nil {
+		return "sysfs_module", nil
+	}
+	if _, err := exec.LookPath("ip"); err != nil {
+		return "", errors.New("缺少 ip 命令（iproute2），无法检测 WireGuard 内核支持")
+	}
+	var suffix [3]byte
+	_, _ = rand.Read(suffix[:])
+	probeIface := "obwchk" + hex.EncodeToString(suffix[:])
+	if err := runCommand(10*time.Second, "ip", "link", "add", "dev", probeIface, "type", "wireguard"); err != nil {
+		return "", fmt.Errorf("内核不支持或未启用 wireguard（%v）；请确认主机内核已启用 wireguard 模块（Linux 5.6+ 或安装对应内核模块），容器环境需由宿主机开启 WireGuard 支持", err)
+	}
+	_ = runCommand(10*time.Second, "ip", "link", "del", "dev", probeIface)
+	return "rtnetlink_probe", nil
+}
+
+// preflightTunnels verifies all tunnel prerequisites (configuration validity,
+// required host binaries, and WireGuard kernel support) before any host routing
+// or core configuration is mutated. Agent never invokes system package managers
+// or widens its service privileges; missing packages fail fast with an explicit
+// manual install command.
+func (r *Runner) preflightTunnels(tunnels []model.Tunnel) (map[string]any, error) {
+	if r.tunnelPreflightCheck != nil {
+		return r.tunnelPreflightCheck(tunnels)
+	}
+	if len(tunnels) == 0 {
+		return map[string]any{"tunnels": 0, "skipped": true}, nil
+	}
 	needWireGuard, needSSHClient, needSSHServer := false, false, false
 	for _, tunnel := range tunnels {
+		if err := core.ValidateTunnelConfig(tunnel); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(tunnel.TargetEndpoint) != "" {
+			if err := core.ValidateTunnelEndpoint(tunnel.TargetEndpoint); err != nil {
+				return nil, err
+			}
+		}
 		switch tunnel.Type {
 		case model.TunnelTypeWireGuard:
 			needWireGuard = true
@@ -248,66 +411,104 @@ func (r *Runner) prepareTunnelDependencies(tunnels []model.Tunnel) error {
 				needSSHServer = true
 			} else {
 				needSSHClient = true
+				if strings.TrimSpace(tunnel.TargetEndpoint) == "" {
+					return nil, fmt.Errorf("ssh tunnel %q requires target_endpoint", tunnel.Name)
+				}
 			}
+		default:
+			return nil, fmt.Errorf("unsupported tunnel type %q", tunnel.Type)
 		}
+	}
+	distro := detectDistroInfo()
+	summary := map[string]any{
+		"tunnels":             len(tunnels),
+		"wireguard_required":  needWireGuard,
+		"ssh_client_required": needSSHClient,
+		"ssh_server_required": needSSHServer,
+		"package_manager":     distro.PackageManager,
 	}
 	if needWireGuard {
-		if err := r.ensureTunnelPackage("wireguard"); err != nil {
-			return err
+		if r.wireGuardKernelCheck == nil {
+			if runtime.GOOS != "linux" {
+				return summary, fmt.Errorf("WireGuard 隧道前置检查失败：仅支持 Linux（当前系统：%s）", runtime.GOOS)
+			}
+			if os.Geteuid() != 0 {
+				return summary, errors.New("WireGuard 隧道前置检查失败：配置 WireGuard 接口需要 root/CAP_NET_ADMIN 权限")
+			}
 		}
+		var missing []string
+		_, wgErr := exec.LookPath("wg")
+		_, wgQuickErr := exec.LookPath("wg-quick")
+		_, ipErr := exec.LookPath("ip")
+		summary["wg_available"] = wgErr == nil
+		summary["wg_quick_available"] = wgQuickErr == nil
+		summary["ip_available"] = ipErr == nil
+		if wgErr != nil {
+			missing = append(missing, "wg")
+		}
+		if wgQuickErr != nil {
+			missing = append(missing, "wg-quick")
+		}
+		if ipErr != nil {
+			missing = append(missing, "ip")
+		}
+		if len(missing) > 0 {
+			hint := manualTunnelInstallHint(distro.PackageManager, "wireguard")
+			return summary, fmt.Errorf("WireGuard 隧道前置检查失败：缺少命令 %s；Agent 受安全沙箱限制不会自动安装系统软件包，请在主机终端手动执行：%s", strings.Join(missing, "、"), hint)
+		}
+		kernelSource, err := r.checkWireGuardKernelSupport()
+		if err != nil {
+			summary["wireguard_kernel"] = false
+			return summary, fmt.Errorf("WireGuard 隧道前置检查失败：%w", err)
+		}
+		summary["wireguard_kernel"] = true
+		summary["wireguard_kernel_source"] = kernelSource
 	}
 	if needSSHClient {
-		if err := r.ensureTunnelPackage("ssh_client"); err != nil {
-			return err
+		_, sshErr := exec.LookPath("ssh")
+		summary["ssh_available"] = sshErr == nil
+		if sshErr != nil {
+			hint := manualTunnelInstallHint(distro.PackageManager, "ssh_client")
+			return summary, fmt.Errorf("SSH 隧道前置检查失败：缺少 ssh 客户端；Agent 受安全沙箱限制不会自动安装系统软件包，请在主机终端手动执行：%s", hint)
 		}
 	}
 	if needSSHServer {
-		if err := r.ensureTunnelPackage("ssh_server"); err != nil {
-			return err
+		sshdAvailable := sshServerBinary() != ""
+		summary["sshd_available"] = sshdAvailable
+		if !sshdAvailable {
+			hint := manualTunnelInstallHint(distro.PackageManager, "ssh_server")
+			return summary, fmt.Errorf("SSH 隧道前置检查失败：缺少 sshd 服务端；Agent 受安全沙箱限制不会自动安装系统软件包，请在主机终端手动执行：%s", hint)
+		}
+		hostKeyPath := filepath.Join(r.stateDirPath(tunnelsDir), "sshd-host-ed25519")
+		if _, err := r.stateReadPath(hostKeyPath); errors.Is(err, os.ErrNotExist) {
+			if _, keygenErr := exec.LookPath("ssh-keygen"); keygenErr != nil {
+				hint := manualTunnelInstallHint(distro.PackageManager, "ssh_server")
+				return summary, fmt.Errorf("SSH 隧道前置检查失败：缺少 ssh-keygen；请在主机终端手动执行：%s", hint)
+			}
 		}
 	}
-	return nil
+	return summary, nil
 }
 
-func (r *Runner) ensureTunnelPackage(kind string) error {
-	available := func() bool {
+func manualTunnelInstallHint(packageManager, kind string) string {
+	name, args, _, err := tunnelPackageInstallCommand(packageManager, kind)
+	if err != nil {
 		switch kind {
 		case "wireguard":
-			_, wgErr := exec.LookPath("wg")
-			_, quickErr := exec.LookPath("wg-quick")
-			return runtime.GOOS == "linux" && wgErr == nil && quickErr == nil
+			return "使用系统包管理器安装 wireguard-tools（并确保已安装 iproute2）"
 		case "ssh_client":
-			_, err := exec.LookPath("ssh")
-			return err == nil
+			return "使用系统包管理器安装 openssh-client"
 		case "ssh_server":
-			return sshServerBinary() != ""
+			return "使用系统包管理器安装 openssh-server"
 		default:
-			return false
+			return "使用系统包管理器安装所需隧道依赖"
 		}
 	}
-	if available() {
-		return nil
+	cmd := name + " " + strings.Join(args, " ")
+	if packageManager == "apt" {
+		return "apt-get update && " + cmd
 	}
-	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
-		return fmt.Errorf("%s tunnel dependency is missing and automatic installation requires root on Linux", kind)
-	}
-	distro := detectDistroInfo()
-	name, args, env, err := tunnelPackageInstallCommand(distro.PackageManager, kind)
-	if err != nil {
-		return err
-	}
-	if distro.PackageManager == "apt" {
-		if err := runCommandEnv(2*time.Minute, env, "apt-get", "update"); err != nil {
-			return fmt.Errorf("refresh apt package index for %s tunnel dependency: %w", kind, err)
-		}
-	}
-	if err := runCommandEnv(2*time.Minute, env, name, args...); err != nil {
-		return fmt.Errorf("install %s tunnel dependency with %s: %w", kind, distro.PackageManager, err)
-	}
-	if !available() {
-		return fmt.Errorf("%s tunnel dependency is still unavailable after package installation", kind)
-	}
-	return nil
+	return cmd
 }
 
 func tunnelPackageInstallCommand(packageManager, kind string) (string, []string, []string, error) {
@@ -337,26 +538,6 @@ func tunnelPackageInstallCommand(packageManager, kind string) (string, []string,
 	default:
 		return "", nil, nil, fmt.Errorf("unsupported package manager %q", packageManager)
 	}
-}
-
-func runCommandEnv(timeout time.Duration, extraEnv []string, name string, args ...string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	// #nosec G204 -- name and args come from the package-manager allowlist in dependencyInstallCommand.
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Env = append(os.Environ(), extraEnv...)
-	var out limitBuffer
-	out.limit = commandOutputLimit
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	err := cmd.Run()
-	if ctx.Err() == context.DeadlineExceeded {
-		return fmt.Errorf("command timed out after %s", timeout)
-	}
-	if err != nil {
-		return fmt.Errorf("%s %v: %w: %s", name, args, err, out.String())
-	}
-	return nil
 }
 
 func sshServerBinary() string {
@@ -484,10 +665,14 @@ func (r *Runner) applyTunnelSet(tunnels []model.Tunnel, result *tunnelApplyResul
 	for _, t := range tunnels {
 		switch t.Type {
 		case model.TunnelTypeWireGuard:
-			if err := r.applyWireGuardTunnel(dir, t); err != nil {
+			mtu, err := r.applyWireGuardTunnel(dir, t)
+			if err != nil {
 				return err
 			}
 			result.WireGuard++
+			if result.MTUs != nil {
+				result.MTUs[r.wireGuardInterfaceName(t.ID)] = mtu
+			}
 		case model.TunnelTypeSSH:
 			cfg := parseSSHTunnelConfig(t.ConfigJSON)
 			if !cfg.ManagedPair || cfg.Role != "server" {
@@ -563,9 +748,6 @@ func (r *Runner) stopManagedTunnels(dir string, result *tunnelApplyResult) error
 			}
 		}
 	}
-	if !result.Capabilities["wireguard"] {
-		return nil
-	}
 	wgPattern := "obw*.conf"
 	if r.stealthOn() {
 		prefix := r.Config().Stealth.Identity.SshName
@@ -574,10 +756,16 @@ func (r *Runner) stopManagedTunnels(dir string, result *tunnelApplyResult) error
 		}
 		wgPattern = prefix + "*.conf"
 	}
-	if configs, err := filepath.Glob(r.tunnelArtifactPath(dir, wgPattern)); err == nil {
+	if configs, err := filepath.Glob(r.tunnelArtifactPath(dir, wgPattern)); err == nil && len(configs) > 0 {
+		_, wgQuickErr := exec.LookPath("wg-quick")
 		for _, path := range configs {
-			if err := runCommand(r.commandTimeout(), "wg-quick", "down", path); err != nil {
-				result.Warnings = append(result.Warnings, fmt.Sprintf("down wireguard %s: %v", filepath.Base(path), err))
+			if wgQuickErr == nil {
+				if err := runCommand(r.commandTimeout(), "wg-quick", "down", path); err != nil {
+					result.Warnings = append(result.Warnings, fmt.Sprintf("down wireguard %s: %v", filepath.Base(path), err))
+				}
+			}
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				result.Warnings = append(result.Warnings, fmt.Sprintf("remove wireguard config %s: %v", filepath.Base(path), err))
 			}
 		}
 	}
@@ -599,16 +787,17 @@ func (r *Runner) stopManagedTunnels(dir string, result *tunnelApplyResult) error
 	return nil
 }
 
-func (r *Runner) applyWireGuardTunnel(dir string, t model.Tunnel) error {
+func renderWireGuardTunnelConfig(t model.Tunnel) (string, int, error) {
 	var cfg struct {
 		PrivateKey          string   `json:"private_key"`
 		PeerPublicKey       string   `json:"peer_public_key"`
 		AllowedIPs          []string `json:"allowed_ips"`
 		PersistentKeepalive int      `json:"persistent_keepalive"`
+		MTU                 int      `json:"mtu"`
 	}
 	_ = json.Unmarshal([]byte(t.ConfigJSON), &cfg)
 	if cfg.PrivateKey == "" || cfg.PeerPublicKey == "" {
-		return fmt.Errorf("wireguard tunnel %q requires config_json.private_key and peer_public_key", t.Name)
+		return "", 0, fmt.Errorf("wireguard tunnel %q requires config_json.private_key and peer_public_key", t.Name)
 	}
 	if len(cfg.AllowedIPs) == 0 && strings.TrimSpace(t.PeerAddress) != "" {
 		cfg.AllowedIPs = []string{t.PeerAddress}
@@ -616,7 +805,7 @@ func (r *Runner) applyWireGuardTunnel(dir string, t model.Tunnel) error {
 	if cfg.PersistentKeepalive == 0 {
 		cfg.PersistentKeepalive = 25
 	}
-	name := r.wireGuardInterfaceName(t.ID)
+	mtu := core.EffectiveWireGuardTunnelMTU(cfg.MTU)
 	var b strings.Builder
 	b.WriteString("# Generated. Do not edit manually.\n")
 	b.WriteString("[Interface]\n")
@@ -627,6 +816,9 @@ func (r *Runner) applyWireGuardTunnel(dir string, t model.Tunnel) error {
 	if t.ListenPort > 0 {
 		b.WriteString(fmt.Sprintf("ListenPort = %d\n", t.ListenPort))
 	}
+	// Always set an explicit persistent MTU so wg-quick never falls back to
+	// deriving (NIC MTU - 80) from a local Jumbo-frame interface.
+	b.WriteString(fmt.Sprintf("MTU = %d\n", mtu))
 	b.WriteString("\n[Peer]\n")
 	b.WriteString("PublicKey = " + cfg.PeerPublicKey + "\n")
 	if t.TargetEndpoint != "" && t.TargetPort > 0 {
@@ -636,15 +828,220 @@ func (r *Runner) applyWireGuardTunnel(dir string, t model.Tunnel) error {
 		b.WriteString("AllowedIPs = " + strings.Join(cfg.AllowedIPs, ",") + "\n")
 	}
 	b.WriteString(fmt.Sprintf("PersistentKeepalive = %d\n", cfg.PersistentKeepalive))
-	path, err := r.writeTunnelArtifact(dir, name+".conf", []byte(b.String()), 0o600)
+	return b.String(), mtu, nil
+}
+
+func (r *Runner) applyWireGuardTunnel(dir string, t model.Tunnel) (int, error) {
+	rendered, mtu, err := renderWireGuardTunnelConfig(t)
 	if err != nil {
-		return err
+		return 0, err
+	}
+	name := r.wireGuardInterfaceName(t.ID)
+	path, err := r.writeTunnelArtifact(dir, name+".conf", []byte(rendered), 0o600)
+	if err != nil {
+		return 0, err
 	}
 	_ = runCommand(r.commandTimeout(), "wg-quick", "down", path)
 	if err := runCommand(r.commandTimeout(), "wg-quick", "up", path); err != nil {
-		return err
+		return 0, err
 	}
-	return waitForWireGuardHandshake(name, t.PeerAddress, 40*time.Second)
+	return mtu, nil
+}
+
+func (r *Runner) wireGuardTunnelsCurrent(tunnels []model.Tunnel) bool {
+	dir := r.stateDirPath(tunnelsDir)
+	for _, t := range tunnels {
+		if t.Type != model.TunnelTypeWireGuard {
+			continue
+		}
+		rendered, expectedMTU, err := renderWireGuardTunnelConfig(t)
+		if err != nil {
+			return false
+		}
+		name := r.wireGuardInterfaceName(t.ID)
+		confPath := r.tunnelArtifactPath(dir, name+".conf")
+		// #nosec G304 -- confPath is a fixed file below the Agent's private tunnel directory.
+		existing, err := os.ReadFile(confPath)
+		if err != nil || string(existing) != rendered {
+			return false
+		}
+		if _, err := r.checkWireGuardInterface(name, expectedMTU); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *Runner) checkWireGuardInterface(interfaceName string, expectedMTU int) (int, error) {
+	if r.wireGuardInterfaceCheck != nil {
+		return r.wireGuardInterfaceCheck(interfaceName, expectedMTU)
+	}
+	iface, err := net.InterfaceByName(interfaceName)
+	if err != nil {
+		return 0, fmt.Errorf("wireguard 接口 %s 不存在：%w", interfaceName, err)
+	}
+	if iface.Flags&net.FlagUp == 0 {
+		return iface.MTU, fmt.Errorf("wireguard 接口 %s 未处于 UP 状态", interfaceName)
+	}
+	if expectedMTU > 0 && iface.MTU != expectedMTU {
+		return iface.MTU, fmt.Errorf("wireguard 接口 %s 实际 MTU 为 %d，与配置值 %d 不一致", interfaceName, iface.MTU, expectedMTU)
+	}
+	return iface.MTU, nil
+}
+
+func (r *Runner) checkWireGuardRoute(interfaceName string, peerIP netip.Addr) (string, error) {
+	if r.wireGuardRouteCheck != nil {
+		return r.wireGuardRouteCheck(interfaceName, peerIP)
+	}
+	out, err := commandOutput(5*time.Second, "ip", "route", "get", peerIP.String())
+	if err != nil {
+		return "", fmt.Errorf("查询到 %s 的路由失败：%w", peerIP.String(), err)
+	}
+	dev := firstRegexpString(`\bdev\s+(\S+)`, out)
+	if dev != interfaceName {
+		return dev, fmt.Errorf("到对端隧道地址 %s 的路由经由 %s 而非 WireGuard 接口 %s", peerIP.String(), firstNonEmpty(dev, "未知接口"), interfaceName)
+	}
+	return dev, nil
+}
+
+func (r *Runner) verifyTunnelsReady(plan model.TunnelPlan, freshApply bool) (tunnelVerifyResult, error) {
+	res := tunnelVerifyResult{Version: plan.Version, Entries: make([]tunnelVerifyEntry, 0, len(plan.Tunnels))}
+	targetsByTunnel := make(map[int64][]model.TunnelVerifyTarget)
+	for _, target := range plan.VerifyTargets {
+		targetsByTunnel[target.TunnelID] = append(targetsByTunnel[target.TunnelID], target)
+	}
+	handshakeTimeout := wireGuardHandshakeTimeout
+	serviceTimeout := wireGuardPeerServiceWindow
+	if r.tunnelVerifyTimeout > 0 {
+		handshakeTimeout = r.tunnelVerifyTimeout
+		serviceTimeout = r.tunnelVerifyTimeout
+	}
+	for _, t := range plan.Tunnels {
+		switch t.Type {
+		case model.TunnelTypeWireGuard:
+			_, expectedMTU, err := renderWireGuardTunnelConfig(t)
+			if err != nil {
+				return res, err
+			}
+			ifaceName := r.wireGuardInterfaceName(t.ID)
+			actualMTU, err := r.checkWireGuardInterface(ifaceName, expectedMTU)
+			if err != nil {
+				return res, err
+			}
+			peerIP, err := wireGuardPeerIP(t.PeerAddress)
+			if err != nil {
+				return res, err
+			}
+			routeDev, err := r.checkWireGuardRoute(ifaceName, peerIP)
+			if err != nil {
+				return res, err
+			}
+			entry := tunnelVerifyEntry{
+				TunnelID:  t.ID,
+				Type:      string(t.Type),
+				Interface: ifaceName,
+				MTU:       actualMTU,
+				RouteDev:  routeDev,
+			}
+			activeSender := strings.TrimSpace(t.TargetEndpoint) != "" && t.TargetPort > 0
+			if activeSender {
+				if err := r.waitWireGuardHandshake(ifaceName, t.PeerAddress, handshakeTimeout, freshApply); err != nil {
+					return res, err
+				}
+				entry.Handshake = "verified"
+				for _, target := range targetsByTunnel[t.ID] {
+					addr, addrErr := netip.ParseAddr(strings.TrimSpace(target.Address))
+					if addrErr != nil || addr != peerIP {
+						return res, fmt.Errorf("wireguard 隧道 %s 校验目标地址 %q 与对端地址 %s 不匹配", ifaceName, target.Address, peerIP.String())
+					}
+					if target.Port <= 0 || target.Port > 65535 {
+						return res, fmt.Errorf("wireguard 隧道 %s 校验目标端口 %d 无效", ifaceName, target.Port)
+					}
+					network := strings.ToLower(strings.TrimSpace(target.Network))
+					if network == "" {
+						network = "tcp"
+					}
+					if network == "udp" {
+						entry.SkippedChecks = append(entry.SkippedChecks, fmt.Sprintf("%s:%d/udp", addr.String(), target.Port))
+						continue
+					}
+					if network != "tcp" {
+						return res, fmt.Errorf("wireguard 隧道 %s 校验目标网络类型 %q 不受支持", ifaceName, network)
+					}
+					endpoint := net.JoinHostPort(addr.String(), strconv.Itoa(target.Port))
+					if err := r.waitForTunnelPeerService(endpoint, serviceTimeout); err != nil {
+						return res, fmt.Errorf("wireguard 隧道 %s 对端服务端口 %s 不可达：%w", ifaceName, endpoint, err)
+					}
+					entry.PeerServices = append(entry.PeerServices, endpoint)
+				}
+			} else {
+				entry.Handshake = "passive_receiver_ready"
+			}
+			res.Entries = append(res.Entries, entry)
+			res.Checked++
+		case model.TunnelTypeSSH:
+			cfg := parseSSHTunnelConfig(t.ConfigJSON)
+			entry := tunnelVerifyEntry{TunnelID: t.ID, Type: string(t.Type)}
+			if cfg.ManagedPair && cfg.Role == "server" {
+				endpoint := net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.ServerPort))
+				if err := r.waitForTunnelPeerService(endpoint, 3*time.Second); err != nil {
+					return res, fmt.Errorf("managed sshd 服务端口 %s 不可达：%w", endpoint, err)
+				}
+				entry.PeerServices = append(entry.PeerServices, endpoint)
+			} else if addr, ok := sshLocalForwardAddress(cfg.LocalForward); ok {
+				if err := r.waitForTunnelPeerService(addr, 5*time.Second); err != nil {
+					return res, fmt.Errorf("ssh 隧道 %q 本地转发端口 %s 不可达：%w", t.Name, addr, err)
+				}
+				entry.PeerServices = append(entry.PeerServices, addr)
+			}
+			res.Entries = append(res.Entries, entry)
+			res.Checked++
+		}
+	}
+	return res, nil
+}
+
+func (r *Runner) waitWireGuardHandshake(interfaceName, peerAddress string, timeout time.Duration, freshOnly bool) error {
+	if r.wireGuardHandshakeWait != nil {
+		return r.wireGuardHandshakeWait(interfaceName, peerAddress, timeout, freshOnly)
+	}
+	if freshOnly {
+		return waitForWireGuardHandshake(interfaceName, peerAddress, timeout)
+	}
+	return waitForRecentWireGuardHandshake(interfaceName, peerAddress, timeout, wireGuardHandshakeMaxAge)
+}
+
+func (r *Runner) waitForTunnelPeerService(address string, timeout time.Duration) error {
+	dial := r.tunnelVerifyPortDial
+	if dial == nil {
+		dial = func(network, addr string, d time.Duration) error {
+			conn, err := net.DialTimeout(network, addr, d)
+			if err != nil {
+				return err
+			}
+			return conn.Close()
+		}
+	}
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for {
+		perAttempt := 2 * time.Second
+		if remaining := time.Until(deadline); remaining > 0 && remaining < perAttempt {
+			perAttempt = remaining
+		}
+		if err := dial("tcp", address, perAttempt); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		if time.Now().After(deadline) {
+			if lastErr == nil {
+				lastErr = errors.New("connection timed out")
+			}
+			return lastErr
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
 }
 
 // wireGuardInterfaceName derives the WireGuard interface (and config) name
@@ -669,6 +1066,10 @@ func (r *Runner) wireGuardInterfaceName(id int64) string {
 }
 
 func waitForWireGuardHandshake(interfaceName, peerAddress string, timeout time.Duration) error {
+	return waitForRecentWireGuardHandshake(interfaceName, peerAddress, timeout, 0)
+}
+
+func waitForRecentWireGuardHandshake(interfaceName, peerAddress string, timeout, maxAge time.Duration) error {
 	peerIP, err := wireGuardPeerIP(peerAddress)
 	if err != nil {
 		return err
@@ -678,6 +1079,7 @@ func waitForWireGuardHandshake(interfaceName, peerAddress string, timeout time.D
 		triggerWireGuardPeer(peerIP)
 		output, showErr := commandOutput(2*time.Second, "wg", "show", interfaceName, "latest-handshakes")
 		if showErr == nil {
+			nowUnix := time.Now().Unix()
 			for _, line := range strings.Split(output, "\n") {
 				fields := strings.Fields(line)
 				if len(fields) < 2 {
@@ -685,7 +1087,9 @@ func waitForWireGuardHandshake(interfaceName, peerAddress string, timeout time.D
 				}
 				stamp, parseErr := strconv.ParseInt(fields[len(fields)-1], 10, 64)
 				if parseErr == nil && stamp > 0 {
-					return nil
+					if maxAge <= 0 || nowUnix-stamp <= int64(maxAge/time.Second) {
+						return nil
+					}
 				}
 			}
 		}

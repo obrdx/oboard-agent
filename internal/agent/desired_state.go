@@ -24,6 +24,7 @@ func portForwardDesiredStateID(plan model.PortForwardPlan) (string, error) {
 
 func tunnelDesiredStateID(plan model.TunnelPlan) (string, error) {
 	plan.Version = 0
+	plan.VerifyTargets = nil
 	return desiredStateID(plan)
 }
 

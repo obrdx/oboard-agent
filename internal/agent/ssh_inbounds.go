@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -906,6 +907,30 @@ func (r *Runner) restoreSSHInboundPlanFile(path string, plan []byte) error {
 		return err
 	}
 	return nil
+}
+
+func (r *Runner) stopActiveSSHInboundsForRollback() {
+	r.sshInboundLifecycleMu.Lock()
+	defer r.sshInboundLifecycleMu.Unlock()
+	old := r.swapSSHInboundManager(nil)
+	if old != nil {
+		old.close()
+	}
+	r.sshInboundDesiredState = ""
+}
+
+func (r *Runner) restoreSSHInboundsSnapshot(previous []byte, hadPrevious bool) error {
+	r.sshInboundLifecycleMu.Lock()
+	defer r.sshInboundLifecycleMu.Unlock()
+	current := r.statePath(sshInboundsCurrent)
+	if !hadPrevious || len(bytes.TrimSpace(previous)) == 0 {
+		fileErr := r.restoreSSHInboundPlanFile(current, nil)
+		runtimeErr := r.restoreSSHInboundPlanLocked(nil)
+		return errors.Join(fileErr, runtimeErr)
+	}
+	fileErr := r.restoreSSHInboundPlanFile(current, previous)
+	runtimeErr := r.restoreSSHInboundPlanLocked(previous)
+	return errors.Join(fileErr, runtimeErr)
 }
 
 func (r *Runner) swapSSHInboundManager(next *sshInboundManager) *sshInboundManager {

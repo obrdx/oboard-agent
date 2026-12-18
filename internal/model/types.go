@@ -273,9 +273,18 @@ type Tunnel struct {
 	UpdatedAt      time.Time  `json:"updated_at"`
 }
 
+type TunnelVerifyTarget struct {
+	TunnelID int64  `json:"tunnel_id"`
+	Address  string `json:"address"`
+	Port     int    `json:"port"`
+	Network  string `json:"network,omitempty"`
+	Protocol string `json:"protocol,omitempty"`
+}
+
 type TunnelPlan struct {
-	Version int64    `json:"version"`
-	Tunnels []Tunnel `json:"tunnels"`
+	Version       int64                `json:"version"`
+	Tunnels       []Tunnel             `json:"tunnels"`
+	VerifyTargets []TunnelVerifyTarget `json:"verify_targets,omitempty"`
 }
 
 type PortForwardProbeResult struct {
@@ -418,6 +427,11 @@ const AgentCapabilityStealthActive = "stealth_active_v1"
 const AgentCapabilityTrafficPolicy = "traffic_policy_v1"
 
 const AgentCapabilityPortForwardTraffic = "port_forward_traffic_v1"
+
+const (
+	AgentCapabilityTunnelPreflight = "tunnel_preflight_v1"
+	AgentCapabilityTunnelWireGuard = "tunnel_wireguard_v1"
+)
 
 // AgentCapabilityAuthorizationControl is advertised by Agents that verify and
 // apply signed authorization envelopes outside the task slot and confirm them

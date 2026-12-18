@@ -2,8 +2,10 @@ package agent
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -403,5 +405,537 @@ func TestManagedSSHServerConfigOmitsDirectivesOnLegacySSHD(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, managedSSHProcessName+"-session")); !os.IsNotExist(err) {
 		t.Fatalf("no session symlink must be left behind: %v", err)
+	}
+}
+
+func installFakeWireGuardTools(t *testing.T, logPath string) string {
+	t.Helper()
+	binDir := t.TempDir()
+	writeScript := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeScript("wg", "#!/bin/sh\nprintf 'peer-key\\t1784224082\\n'\n")
+	writeScript("wg-quick", fmt.Sprintf("#!/bin/sh\nprintf 'wg-quick %%s %%s\\n' \"$1\" \"$2\" >> %q\nexit 0\n", logPath))
+	writeScript("ip", "#!/bin/sh\nexit 0\n")
+	t.Setenv("PATH", binDir)
+	return binDir
+}
+
+func sampleWireGuardSenderTunnel(mtu int) model.Tunnel {
+	cfg := map[string]any{
+		"private_key":          "src-priv-key",
+		"peer_public_key":      "dst-pub-key",
+		"allowed_ips":          []string{"172.18.23.250/32"},
+		"persistent_keepalive": 25,
+	}
+	if mtu > 0 {
+		cfg["mtu"] = mtu
+	}
+	b, _ := json.Marshal(cfg)
+	return model.Tunnel{
+		ID:             10,
+		Name:           "sh-to-tyo",
+		SourceServerID: 1,
+		TargetServerID: 2,
+		Type:           model.TunnelTypeWireGuard,
+		LocalAddress:   "172.18.23.249/30",
+		PeerAddress:    "172.18.23.250/32",
+		TargetEndpoint: "203.0.113.20",
+		TargetPort:     51820,
+		ConfigJSON:     string(b),
+		Enabled:        true,
+	}
+}
+
+func sampleWireGuardReceiverTunnel(mtu int) model.Tunnel {
+	cfg := map[string]any{
+		"private_key":          "dst-priv-key",
+		"peer_public_key":      "src-pub-key",
+		"allowed_ips":          []string{"172.18.23.249/32"},
+		"persistent_keepalive": 25,
+	}
+	if mtu > 0 {
+		cfg["mtu"] = mtu
+	}
+	b, _ := json.Marshal(cfg)
+	return model.Tunnel{
+		ID:             10,
+		Name:           "sh-to-tyo",
+		SourceServerID: 2,
+		TargetServerID: 1,
+		Type:           model.TunnelTypeWireGuard,
+		LocalAddress:   "172.18.23.250/30",
+		PeerAddress:    "172.18.23.249/32",
+		ListenPort:     51820,
+		ConfigJSON:     string(b),
+		Enabled:        true,
+	}
+}
+
+func TestRenderWireGuardTunnelConfigAlwaysWritesExplicitMTU(t *testing.T) {
+	// Receiver without Endpoint or explicit MTU (the NB TYO Jumbo-NIC case)
+	// must still persist MTU = 1420 inside [Interface].
+	receiverText, receiverMTU, err := renderWireGuardTunnelConfig(sampleWireGuardReceiverTunnel(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if receiverMTU != 1420 {
+		t.Fatalf("receiver default MTU = %d, want 1420", receiverMTU)
+	}
+	if !strings.Contains(receiverText, "[Interface]\nPrivateKey = dst-priv-key\nAddress = 172.18.23.250/30\nListenPort = 51820\nMTU = 1420\n") {
+		t.Fatalf("receiver config missing explicit MTU = 1420:\n%s", receiverText)
+	}
+	if strings.Contains(receiverText, "Endpoint =") {
+		t.Fatalf("passive receiver must not invent Endpoint:\n%s", receiverText)
+	}
+
+	// Explicit custom MTU propagates verbatim into [Interface].
+	senderText, senderMTU, err := renderWireGuardTunnelConfig(sampleWireGuardSenderTunnel(1380))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if senderMTU != 1380 || !strings.Contains(senderText, "MTU = 1380\n") {
+		t.Fatalf("sender config MTU = %d:\n%s", senderMTU, senderText)
+	}
+}
+
+func TestTunnelDesiredStateIDIncludesMTUAndIgnoresVerifyTargets(t *testing.T) {
+	plan1420 := model.TunnelPlan{Version: 1, Tunnels: []model.Tunnel{sampleWireGuardSenderTunnel(1420)}}
+	plan1380 := model.TunnelPlan{Version: 1, Tunnels: []model.Tunnel{sampleWireGuardSenderTunnel(1380)}}
+	planWithTargets := model.TunnelPlan{
+		Version:       2,
+		Tunnels:       []model.Tunnel{sampleWireGuardSenderTunnel(1420)},
+		VerifyTargets: []model.TunnelVerifyTarget{{TunnelID: 10, Address: "172.18.23.250", Port: 41234, Network: "tcp"}},
+	}
+	id1420, err := tunnelDesiredStateID(plan1420)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id1380, err := tunnelDesiredStateID(plan1380)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idTargets, err := tunnelDesiredStateID(planWithTargets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id1420 == id1380 {
+		t.Fatal("changing WireGuard MTU must change tunnel desired state ID")
+	}
+	if id1420 != idTargets {
+		t.Fatal("verify_targets or version change must not rebuild an unchanged tunnel")
+	}
+}
+
+func TestPreflightTunnelsWireGuardMissingBinariesNeverRunsAptGet(t *testing.T) {
+	binDir := t.TempDir()
+	aptMarker := filepath.Join(t.TempDir(), "apt-called")
+	if err := os.WriteFile(filepath.Join(binDir, "apt-get"), []byte("#!/bin/sh\ntouch "+aptMarker+"\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+	runner := New(Config{StateDir: t.TempDir()})
+	runner.wireGuardKernelCheck = func() (string, error) { return "test", nil }
+	_, err := runner.preflightTunnels([]model.Tunnel{sampleWireGuardSenderTunnel(1420)})
+	if err == nil {
+		t.Fatal("expected preflight error when wg/wg-quick are missing")
+	}
+	if !strings.Contains(err.Error(), "wg") || !strings.Contains(err.Error(), "wg-quick") || !strings.Contains(err.Error(), "手动") {
+		t.Fatalf("preflight error must name missing commands and manual install guidance: %v", err)
+	}
+	if _, statErr := os.Stat(aptMarker); !os.IsNotExist(statErr) {
+		t.Fatal("Agent invoked apt-get instead of failing fast in preflight")
+	}
+}
+
+func TestPreflightTunnelsWireGuardMissingKernelSupportFailsClearly(t *testing.T) {
+	installFakeWireGuardTools(t, filepath.Join(t.TempDir(), "wg.log"))
+	runner := New(Config{StateDir: t.TempDir()})
+	runner.wireGuardKernelCheck = func() (string, error) {
+		return "", errors.New("RTNETLINK answers: Operation not supported")
+	}
+	summary, err := runner.preflightTunnels([]model.Tunnel{sampleWireGuardSenderTunnel(1420)})
+	if err == nil || !strings.Contains(err.Error(), "Operation not supported") {
+		t.Fatalf("expected kernel support error, got %v", err)
+	}
+	if supported, _ := summary["wireguard_kernel"].(bool); supported {
+		t.Fatalf("summary reported wireguard_kernel=true: %#v", summary)
+	}
+}
+
+func TestWireGuardTunnelsCurrentDetectsRuntimeMTUDrift(t *testing.T) {
+	stateDir := t.TempDir()
+	installFakeWireGuardTools(t, filepath.Join(t.TempDir(), "wg.log"))
+	runner := New(Config{StateDir: stateDir})
+	runner.wireGuardKernelCheck = func() (string, error) { return "test", nil }
+	tunnel := sampleWireGuardReceiverTunnel(1420)
+	dir := runner.stateDirPath(tunnelsDir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rendered, _, err := renderWireGuardTunnelConfig(tunnel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runner.writeTunnelArtifact(dir, "obw10.conf", []byte(rendered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Drifted runtime MTU (8920 instead of 1420) must be detected as not current.
+	runner.wireGuardInterfaceCheck = func(iface string, expectedMTU int) (int, error) {
+		return 8920, fmt.Errorf("mtu mismatch %d != %d", 8920, expectedMTU)
+	}
+	if runner.wireGuardTunnelsCurrent([]model.Tunnel{tunnel}) {
+		t.Fatal("expected drifted runtime MTU to trigger tunnel reconciliation")
+	}
+	runner.wireGuardInterfaceCheck = func(iface string, expectedMTU int) (int, error) {
+		return expectedMTU, nil
+	}
+	if !runner.wireGuardTunnelsCurrent([]model.Tunnel{tunnel}) {
+		t.Fatal("matching config and runtime MTU should be reported current")
+	}
+}
+
+func TestDeploymentWireGuardPreflightFailureLeavesOldCoreConfigUntouched(t *testing.T) {
+	stateDir := t.TempDir()
+	oldConfig := `{"log":{"level":"warn"},"outbounds":[{"type":"direct","tag":"direct"}]}`
+	newConfig := `{"log":{"level":"info"},"outbounds":[{"type":"oproto","tag":"path-1","server":"172.18.23.250","server_port":41234}]}`
+	if err := os.WriteFile(filepath.Join(stateDir, singBoxConfigFile), []byte(oldConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	restarts := 0
+	runner := New(Config{StateDir: stateDir, TimeSyncCommand: "none", ReloadCommand: "none", RestartCommand: "none"})
+	runner.wireGuardKernelCheck = func() (string, error) { return "test", nil }
+	runner.coreRestartCommand = func() error { restarts++; return nil }
+
+	status, raw := runner.executeDeploymentTask(model.DeploymentTaskPayload{
+		Version:       101,
+		Config:        model.ApplyCoreConfigTaskPayload{Config: newConfig},
+		ConfigChanged: true,
+		Tunnels:       model.TunnelPlan{Version: 101, Tunnels: []model.Tunnel{sampleWireGuardSenderTunnel(1420)}},
+	})
+	if status != "failed" {
+		t.Fatalf("status = %q, want failed: %s", status, raw)
+	}
+	if restarts != 0 {
+		t.Fatalf("core restarted %d times after preflight failure", restarts)
+	}
+	gotConfig, err := os.ReadFile(filepath.Join(stateDir, singBoxConfigFile))
+	if err != nil || string(gotConfig) != oldConfig {
+		t.Fatalf("sing-box.json was mutated on preflight failure: %s (err=%v)", gotConfig, err)
+	}
+	var resp struct {
+		Error string                 `json:"error"`
+		Steps []deploymentStepResult `json:"steps"`
+	}
+	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Steps) != 1 || resp.Steps[0].Key != "tunnel_preflight" || resp.Steps[0].Status != "failed" {
+		t.Fatalf("unexpected steps after preflight failure: %#v", resp.Steps)
+	}
+	if !strings.Contains(resp.Error, "wg") || !strings.Contains(resp.Error, "手动") {
+		t.Fatalf("top-level error missing manual install guidance: %q", resp.Error)
+	}
+}
+
+func TestDeploymentWireGuardVerifiesHandshakeRouteAndPeerPortBeforeSwitchingCore(t *testing.T) {
+	stateDir := t.TempDir()
+	wgLog := filepath.Join(t.TempDir(), "wg.log")
+	installFakeWireGuardTools(t, wgLog)
+
+	oldConfig := `{"log":{"level":"warn"}}`
+	newConfig := `{"log":{"level":"info"}}`
+	if err := os.WriteFile(filepath.Join(stateDir, singBoxConfigFile), []byte(oldConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var events []string
+	runner := New(Config{StateDir: stateDir, TimeSyncCommand: "none", ReloadCommand: "none", RestartCommand: "none"})
+	runner.tunnelVerifyTimeout = 2 * time.Second
+	runner.wireGuardKernelCheck = func() (string, error) {
+		events = append(events, "preflight_kernel")
+		return "test", nil
+	}
+	runner.wireGuardInterfaceCheck = func(iface string, expectedMTU int) (int, error) {
+		events = append(events, fmt.Sprintf("iface:%s:%d", iface, expectedMTU))
+		return expectedMTU, nil
+	}
+	runner.wireGuardRouteCheck = func(iface string, peer netip.Addr) (string, error) {
+		events = append(events, fmt.Sprintf("route:%s->%s", peer.String(), iface))
+		return iface, nil
+	}
+	runner.wireGuardHandshakeWait = func(iface, peerAddress string, timeout time.Duration, freshOnly bool) error {
+		events = append(events, "handshake:"+iface)
+		return nil
+	}
+	runner.tunnelVerifyPortDial = func(network, address string, timeout time.Duration) error {
+		events = append(events, "peer_port:"+address)
+		return nil
+	}
+	runner.coreRestartCommand = func() error {
+		events = append(events, "core_switch")
+		return nil
+	}
+
+	status, raw := runner.executeDeploymentTask(model.DeploymentTaskPayload{
+		Version:       102,
+		Config:        model.ApplyCoreConfigTaskPayload{Config: newConfig},
+		ConfigChanged: true,
+		Tunnels: model.TunnelPlan{
+			Version:       102,
+			Tunnels:       []model.Tunnel{sampleWireGuardSenderTunnel(1420)},
+			VerifyTargets: []model.TunnelVerifyTarget{{TunnelID: 10, Address: "172.18.23.250", Port: 41234, Network: "tcp", Protocol: "oproto"}},
+		},
+	})
+	if status != "succeeded" {
+		t.Fatalf("status = %q, want succeeded: %s", status, raw)
+	}
+	confBytes, err := os.ReadFile(filepath.Join(stateDir, tunnelsDir, "obw10.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(confBytes), "MTU = 1420\n") {
+		t.Fatalf("obw10.conf missing persistent MTU = 1420:\n%s", confBytes)
+	}
+	indexOf := func(want string) int {
+		for idx, item := range events {
+			if item == want {
+				return idx
+			}
+		}
+		return -1
+	}
+	for _, required := range []string{"preflight_kernel", "iface:obw10:1420", "route:172.18.23.250->obw10", "handshake:obw10", "peer_port:172.18.23.250:41234", "core_switch"} {
+		if indexOf(required) < 0 {
+			t.Fatalf("missing event %q in sequence %v", required, events)
+		}
+	}
+	if !(indexOf("preflight_kernel") < indexOf("iface:obw10:1420") &&
+		indexOf("iface:obw10:1420") < indexOf("route:172.18.23.250->obw10") &&
+		indexOf("route:172.18.23.250->obw10") < indexOf("handshake:obw10") &&
+		indexOf("handshake:obw10") < indexOf("peer_port:172.18.23.250:41234") &&
+		indexOf("peer_port:172.18.23.250:41234") < indexOf("core_switch")) {
+		t.Fatalf("wrong execution order (must verify handshake, route, peer port BEFORE switching core): %v", events)
+	}
+}
+
+func TestDeploymentWireGuardVerifyFailureKeepsOldConfigAndRollsBackTunnel(t *testing.T) {
+	cases := []struct {
+		name      string
+		routeErr  error
+		portErr   error
+		wantError string
+	}{
+		{name: "wrong_route_default_gateway", routeErr: errors.New("经由 eth0 而非 WireGuard 接口 obw10"), wantError: "eth0"},
+		{name: "peer_service_unreachable", portErr: errors.New("connection refused"), wantError: "172.18.23.250:41234"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			wgLog := filepath.Join(t.TempDir(), "wg.log")
+			installFakeWireGuardTools(t, wgLog)
+			oldConfig := `{"log":{"level":"warn"},"outbounds":[{"type":"direct","tag":"direct"}]}`
+			newConfig := `{"log":{"level":"info"},"outbounds":[{"type":"oproto","tag":"path-1","server":"172.18.23.250","server_port":41234}]}`
+			if err := os.WriteFile(filepath.Join(stateDir, singBoxConfigFile), []byte(oldConfig), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			coreSwitched := false
+			runner := New(Config{StateDir: stateDir, TimeSyncCommand: "none", ReloadCommand: "none", RestartCommand: "none"})
+			runner.tunnelVerifyTimeout = 300 * time.Millisecond
+			runner.wireGuardKernelCheck = func() (string, error) { return "test", nil }
+			runner.wireGuardInterfaceCheck = func(iface string, expectedMTU int) (int, error) { return expectedMTU, nil }
+			runner.wireGuardRouteCheck = func(iface string, peer netip.Addr) (string, error) {
+				if tc.routeErr != nil {
+					return "eth0", tc.routeErr
+				}
+				return iface, nil
+			}
+			runner.wireGuardHandshakeWait = func(iface, peerAddress string, timeout time.Duration, freshOnly bool) error { return nil }
+			runner.tunnelVerifyPortDial = func(network, address string, timeout time.Duration) error { return tc.portErr }
+			runner.coreRestartCommand = func() error { coreSwitched = true; return nil }
+
+			status, raw := runner.executeDeploymentTask(model.DeploymentTaskPayload{
+				Version:       103,
+				Config:        model.ApplyCoreConfigTaskPayload{Config: newConfig},
+				ConfigChanged: true,
+				Tunnels: model.TunnelPlan{
+					Version:       103,
+					Tunnels:       []model.Tunnel{sampleWireGuardSenderTunnel(1420)},
+					VerifyTargets: []model.TunnelVerifyTarget{{TunnelID: 10, Address: "172.18.23.250", Port: 41234, Network: "tcp"}},
+				},
+			})
+			if status != "failed" {
+				t.Fatalf("status = %q, want failed: %s", status, raw)
+			}
+			if coreSwitched {
+				t.Fatal("core config switched despite failed tunnel verification")
+			}
+			gotConfig, err := os.ReadFile(filepath.Join(stateDir, singBoxConfigFile))
+			if err != nil || string(gotConfig) != oldConfig {
+				t.Fatalf("sing-box.json was altered on tunnel verify failure: %s (err=%v)", gotConfig, err)
+			}
+			// Rolled-back tunnel config and state must be cleaned up.
+			if _, statErr := os.Stat(filepath.Join(stateDir, tunnelsDir, "obw10.conf")); !os.IsNotExist(statErr) {
+				t.Fatalf("failed tunnel obw10.conf was not removed on rollback: %v", statErr)
+			}
+			if _, statErr := os.Stat(filepath.Join(stateDir, tunnelsCurrent)); !os.IsNotExist(statErr) {
+				t.Fatalf("failed tunnels.json was not removed on rollback: %v", statErr)
+			}
+			var resp struct {
+				Error      string `json:"error"`
+				RolledBack bool   `json:"rolled_back"`
+			}
+			if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+				t.Fatal(err)
+			}
+			if !resp.RolledBack || !strings.Contains(resp.Error, tc.wantError) {
+				t.Fatalf("response = %+v, want rolled_back=true and error containing %q", resp, tc.wantError)
+			}
+		})
+	}
+}
+
+func TestDeploymentPostSwitchFailureRollsBackCoreConfigAndTunnels(t *testing.T) {
+	stateDir := t.TempDir()
+	wgLog := filepath.Join(t.TempDir(), "wg.log")
+	installFakeWireGuardTools(t, wgLog)
+
+	oldConfig := `{"log":{"level":"warn"}}`
+	newConfig := `{"log":{"level":"info"}}`
+	if err := os.WriteFile(filepath.Join(stateDir, singBoxConfigFile), []byte(oldConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restarts := 0
+	runner := New(Config{StateDir: stateDir, TimeSyncCommand: "none", ReloadCommand: "none", RestartCommand: "none"})
+	runner.tunnelVerifyTimeout = time.Second
+	runner.wireGuardKernelCheck = func() (string, error) { return "test", nil }
+	runner.wireGuardInterfaceCheck = func(iface string, expectedMTU int) (int, error) { return expectedMTU, nil }
+	runner.wireGuardRouteCheck = func(iface string, peer netip.Addr) (string, error) { return iface, nil }
+	runner.wireGuardHandshakeWait = func(iface, peerAddress string, timeout time.Duration, freshOnly bool) error { return nil }
+	runner.tunnelVerifyPortDial = func(network, address string, timeout time.Duration) error { return nil }
+	runner.coreRestartCommand = func() error { restarts++; return nil }
+
+	status, raw := runner.executeDeploymentTask(model.DeploymentTaskPayload{
+		Version:       104,
+		Config:        model.ApplyCoreConfigTaskPayload{Config: newConfig},
+		ConfigChanged: true,
+		Tunnels: model.TunnelPlan{
+			Version:       104,
+			Tunnels:       []model.Tunnel{sampleWireGuardSenderTunnel(1420)},
+			VerifyTargets: []model.TunnelVerifyTarget{{TunnelID: 10, Address: "172.18.23.250", Port: 41234, Network: "tcp"}},
+		},
+		PortForwards: model.PortForwardPlan{
+			Version: 104,
+			Rules:   []model.PortForward{{ID: 1, Name: "bad", Backend: model.ForwardBackend("unsupported"), Enabled: true}},
+		},
+	})
+	if status != "failed" {
+		t.Fatalf("status = %q, want failed: %s", status, raw)
+	}
+	// Core restarted once for newConfig and once to restore oldConfig.
+	if restarts != 2 {
+		t.Fatalf("core restarts = %d, want 2 (apply + rollback)", restarts)
+	}
+	gotConfig, err := os.ReadFile(filepath.Join(stateDir, singBoxConfigFile))
+	if err != nil || string(gotConfig) != oldConfig {
+		t.Fatalf("sing-box.json was not rolled back to oldConfig: got=%s err=%v", gotConfig, err)
+	}
+	if _, statErr := os.Stat(filepath.Join(stateDir, tunnelsDir, "obw10.conf")); !os.IsNotExist(statErr) {
+		t.Fatalf("obw10.conf was not removed during rollback: %v", statErr)
+	}
+	var resp struct {
+		RolledBack bool                   `json:"rolled_back"`
+		Steps      []deploymentStepResult `json:"steps"`
+	}
+	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.RolledBack {
+		t.Fatalf("expected rolled_back=true: %s", raw)
+	}
+	foundRollback := false
+	for _, step := range resp.Steps {
+		if step.Key == "rollback" && step.Status == "succeeded" {
+			foundRollback = true
+		}
+	}
+	if !foundRollback {
+		t.Fatalf("rollback step missing from result: %#v", resp.Steps)
+	}
+}
+
+func TestDeploymentRollbackFailureReportsRollbackFailedStatus(t *testing.T) {
+	stateDir := t.TempDir()
+	oldConfig := `{"log":{"level":"warn"}}`
+	newConfig := `{"log":{"level":"info"}}`
+	if err := os.WriteFile(filepath.Join(stateDir, singBoxConfigFile), []byte(oldConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restarts := 0
+	runner := New(Config{StateDir: stateDir, TimeSyncCommand: "none", ReloadCommand: "none", RestartCommand: "none"})
+	runner.coreRestartCommand = func() error {
+		restarts++
+		if restarts == 2 {
+			return errors.New("systemd failed to restart previous core")
+		}
+		return nil
+	}
+
+	status, raw := runner.executeDeploymentTask(model.DeploymentTaskPayload{
+		Version:       105,
+		Config:        model.ApplyCoreConfigTaskPayload{Config: newConfig},
+		ConfigChanged: true,
+		PortForwards: model.PortForwardPlan{
+			Version: 105,
+			Rules:   []model.PortForward{{ID: 1, Name: "bad", Backend: model.ForwardBackend("unsupported"), Enabled: true}},
+		},
+	})
+	if status != "rollback_failed" {
+		t.Fatalf("status = %q, want rollback_failed: %s", status, raw)
+	}
+	if !strings.Contains(raw, "rollback_error") || !strings.Contains(raw, "systemd failed to restart previous core") {
+		t.Fatalf("rollback_failed payload missing rollback_error details: %s", raw)
+	}
+}
+
+func TestDeploymentPassiveWireGuardReceiverVerifiesInterfaceMTUAndRouteWithoutDeadlock(t *testing.T) {
+	stateDir := t.TempDir()
+	wgLog := filepath.Join(t.TempDir(), "wg.log")
+	installFakeWireGuardTools(t, wgLog)
+
+	handshakeCalled := false
+	runner := New(Config{StateDir: stateDir, TimeSyncCommand: "none", ReloadCommand: "none", RestartCommand: "none"})
+	runner.wireGuardKernelCheck = func() (string, error) { return "test", nil }
+	runner.wireGuardInterfaceCheck = func(iface string, expectedMTU int) (int, error) {
+		if expectedMTU != 1420 {
+			return 0, fmt.Errorf("unexpected expectedMTU=%d", expectedMTU)
+		}
+		return 1420, nil
+	}
+	runner.wireGuardRouteCheck = func(iface string, peer netip.Addr) (string, error) { return iface, nil }
+	runner.wireGuardHandshakeWait = func(iface, peerAddress string, timeout time.Duration, freshOnly bool) error {
+		handshakeCalled = true
+		return errors.New("receiver must not block waiting for peer handshake before opening listener")
+	}
+
+	status, raw := runner.executeDeploymentTask(model.DeploymentTaskPayload{
+		Version:       106,
+		Config:        model.ApplyCoreConfigTaskPayload{Config: `{"log":{"level":"warn"}}`},
+		ConfigChanged: true,
+		Tunnels:       model.TunnelPlan{Version: 106, Tunnels: []model.Tunnel{sampleWireGuardReceiverTunnel(0)}},
+	})
+	if status != "succeeded" {
+		t.Fatalf("passive receiver deployment failed: status=%q raw=%s", status, raw)
+	}
+	if handshakeCalled {
+		t.Fatal("passive receiver waited for handshake instead of opening listener")
+	}
+	confBytes, err := os.ReadFile(filepath.Join(stateDir, tunnelsDir, "obw10.conf"))
+	if err != nil || !strings.Contains(string(confBytes), "MTU = 1420\n") {
+		t.Fatalf("receiver obw10.conf missing MTU = 1420: %s (err=%v)", confBytes, err)
 	}
 }

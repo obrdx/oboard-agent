@@ -151,12 +151,26 @@ func ValidateTunnelConfig(tunnel model.Tunnel) error {
 	}
 }
 
+const (
+	DefaultWireGuardTunnelMTU = 1420
+	MinWireGuardTunnelMTU     = 1280
+	MaxWireGuardTunnelMTU     = 9000
+)
+
+func EffectiveWireGuardTunnelMTU(mtu int) int {
+	if mtu > 0 {
+		return mtu
+	}
+	return DefaultWireGuardTunnelMTU
+}
+
 func validateWireGuardTunnelConfig(tunnel model.Tunnel) error {
 	var config struct {
 		PrivateKey          string   `json:"private_key"`
 		PeerPublicKey       string   `json:"peer_public_key"`
 		AllowedIPs          []string `json:"allowed_ips"`
 		PersistentKeepalive int      `json:"persistent_keepalive"`
+		MTU                 int      `json:"mtu,omitempty"`
 	}
 	if err := strictJSON(tunnel.ConfigJSON, &config); err != nil {
 		return fmt.Errorf("wireguard config_json: %w", err)
@@ -166,6 +180,9 @@ func validateWireGuardTunnelConfig(tunnel model.Tunnel) error {
 	}
 	if config.PersistentKeepalive < 0 || config.PersistentKeepalive > 65535 {
 		return errors.New("wireguard persistent_keepalive must be between 0 and 65535")
+	}
+	if config.MTU != 0 && (config.MTU < MinWireGuardTunnelMTU || config.MTU > MaxWireGuardTunnelMTU) {
+		return fmt.Errorf("wireguard mtu must be between %d and %d", MinWireGuardTunnelMTU, MaxWireGuardTunnelMTU)
 	}
 	if tunnel.LocalAddress != "" {
 		if err := validateIPPrefixList([]string{tunnel.LocalAddress}); err != nil {
