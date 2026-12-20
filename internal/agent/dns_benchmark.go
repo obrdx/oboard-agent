@@ -60,7 +60,7 @@ func (r *Runner) runDNSBenchmarkTask(ctx context.Context, plan model.DNSBenchmar
 	}
 
 	key := dnsBenchmarkPlanKey(plan)
-	if plan.Mode != model.DNSAutoTestPeriodic {
+	if plan.Mode != model.DNSAutoTestPeriodic && plan.Mode != model.DNSAutoTestAlways {
 		state.Policy = nil
 	}
 	if fromTask && plan.Mode == model.DNSAutoTestFirstApply {
@@ -73,9 +73,17 @@ func (r *Runner) runDNSBenchmarkTask(ctx context.Context, plan model.DNSBenchmar
 	}
 	if plan.Mode == model.DNSAutoTestPeriodic {
 		if plan.IntervalSeconds < 300 {
-			plan.IntervalSeconds = 3600
+			plan.IntervalSeconds = model.DefaultDNSTestIntervalSeconds
 		}
 		state.Policy = &plan
+		if fromTask {
+			if last, ok := state.LastRun[key]; ok && time.Since(last) < time.Duration(plan.IntervalSeconds)*time.Second {
+				if err := r.saveDNSBenchmarkState(state); err != nil {
+					return map[string]any{"server_id": plan.ServerID}, err
+				}
+				return map[string]any{"skipped": true, "reason": "periodic dns test already completed within interval", "server_id": plan.ServerID}, nil
+			}
+		}
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
@@ -165,7 +173,7 @@ func (r *Runner) maybeRunPeriodicDNSBenchmark(ctx context.Context) error {
 	}
 	interval := time.Duration(state.Policy.IntervalSeconds) * time.Second
 	if interval < 5*time.Minute {
-		interval = time.Hour
+		interval = time.Duration(model.DefaultDNSTestIntervalSeconds) * time.Second
 	}
 	last := state.LastRun[dnsBenchmarkPlanKey(*state.Policy)]
 	if !last.IsZero() && time.Since(last) < interval {

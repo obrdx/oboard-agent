@@ -89,6 +89,65 @@ func TestDNSBenchmarkNeverClearsPeriodicState(t *testing.T) {
 	}
 }
 
+func TestDNSBenchmarkPeriodicTaskSkipsWithin24hIntervalAndPersistsDefaultInterval(t *testing.T) {
+	runner := New(Config{StateDir: t.TempDir(), ResourceProfile: "large"})
+	periodic := testDNSBenchmarkPlan()
+	periodic.Mode = model.DNSAutoTestPeriodic
+	periodic.IntervalSeconds = 0
+	state := dnsBenchmarkLocalState{
+		LastRun: map[string]time.Time{dnsBenchmarkPlanKey(periodic): time.Now().UTC().Add(-2 * time.Hour)},
+	}
+	if err := runner.saveDNSBenchmarkState(state); err != nil {
+		t.Fatal(err)
+	}
+	result, err := runner.runDNSBenchmarkTask(context.Background(), periodic, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result["skipped"] != true {
+		t.Fatalf("expected periodic deployment task within 24h interval to skip, got %#v", result)
+	}
+	stored, err := runner.loadDNSBenchmarkState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Policy == nil || stored.Policy.IntervalSeconds != model.DefaultDNSTestIntervalSeconds {
+		t.Fatalf("stored periodic policy = %#v, want interval %d", stored.Policy, model.DefaultDNSTestIntervalSeconds)
+	}
+}
+
+func TestDNSBenchmarkAlwaysPreservesPeriodicPolicy(t *testing.T) {
+	address, closeServer := startDNSBenchmarkTestServer(t, "udp")
+	defer closeServer()
+	host, portText, err := net.SplitHostPort(address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, _ := net.LookupPort("udp", portText)
+	runner := New(Config{StateDir: t.TempDir(), ResourceProfile: "large"})
+	periodic := model.DNSBenchmarkPlan{
+		Version: 1, ServerID: 7, PolicyRevision: 3, BootstrapListID: 9, BootstrapListRevision: 1,
+		Mode: model.DNSAutoTestPeriodic, IntervalSeconds: model.DefaultDNSTestIntervalSeconds,
+		BootstrapCandidates: []model.DNSCandidate{{Tag: "local-udp", Transport: model.DNSTransportUDP, Server: host, Port: port}},
+	}
+	if err := runner.saveDNSBenchmarkState(dnsBenchmarkLocalState{
+		LastRun: map[string]time.Time{},
+		Policy:  &periodic,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	manual := periodic
+	manual.Mode = model.DNSAutoTestAlways
+	_, _ = runner.runDNSBenchmarkTask(context.Background(), manual, true)
+	stored, err := runner.loadDNSBenchmarkState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Policy == nil || stored.Policy.Mode != model.DNSAutoTestPeriodic || stored.Policy.IntervalSeconds != model.DefaultDNSTestIntervalSeconds {
+		t.Fatalf("manual dns benchmark cleared periodic policy: %#v", stored.Policy)
+	}
+}
+
 func startDNSBenchmarkTestServer(t *testing.T, network string) (string, func()) {
 	t.Helper()
 	if network == "udp" {
