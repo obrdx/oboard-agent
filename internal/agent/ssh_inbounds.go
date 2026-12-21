@@ -1515,6 +1515,7 @@ func (m *managedSSHInbound) handleDirectTCPIP(connection *ssh.ServerConn, newCha
 	routeKind := connection.Permissions.Extensions["oboard_route_kind"]
 	routeInboundTag := connection.Permissions.Extensions["oboard_route_inbound"]
 	routeAuthUser := connection.Permissions.Extensions["oboard_route_user"]
+	sourceIP := sourceIPFromNetAddr(connection.RemoteAddr())
 	counter := m.counterFor(userID)
 	if counter == nil || !counter.allowNewConnection() {
 		_ = newChannel.Reject(ssh.Prohibited, "user traffic quota is exhausted")
@@ -1536,9 +1537,9 @@ func (m *managedSSHInbound) handleDirectTCPIP(connection *ssh.ServerConn, newCha
 		}
 		go ssh.DiscardRequests(requests)
 		dial := func(ctx context.Context, destination netip.AddrPort) (badVPNPacketConn, error) {
-			return m.routeDial(ctx, "udp", routeInboundTag, routeAuthUser, destination.String(), []netip.Addr{destination.Addr()})
+			return m.routeDial(ctx, "udp", routeInboundTag, routeAuthUser, destination.String(), []netip.Addr{destination.Addr()}, sourceIP)
 		}
-		go serveBadVPNUDPGateway(channel, counter, m.audit, userID, m.plan.InboundID, pathID, deviceIDHash, credentialEpoch, "kernel-route", sourceIPFromNetAddr(connection.RemoteAddr()), dial)
+		go serveBadVPNUDPGateway(channel, counter, m.audit, userID, m.plan.InboundID, pathID, deviceIDHash, credentialEpoch, "kernel-route", sourceIP, dial)
 		return
 	}
 	addresses, err := resolvePermittedSSHDestination(context.Background(), payload.DestAddr, payload.DestPort)
@@ -1549,7 +1550,7 @@ func (m *managedSSHInbound) handleDirectTCPIP(connection *ssh.ServerConn, newCha
 	var target net.Conn
 	if routeKind == "kernel" && m.routeDial != nil {
 		destination := net.JoinHostPort(strings.TrimSpace(payload.DestAddr), strconv.FormatUint(uint64(payload.DestPort), 10))
-		target, err = m.routeDial(context.Background(), "tcp", routeInboundTag, routeAuthUser, destination, addresses)
+		target, err = m.routeDial(context.Background(), "tcp", routeInboundTag, routeAuthUser, destination, addresses, sourceIP)
 	} else {
 		err = errors.New("authenticated SSH route is unavailable")
 	}
@@ -1569,7 +1570,7 @@ func (m *managedSSHInbound) handleDirectTCPIP(connection *ssh.ServerConn, newCha
 		PathID:          pathID,
 		DeviceIDHash:    deviceIDHash,
 		CredentialEpoch: credentialEpoch,
-		SourceIP:        sourceIPFromNetAddr(connection.RemoteAddr()),
+		SourceIP:        sourceIP,
 		Network:         "tcp",
 	})
 	go func() {

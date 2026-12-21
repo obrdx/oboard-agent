@@ -566,13 +566,15 @@ virtual `path_id` equals the inbound ID; it uses the same kernel route relay and
 Agent resolves and rejects non-public destinations, then calls the current kernel only through
 the Unix local API using `CONNECT /routes/relay/tcp`. Headers carry `X-OBoard-Inbound-Tag`,
 `X-OBoard-Auth-User`, `X-OBoard-Destination`, and the bounded public
-`X-OBoard-Resolved-Addresses` list. The kernel evaluates the normal route table with that identity; Agent never
+`X-OBoard-Resolved-Addresses` list. `X-OBoard-Source-IP` carries the authenticated SSH peer address so the
+kernel activity collector can retain the client source across this relay. The kernel evaluates the normal route table with that identity; Agent never
 dials the destination directly when the route API is unavailable or does not select an outbound.
 
 For Shadowrocket-compatible UDP, the restricted runtime intercepts only authenticated `direct-tcpip` requests
 for `127.0.0.1:7300` and `[::1]:7300` and serves BadVPN PacketProto/`udpgw` on that SSH channel. It uses the
 same branch identity and `CONNECT /routes/relay/udp`; payloads use a two-byte big-endian length frame, while
-the destination remains fixed by the authenticated `udpgw` association. Agent does not open TCP port 7300.
+the destination remains fixed by the authenticated `udpgw` association. The same `X-OBoard-Source-IP` value is
+forwarded for activity attribution. Agent does not open TCP port 7300.
 All other loopback and private destinations remain prohibited. UDP destinations must be public addresses,
 associations are capped at 256 per channel, and relayed UDP payload bytes participate in the same user quota and
 connection audit as TCP. Both route endpoints are registered only when the kernel local API listens on Unix;

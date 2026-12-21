@@ -54,6 +54,11 @@ func newRouteRelayHandler(network string, router adapter.Router) http.Handler {
 			http.Error(w, "invalid resolved addresses", http.StatusBadRequest)
 			return
 		}
+		source, err := parseRouteRelaySource(r.Header.Get("X-OBoard-Source-IP"))
+		if err != nil {
+			http.Error(w, "invalid source address", http.StatusBadRequest)
+			return
+		}
 		if destination.IsIP() {
 			address := destination.Addr.Unmap()
 			if !isPublicRouteRelayAddress(address) {
@@ -82,6 +87,7 @@ func newRouteRelayHandler(network string, router adapter.Router) http.Handler {
 			Inbound:              inboundTag,
 			InboundType:          "ssh",
 			Network:              network,
+			Source:               M.Socksaddr{Addr: source},
 			Destination:          destination,
 			DestinationAddresses: resolved,
 			User:                 authUser,
@@ -95,6 +101,21 @@ func newRouteRelayHandler(network string, router adapter.Router) http.Handler {
 		stream := &routeRelayStream{Conn: client, reader: buffered.Reader}
 		router.RouteConnectionEx(ctx, stream, metadata, func(error) { _ = stream.Close() })
 	})
+}
+
+// parseRouteRelaySource preserves the authenticated SSH peer supplied by the
+// Agent. Private addresses are allowed through this boundary so the activity
+// collector can apply its own public-source policy and mark them unavailable.
+func parseRouteRelaySource(value string) (netip.Addr, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return netip.Addr{}, nil
+	}
+	address, err := netip.ParseAddr(value)
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	return address.Unmap(), nil
 }
 
 type routeRelayStream struct {

@@ -24,6 +24,32 @@ func TestParseRouteRelayAddressesRejectsNonPublicTargets(t *testing.T) {
 	}
 }
 
+func TestParseRouteRelaySourcePreservesPrivateAndPublicPeers(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		raw   string
+		want  netip.Addr
+		valid bool
+	}{
+		{name: "missing", want: netip.Addr{}, valid: true},
+		{name: "public", raw: "8.8.8.8", want: netip.MustParseAddr("8.8.8.8"), valid: true},
+		{name: "private", raw: "10.0.0.8", want: netip.MustParseAddr("10.0.0.8"), valid: true},
+		{name: "mapped", raw: "::ffff:8.8.8.8", want: netip.MustParseAddr("8.8.8.8"), valid: true},
+		{name: "invalid", raw: "peer.example"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := parseRouteRelaySource(test.raw)
+			if test.valid {
+				if err != nil || got != test.want {
+					t.Fatalf("source=%v error=%v, want %v", got, err, test.want)
+				}
+			} else if err == nil {
+				t.Fatal("invalid source accepted")
+			}
+		})
+	}
+}
+
 func TestRouteRelayPacketConnPreservesDatagramFrames(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()

@@ -88,7 +88,7 @@ func TestDialCoreRouteRelayCarriesBranchIdentityAndResolvedAddresses(t *testing.
 		_, _ = io.WriteString(connection, "HTTP/1.1 200 Connection Established\r\nContent-Length: 0\r\n\r\n")
 	}()
 
-	connection, err := dialCoreRouteRelay(context.Background(), socket, "tcp", "in-17", "alice__oboard_path_23", "example.com:443", []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("2606:4700:4700::1111")})
+	connection, err := dialCoreRouteRelay(context.Background(), socket, "tcp", "in-17", "alice__oboard_path_23", "example.com:443", []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("2606:4700:4700::1111")}, "8.8.8.8")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +97,7 @@ func TestDialCoreRouteRelayCarriesBranchIdentityAndResolvedAddresses(t *testing.
 	if request.err != nil {
 		t.Fatal(request.err)
 	}
-	if request.path != "/routes/relay/tcp" || request.headers.Get("X-OBoard-Inbound-Tag") != "in-17" || request.headers.Get("X-OBoard-Auth-User") != "alice__oboard_path_23" || request.headers.Get("X-OBoard-Destination") != "example.com:443" || request.headers.Get("X-OBoard-Resolved-Addresses") != "1.1.1.1,2606:4700:4700::1111" {
+	if request.path != "/routes/relay/tcp" || request.headers.Get("X-OBoard-Inbound-Tag") != "in-17" || request.headers.Get("X-OBoard-Auth-User") != "alice__oboard_path_23" || request.headers.Get("X-OBoard-Destination") != "example.com:443" || request.headers.Get("X-OBoard-Resolved-Addresses") != "1.1.1.1,2606:4700:4700::1111" || request.headers.Get("X-OBoard-Source-IP") != "8.8.8.8" {
 		t.Fatalf("route relay request path=%q headers=%#v", request.path, request.headers)
 	}
 }

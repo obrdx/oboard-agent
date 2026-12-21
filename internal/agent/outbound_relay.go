@@ -20,7 +20,7 @@ import (
 const routeRelayCapability = "route_relay_v1"
 
 type outboundRelayDialFunc func(context.Context, string, string, string) (net.Conn, error)
-type routeRelayDialFunc func(context.Context, string, string, string, string, []netip.Addr) (net.Conn, error)
+type routeRelayDialFunc func(context.Context, string, string, string, string, []netip.Addr, string) (net.Conn, error)
 
 type bufferedRelayConn struct {
 	net.Conn
@@ -158,14 +158,14 @@ func dialCoreOutboundRelay(ctx context.Context, socket, network, outboundTag, de
 	return stream, nil
 }
 
-func (r *Runner) dialSSHRouteRelay(ctx context.Context, network, inboundTag, authUser, destination string, resolved []netip.Addr) (net.Conn, error) {
+func (r *Runner) dialSSHRouteRelay(ctx context.Context, network, inboundTag, authUser, destination string, resolved []netip.Addr, sourceIP string) (net.Conn, error) {
 	if r.sshRouteRelayDial != nil {
-		return r.sshRouteRelayDial(ctx, network, inboundTag, authUser, destination, resolved)
+		return r.sshRouteRelayDial(ctx, network, inboundTag, authUser, destination, resolved, sourceIP)
 	}
-	return dialCoreRouteRelay(ctx, r.coreAPISocketPath(), network, inboundTag, authUser, destination, resolved)
+	return dialCoreRouteRelay(ctx, r.coreAPISocketPath(), network, inboundTag, authUser, destination, resolved, sourceIP)
 }
 
-func dialCoreRouteRelay(ctx context.Context, socket, network, inboundTag, authUser, destination string, resolved []netip.Addr) (net.Conn, error) {
+func dialCoreRouteRelay(ctx context.Context, socket, network, inboundTag, authUser, destination string, resolved []netip.Addr, sourceIP string) (net.Conn, error) {
 	if network != "tcp" && network != "udp" {
 		return nil, errors.New("unsupported route relay network")
 	}
@@ -183,6 +183,9 @@ func dialCoreRouteRelay(ctx context.Context, socket, network, inboundTag, authUs
 	req.Header.Set("X-OBoard-Inbound-Tag", inboundTag)
 	req.Header.Set("X-OBoard-Auth-User", authUser)
 	req.Header.Set("X-OBoard-Destination", destination)
+	if sourceIP = strings.TrimSpace(sourceIP); sourceIP != "" {
+		req.Header.Set("X-OBoard-Source-IP", sourceIP)
+	}
 	addresses := make([]string, 0, len(resolved))
 	for _, address := range resolved {
 		addresses = append(addresses, address.Unmap().String())
