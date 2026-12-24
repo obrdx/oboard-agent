@@ -4052,6 +4052,7 @@ func (r *Runner) agentCapabilities(kernelCapabilities []string) []string {
 		model.AgentCapabilityStealth, model.RuntimeSecurityCapability, model.ProxyDSCPCapability,
 		model.AgentCapabilityLocalPolicyRemote,
 		model.AgentCapabilityPortForwardTraffic,
+		model.AgentCapabilityPortForwardCluster,
 		model.AgentCapabilityTunnelPreflight,
 		model.AgentCapabilityCFMesh,
 		model.AgentCapabilityCFMeshLatency)

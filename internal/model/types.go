@@ -229,24 +229,33 @@ const (
 	ForwardProtocolTCPUDP ForwardProtocol = "tcp_udp"
 )
 
+type ForwardBalanceTarget struct {
+	ID            string `json:"id,omitempty"`
+	TargetAddress string `json:"target_address"`
+	TargetPort    int    `json:"target_port"`
+	Weight        int    `json:"weight,omitempty"`
+}
+
 type PortForward struct {
-	ID                   int64           `json:"id"`
-	Name                 string          `json:"name"`
-	SourceServerID       int64           `json:"source_server_id"`
-	TargetServerID       int64           `json:"target_server_id,omitempty"`
-	ListenIP             string          `json:"listen_ip"`
-	ListenPort           int             `json:"listen_port"`
-	TargetAddress        string          `json:"target_address"`
-	TargetPort           int             `json:"target_port"`
-	Protocol             ForwardProtocol `json:"protocol"`
-	Backend              ForwardBackend  `json:"backend"`
-	ProbeMode            string          `json:"probe_mode"`
-	ProbeIntervalSeconds int             `json:"probe_interval_seconds"`
-	Priority             int             `json:"priority"`
-	ConfigJSON           string          `json:"config_json"`
-	Enabled              bool            `json:"enabled"`
-	CreatedAt            time.Time       `json:"created_at"`
-	UpdatedAt            time.Time       `json:"updated_at"`
+	ID                   int64                  `json:"id"`
+	Name                 string                 `json:"name"`
+	SourceServerID       int64                  `json:"source_server_id"`
+	TargetServerID       int64                  `json:"target_server_id,omitempty"`
+	ListenIP             string                 `json:"listen_ip"`
+	ListenPort           int                    `json:"listen_port"`
+	TargetAddress        string                 `json:"target_address"`
+	TargetPort           int                    `json:"target_port"`
+	Protocol             ForwardProtocol        `json:"protocol"`
+	Backend              ForwardBackend         `json:"backend"`
+	ProbeMode            string                 `json:"probe_mode"`
+	ProbeIntervalSeconds int                    `json:"probe_interval_seconds"`
+	Priority             int                    `json:"priority"`
+	ConfigJSON           string                 `json:"config_json"`
+	BalanceStrategy      string                 `json:"balance_strategy,omitempty"`
+	Targets              []ForwardBalanceTarget `json:"targets,omitempty"`
+	Enabled              bool                   `json:"enabled"`
+	CreatedAt            time.Time              `json:"created_at"`
+	UpdatedAt            time.Time              `json:"updated_at"`
 }
 
 type TunnelType string
@@ -428,6 +437,8 @@ const AgentCapabilityStealthActive = "stealth_active_v1"
 const AgentCapabilityTrafficPolicy = "traffic_policy_v1"
 
 const AgentCapabilityPortForwardTraffic = "port_forward_traffic_v1"
+
+const AgentCapabilityPortForwardCluster = "port_forward_cluster_v1"
 
 const (
 	AgentCapabilityTunnelPreflight = "tunnel_preflight_v1"

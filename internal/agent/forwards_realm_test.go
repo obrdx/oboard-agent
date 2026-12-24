@@ -326,3 +326,113 @@ func TestRealmRejectsStopFailureAndEarlyExit(t *testing.T) {
 		t.Fatalf("failed child left pid: %v", err)
 	}
 }
+
+func TestGenerateRealmConfigClusterRoundRobinAndIPHash(t *testing.T) {
+	rules := []forwardRule{
+		{
+			PortForward: model.PortForward{
+				ID:              10,
+				Name:            "A-IX1/2-B",
+				ListenIP:        "0.0.0.0",
+				ListenPort:      10000,
+				Protocol:        model.ForwardProtocolTCPUDP,
+				Priority:        100,
+				BalanceStrategy: "roundrobin",
+				Targets: []model.ForwardBalanceTarget{
+					{ID: "ix1", TargetAddress: "203.0.113.10", TargetPort: 20001, Weight: 3},
+					{ID: "ix2", TargetAddress: "2001:db8::2", TargetPort: 20002, Weight: 1},
+				},
+			},
+			ResolvedBackend: model.ForwardBackendRealm,
+		},
+		{
+			PortForward: model.PortForward{
+				ID:              11,
+				Name:            "sticky",
+				ListenIP:        "::",
+				ListenPort:      10001,
+				Protocol:        model.ForwardProtocolTCP,
+				Priority:        110,
+				BalanceStrategy: "iphash",
+				Targets: []model.ForwardBalanceTarget{
+					{ID: "t1", TargetAddress: "198.51.100.1", TargetPort: 443, Weight: 1},
+					{ID: "t2", TargetAddress: "198.51.100.2", TargetPort: 443, Weight: 2},
+				},
+			},
+			ResolvedBackend: model.ForwardBackendRealm,
+		},
+		{
+			PortForward: model.PortForward{
+				ID:              12,
+				Name:            "single-active",
+				ListenIP:        "0.0.0.0",
+				ListenPort:      10002,
+				Protocol:        model.ForwardProtocolTCP,
+				Priority:        120,
+				BalanceStrategy: "roundrobin",
+				Targets: []model.ForwardBalanceTarget{
+					{ID: "ix2", TargetAddress: "203.0.113.20", TargetPort: 20002, Weight: 1},
+				},
+			},
+			ResolvedBackend: model.ForwardBackendRealm,
+		},
+	}
+
+	config, err := generateRealmConfig(rules)
+	if err != nil {
+		t.Fatalf("generateRealmConfig: %v", err)
+	}
+	for _, want := range []string{
+		`listen = "0.0.0.0:10000"`,
+		`remote = "203.0.113.10:20001"`,
+		`extra_remotes = ["[2001:db8::2]:20002"]`,
+		`balance = "roundrobin: 3, 1"`,
+		`listen = "[::]:10001"`,
+		`remote = "198.51.100.1:443"`,
+		`extra_remotes = ["198.51.100.2:443"]`,
+		`balance = "iphash: 1, 2"`,
+		`listen = "0.0.0.0:10002"`,
+		`remote = "203.0.113.20:20002"`,
+	} {
+		if !strings.Contains(config, want) {
+			t.Fatalf("realm config missing %q:\n%s", want, config)
+		}
+	}
+	// Single active target must not emit extra_remotes or balance.
+	singleIdx := strings.Index(config, `listen = "0.0.0.0:10002"`)
+	if singleIdx < 0 || strings.Contains(config[singleIdx:], "extra_remotes") || strings.Contains(config[singleIdx:], "balance =") {
+		t.Fatalf("single active target should omit extra_remotes/balance:\n%s", config[singleIdx:])
+	}
+
+	// Unsupported strategy must fail.
+	bad := []forwardRule{{
+		PortForward: model.PortForward{
+			ID: 13, Name: "bad", ListenIP: "0.0.0.0", ListenPort: 10003,
+			BalanceStrategy: "leastconn",
+			Targets: []model.ForwardBalanceTarget{
+				{ID: "a", TargetAddress: "203.0.113.1", TargetPort: 443, Weight: 1},
+				{ID: "b", TargetAddress: "203.0.113.2", TargetPort: 443, Weight: 1},
+			},
+		},
+		ResolvedBackend: model.ForwardBackendRealm,
+	}}
+	if _, err := generateRealmConfig(bad); err == nil {
+		t.Fatal("expected unsupported balance strategy to fail")
+	}
+
+	// Desired state ID changes when cluster targets or strategy change.
+	planA := model.PortForwardPlan{Version: 1, Rules: []model.PortForward{rules[0].PortForward}}
+	planB := model.PortForwardPlan{Version: 2, Rules: []model.PortForward{rules[0].PortForward}}
+	planB.Rules[0].BalanceStrategy = "iphash"
+	idA, err := portForwardDesiredStateID(planA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idB, err := portForwardDesiredStateID(planB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idA == idB {
+		t.Fatal("expected desired state ID to change when balance strategy changes")
+	}
+}

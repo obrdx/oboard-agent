@@ -43,7 +43,7 @@
     "arm64": {
       "mode": "gnullvm-slim",
       "rust_target": "aarch64-pc-windows-gnullvm",
-      "features": "default-slim"
+      "features": "default-slim,balance"
     }
   }
 }

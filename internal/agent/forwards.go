@@ -585,17 +585,24 @@ func (r *Runner) probeForward(rule model.PortForward, mode string) model.PortFor
 
 func probeForwardAt(rule model.PortForward, mode string, now func() time.Time) model.PortForwardProbeResult {
 	res := model.PortForwardProbeResult{PortForwardID: rule.ID, Mode: mode, ResultJSON: "{}"}
+	targets, targetErr := resolvedRuleTargets(rule)
+	if targetErr != nil {
+		res.Error = targetErr.Error()
+		res.ResultJSON = marshalForwardProbeDetails(rule, map[string]any{"kind": "invalid_target", "error": targetErr.Error()})
+		return res
+	}
+	if len(targets) > 1 {
+		return probeForwardClusterAt(rule, targets, mode)
+	}
+	primary := targets[0]
 	if rule.Protocol == model.ForwardProtocolUDP {
 		listenerOK, listenerErr := udpPortBound(rule.ListenIP, rule.ListenPort)
-		targetOK, targetErr := udpSignalProbe(rule.TargetAddress, rule.TargetPort, defaultProbeSamples, defaultProbeInterval, defaultProbeTimeout)
+		targetOK, targetErr := udpSignalProbe(primary.TargetAddress, primary.TargetPort, defaultProbeSamples, defaultProbeInterval, defaultProbeTimeout)
 		res.Available = listenerOK && targetOK
 		res.SampleCount = defaultProbeSamples
-		if targetOK {
-			res.SampleCount = defaultProbeSamples
-		}
 		details := map[string]any{
 			"kind": "udp_signal", "listener_ok": listenerOK, "target_signal_ok": targetOK,
-			"target":        net.JoinHostPort(rule.TargetAddress, fmt.Sprint(rule.TargetPort)),
+			"target":        net.JoinHostPort(primary.TargetAddress, fmt.Sprint(primary.TargetPort)),
 			"confirmed_rtt": false,
 		}
 		if listenerErr != nil {
@@ -612,7 +619,7 @@ func probeForwardAt(rule model.PortForward, mode string, now func() time.Time) m
 	}
 	localHost := localProbeHost(rule.ListenIP)
 	listenerLatencies, listenerFailures := tcpProbeSamples(localHost, rule.ListenPort, 1, 0, defaultProbeTimeout)
-	targetLatencies, targetFailures := tcpProbeSamples(rule.TargetAddress, rule.TargetPort, defaultProbeSamples, defaultProbeInterval, defaultProbeTimeout)
+	targetLatencies, targetFailures := tcpProbeSamples(primary.TargetAddress, primary.TargetPort, defaultProbeSamples, defaultProbeInterval, defaultProbeTimeout)
 	stats := model.InboundProbeResult{}
 	applyProbeStats(&stats, targetLatencies, defaultProbeSamples)
 	res.LatencyMS = stats.LatencyMS
@@ -622,7 +629,7 @@ func probeForwardAt(rule model.PortForward, mode string, now func() time.Time) m
 	res.Available = listenerOK && targetOK
 	details := map[string]any{
 		"kind": "active_forward_path", "listener_ok": listenerOK,
-		"target":        net.JoinHostPort(rule.TargetAddress, fmt.Sprint(rule.TargetPort)),
+		"target":        net.JoinHostPort(primary.TargetAddress, fmt.Sprint(primary.TargetPort)),
 		"success_count": stats.SuccessCount, "sample_count": stats.SampleCount,
 		"latencies_ms": targetLatencies, "min_latency_ms": stats.MinLatencyMS,
 		"p95_latency_ms": stats.P95LatencyMS, "jitter_ms": stats.JitterMS,
@@ -635,6 +642,93 @@ func probeForwardAt(rule model.PortForward, mode string, now func() time.Time) m
 	}
 	if !res.Available {
 		res.Error = fmt.Sprintf("转发探测失败：本地监听=%t，A-B 目标成功=%d/%d", listenerOK, stats.SuccessCount, stats.SampleCount)
+	}
+	res.ResultJSON = marshalForwardProbeDetails(rule, details)
+	return res
+}
+
+func probeForwardClusterAt(rule model.PortForward, targets []model.ForwardBalanceTarget, mode string) model.PortForwardProbeResult {
+	res := model.PortForwardProbeResult{PortForwardID: rule.ID, Mode: mode, ResultJSON: "{}"}
+	var listenerOK bool
+	var listenerErr error
+	var listenerFailures []string
+	if rule.Protocol == model.ForwardProtocolUDP {
+		listenerOK, listenerErr = udpPortBound(rule.ListenIP, rule.ListenPort)
+	} else {
+		localHost := localProbeHost(rule.ListenIP)
+		latencies, failures := tcpProbeSamples(localHost, rule.ListenPort, 1, 0, defaultProbeTimeout)
+		listenerOK = len(latencies) == 1
+		listenerFailures = failures
+	}
+
+	targetDetails := make([]map[string]any, 0, len(targets))
+	healthyCount := 0
+	var latencySum int64
+	var latencySamples int64
+	for _, target := range targets {
+		endpoint := net.JoinHostPort(target.TargetAddress, fmt.Sprint(target.TargetPort))
+		entry := map[string]any{
+			"id":     target.ID,
+			"target": endpoint,
+			"weight": target.Weight,
+		}
+		if rule.Protocol == model.ForwardProtocolUDP {
+			ok, err := udpSignalProbe(target.TargetAddress, target.TargetPort, defaultProbeSamples, defaultProbeInterval, defaultProbeTimeout)
+			entry["available"] = ok
+			entry["sample_count"] = defaultProbeSamples
+			if err != nil {
+				entry["error"] = err.Error()
+			}
+			if ok {
+				healthyCount++
+			}
+		} else {
+			latencies, failures := tcpProbeSamples(target.TargetAddress, target.TargetPort, defaultProbeSamples, defaultProbeInterval, defaultProbeTimeout)
+			stats := model.InboundProbeResult{}
+			applyProbeStats(&stats, latencies, defaultProbeSamples)
+			ok := stats.SuccessCount >= requiredProbeSuccesses(defaultProbeSamples)
+			entry["available"] = ok
+			entry["latency_ms"] = stats.LatencyMS
+			entry["success_count"] = stats.SuccessCount
+			entry["sample_count"] = stats.SampleCount
+			if len(failures) > 0 {
+				entry["failures"] = failures
+			}
+			if ok {
+				healthyCount++
+				latencySum += stats.LatencyMS
+				latencySamples++
+			}
+		}
+		targetDetails = append(targetDetails, entry)
+	}
+
+	res.Available = listenerOK && healthyCount > 0
+	res.SampleCount = len(targets)
+	if latencySamples > 0 {
+		res.LatencyMS = latencySum / latencySamples
+	}
+	details := map[string]any{
+		"kind":             "active_forward_cluster",
+		"listener_ok":      listenerOK,
+		"balance_strategy": rule.BalanceStrategy,
+		"healthy_targets":  healthyCount,
+		"total_targets":    len(targets),
+		"success_count":    healthyCount,
+		"sample_count":     len(targets),
+		"targets":          targetDetails,
+	}
+	if listenerErr != nil {
+		details["listener_error"] = listenerErr.Error()
+	}
+	if len(listenerFailures) > 0 {
+		details["listener_failures"] = listenerFailures
+	}
+	if healthyCount > 0 && healthyCount < len(targets) {
+		details["partial"] = true
+	}
+	if !res.Available {
+		res.Error = fmt.Sprintf("转发簇探测失败：本地监听=%t，可用目标=%d/%d", listenerOK, healthyCount, len(targets))
 	}
 	res.ResultJSON = marshalForwardProbeDetails(rule, details)
 	return res
@@ -897,23 +991,95 @@ func parsePID(v string) (int, error) {
 	return pid, err
 }
 
+func resolvedRuleTargets(rule model.PortForward) ([]model.ForwardBalanceTarget, error) {
+	if len(rule.Targets) == 0 {
+		if err := core.ValidateSafeHost(rule.TargetAddress); err != nil {
+			return nil, fmt.Errorf("realm target_address for rule %q: %w", rule.Name, err)
+		}
+		if rule.TargetPort < 1 || rule.TargetPort > 65535 {
+			return nil, fmt.Errorf("realm target_port for rule %q: must be 1..65535", rule.Name)
+		}
+		return []model.ForwardBalanceTarget{{
+			TargetAddress: strings.TrimSpace(rule.TargetAddress),
+			TargetPort:    rule.TargetPort,
+			Weight:        1,
+		}}, nil
+	}
+	out := make([]model.ForwardBalanceTarget, 0, len(rule.Targets))
+	for index, item := range rule.Targets {
+		addr := strings.TrimSpace(item.TargetAddress)
+		if err := core.ValidateSafeHost(addr); err != nil {
+			return nil, fmt.Errorf("realm target[%d] address for rule %q: %w", index, rule.Name, err)
+		}
+		if item.TargetPort < 1 || item.TargetPort > 65535 {
+			return nil, fmt.Errorf("realm target[%d] port for rule %q: must be 1..65535", index, rule.Name)
+		}
+		weight := item.Weight
+		if weight <= 0 {
+			weight = 1
+		}
+		if weight > 1000 {
+			return nil, fmt.Errorf("realm target[%d] weight for rule %q: must be <= 1000", index, rule.Name)
+		}
+		out = append(out, model.ForwardBalanceTarget{
+			ID:            strings.TrimSpace(item.ID),
+			TargetAddress: addr,
+			TargetPort:    item.TargetPort,
+			Weight:        weight,
+		})
+	}
+	return out, nil
+}
+
+func normalizeRealmBalanceStrategy(raw string) (string, error) {
+	strategy := strings.ToLower(strings.TrimSpace(raw))
+	switch strategy {
+	case "", "roundrobin":
+		return "roundrobin", nil
+	case "iphash":
+		return "iphash", nil
+	default:
+		return "", fmt.Errorf("unsupported realm balance strategy %q", raw)
+	}
+}
+
 func generateRealmConfig(rules []forwardRule) (string, error) {
 	var b strings.Builder
 	b.WriteString("# Generated by OBoard Agent. Do not edit manually.\n")
 	b.WriteString("[network]\n")
 	b.WriteString("use_udp = true\n\n")
 	for _, rule := range rules {
-		if err := core.ValidateSafeHost(rule.TargetAddress); err != nil {
-			return "", fmt.Errorf("realm target_address for rule %q: %w", rule.Name, err)
+		targets, err := resolvedRuleTargets(rule.PortForward)
+		if err != nil {
+			return "", err
 		}
 		listenIP := strings.TrimSpace(rule.ListenIP)
 		if listenIP == "" {
 			listenIP = "0.0.0.0"
 		}
 		b.WriteString("[[endpoints]]\n")
+		if len(targets) > 1 {
+			strategy, err := normalizeRealmBalanceStrategy(rule.BalanceStrategy)
+			if err != nil {
+				return "", fmt.Errorf("realm balance strategy for rule %q: %w", rule.Name, err)
+			}
+			b.WriteString(fmt.Sprintf("# id=%d name=%q protocol=%s priority=%d balance=%s\n", rule.ID, rule.Name, rule.Protocol, rule.Priority, strategy))
+			b.WriteString(fmt.Sprintf("listen = %q\n", net.JoinHostPort(listenIP, fmt.Sprint(rule.ListenPort))))
+			b.WriteString(fmt.Sprintf("remote = %q\n", net.JoinHostPort(targets[0].TargetAddress, fmt.Sprint(targets[0].TargetPort))))
+			extra := make([]string, 0, len(targets)-1)
+			weights := make([]string, 0, len(targets))
+			weights = append(weights, strconv.Itoa(targets[0].Weight))
+			for _, target := range targets[1:] {
+				extra = append(extra, fmt.Sprintf("%q", net.JoinHostPort(target.TargetAddress, fmt.Sprint(target.TargetPort))))
+				weights = append(weights, strconv.Itoa(target.Weight))
+			}
+			b.WriteString(fmt.Sprintf("extra_remotes = [%s]\n", strings.Join(extra, ", ")))
+			b.WriteString(fmt.Sprintf("balance = %q\n\n", strategy+": "+strings.Join(weights, ", ")))
+			continue
+		}
 		b.WriteString(fmt.Sprintf("# id=%d name=%q protocol=%s priority=%d\n", rule.ID, rule.Name, rule.Protocol, rule.Priority))
 		b.WriteString(fmt.Sprintf("listen = %q\n", net.JoinHostPort(listenIP, fmt.Sprint(rule.ListenPort))))
-		b.WriteString(fmt.Sprintf("remote = %q\n\n", net.JoinHostPort(rule.TargetAddress, fmt.Sprint(rule.TargetPort))))
+		b.WriteString(fmt.Sprintf("remote = %q\n\n", net.JoinHostPort(targets[0].TargetAddress, fmt.Sprint(targets[0].TargetPort))))
 	}
 	return b.String(), nil
 }

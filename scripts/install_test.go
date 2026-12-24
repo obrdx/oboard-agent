@@ -164,7 +164,7 @@ func TestWindowsARM64ReleaseConfiguration(t *testing.T) {
 		t.Fatalf("realm-manifest.json missing pinned source archive: %+v", manifest.Source)
 	}
 	arm64, ok := manifest.WindowsTargets["arm64"]
-	if !ok || arm64.Mode != "gnullvm-slim" || arm64.RustTarget != "aarch64-pc-windows-gnullvm" || arm64.Features != "default-slim" {
+	if !ok || arm64.Mode != "gnullvm-slim" || arm64.RustTarget != "aarch64-pc-windows-gnullvm" || arm64.Features != "default-slim,balance" {
 		t.Fatalf("realm-manifest.json windows_targets.arm64 invalid: %+v", arm64)
 	}
 	for _, host := range []string{"linux-amd64", "linux-arm64", "darwin-universal"} {
