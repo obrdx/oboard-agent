@@ -937,7 +937,7 @@ func TestCFMeshKeyringRepairsExisting0600AndRepeatsCleanly(t *testing.T) {
 
 	// Run twice consecutively (YT acceptance gate: both runs leave 0644 and _apt readable).
 	for attempt := 1; attempt <= 2; attempt++ {
-		pkg, err := r.installCloudflareAptPackage(context.Background(), "trixie")
+		pkg, err := r.installCloudflareAptPackage(context.Background(), "trixie", model.CFMeshChannelStable, false)
 		if err != nil || pkg != "cloudflare-mesh" {
 			t.Fatalf("attempt %d failed: pkg=%q err=%v", attempt, pkg, err)
 		}
@@ -973,7 +973,7 @@ func TestCFMeshKeyringFailureDoesNotPublishOrRunAptUpdate(t *testing.T) {
 				return "", nil
 			},
 		}
-		_, err := r.installCloudflareAptPackage(context.Background(), "trixie")
+		_, err := r.installCloudflareAptPackage(context.Background(), "trixie", model.CFMeshChannelStable, false)
 		var typed *cfMeshTypedError
 		if !errors.As(err, &typed) || typed.Code != model.CFMeshFailureAptSignatureFailed || typed.Retryable {
 			t.Fatalf("expected non-retryable apt_signature_failed, got err=%v", err)
@@ -1011,7 +1011,7 @@ func TestCFMeshKeyringFailureDoesNotPublishOrRunAptUpdate(t *testing.T) {
 				return "", nil
 			},
 		}
-		_, err := r.installCloudflareAptPackage(context.Background(), "trixie")
+		_, err := r.installCloudflareAptPackage(context.Background(), "trixie", model.CFMeshChannelStable, false)
 		var typed *cfMeshTypedError
 		if !errors.As(err, &typed) || typed.Code != model.CFMeshFailureAptSignatureFailed || typed.Retryable {
 			t.Fatalf("expected non-retryable apt_signature_failed, got err=%v", err)
@@ -1124,7 +1124,7 @@ func TestCFMeshInstallerContractCoalescingAndAptErrorClassification(t *testing.T
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				resp, err := resident.callCFMeshInstallerEnsure(context.Background())
+				resp, err := resident.callCFMeshInstallerEnsure(context.Background(), CFMeshInstallerEnsureRequest{})
 				if err != nil || !resp.OK || resp.PackageName != "cloudflare-mesh" {
 					errs <- errors.New("concurrent ensure failed")
 				}
@@ -1367,6 +1367,311 @@ func TestCFMeshInstallerClosesConnectionsPerRequest(t *testing.T) {
 			if !resp.Close {
 				t.Fatalf("request %d: expected installer server to reply with Connection: close", i)
 			}
+		}
+	})
+}
+
+func TestCFMeshMemoryTelemetryAndSystemdGuard(t *testing.T) {
+	t.Run("parses RssAnon plus VmSwap from proc status", func(t *testing.T) {
+		status := "Name:\twarp-svc\nVmRSS:\t  600000 kB\nRssAnon:\t  450000 kB\nRssFile:\t  150000 kB\nVmSwap:\t  120000 kB\n"
+		mem, rss, swap := parseProcStatusMemory(status)
+		if mem != (450000+120000)*1024 || rss != 600000*1024 || swap != 120000*1024 {
+			t.Fatalf("unexpected memory parse: mem=%d rss=%d swap=%d", mem, rss, swap)
+		}
+		fallback := "Name:\twarp-svc\nVmRSS:\t  80000 kB\nVmSwap:\t  10000 kB\n"
+		mem2, rss2, swap2 := parseProcStatusMemory(fallback)
+		if mem2 != (80000+10000)*1024 || rss2 != 80000*1024 || swap2 != 10000*1024 {
+			t.Fatalf("unexpected fallback parse: mem=%d rss=%d swap=%d", mem2, rss2, swap2)
+		}
+	})
+
+	t.Run("applies, detects, and removes warp-svc systemd drop-in", func(t *testing.T) {
+		rootDir := t.TempDir()
+		root := true
+		var reloads int
+		var restarts int
+		r := &Runner{
+			cfMeshRootDir:      rootDir,
+			cfMeshRootOverride: &root,
+			cfMeshOSOverride:   "linux",
+			cfMeshArchOverride: "amd64",
+			cfMeshLookPath:     func(name string) bool { return name == "warp-cli" },
+			cfMeshDialController: func(_ context.Context, _ string) error {
+				return nil
+			},
+			cfMeshExec: func(_ context.Context, name string, args ...string) (string, error) {
+				cmd := strings.TrimSpace(name + " " + strings.Join(args, " "))
+				switch cmd {
+				case "systemctl daemon-reload":
+					reloads++
+					return "", nil
+				case "systemctl restart warp-svc":
+					restarts++
+					return "", nil
+				case "systemctl show -p MainPID --value warp-svc":
+					return "4321\n", nil
+				case "warp-cli --version":
+					return "warp-cli 2026.9.3927.0", nil
+				case "warp-cli --accept-tos registration show":
+					return "Organization: obrdx\nDevice ID: dev-1\n", nil
+				case "warp-cli --accept-tos status":
+					return "Status update: Connected\n", nil
+				case "warp-cli --accept-tos connect":
+					return "Success", nil
+				case "ip -4 route show":
+					return "default via 198.51.100.1 dev eth0\nunreachable 100.96.0.0/12 metric 9999\n100.96.0.0/12 dev CloudflareWARP scope link\n", nil
+				case "ip -4 -o addr show":
+					return "3: CloudflareWARP inet 100.96.0.10/32 scope global CloudflareWARP\n", nil
+				case "ip -4 route show default":
+					return "default via 198.51.100.1 dev eth0\n", nil
+				case "ip -4 route get 8.8.8.8":
+					return "8.8.8.8 via 198.51.100.1 dev eth0 src 198.51.100.10\n", nil
+				case "ip -4 route get 100.96.0.1":
+					return "100.96.0.1 dev CloudflareWARP src 100.96.0.10\n", nil
+				default:
+					return "", nil
+				}
+			},
+		}
+		r.hostInfo = hostStaticInfo{Distro: distroInfo{ID: "debian", Version: "12", ServiceManager: "systemd"}}
+		r.config.Store(&Config{StateDir: t.TempDir()})
+		_ = r.saveCFMeshLocalState(cfMeshLocalState{NetworkID: 1, Organization: "obrdx", CFNodeID: "node-1", MeshCIDR: "100.96.0.0/12"})
+
+		// Prepare fake /proc/4321/status under cfMeshRootDir.
+		procPath := filepath.Join(rootDir, "proc", "4321", "status")
+		if err := os.MkdirAll(filepath.Dir(procPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(procPath, []byte("Name:\twarp-svc\nVmRSS:\t  90000 kB\nRssAnon:\t  70000 kB\nVmSwap:\t  5000 kB\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := r.runCFMeshManageTask(context.Background(), model.CFMeshManageTaskPayload{
+			OperationID:       "op-guard-1",
+			Action:            model.CFMeshActionConfigureMemoryGuard,
+			Organization:      "obrdx",
+			MeshCIDR:          "100.96.0.0/12",
+			WarpMemoryLimitMB: 384,
+		})
+		if err != nil || !res.OK {
+			t.Fatalf("expected configure_memory_guard success, got res=%+v err=%v", res, err)
+		}
+		if res.WarpMemoryLimitMB != 384 {
+			t.Fatalf("expected WarpMemoryLimitMB=384, got %d", res.WarpMemoryLimitMB)
+		}
+		if res.WarpMemoryBytes != (70000+5000)*1024 || res.WarpSwapBytes != 5000*1024 {
+			t.Fatalf("unexpected memory telemetry: %+v", res)
+		}
+		if reloads != 1 || restarts != 1 {
+			t.Fatalf("expected 1 daemon-reload and 1 restart, got reloads=%d restarts=%d", reloads, restarts)
+		}
+		rawDropIn, err := os.ReadFile(filepath.Join(rootDir, strings.TrimPrefix(cfMeshMemoryGuardPath, "/")))
+		if err != nil {
+			t.Fatalf("expected drop-in file created: %v", err)
+		}
+		if !strings.Contains(string(rawDropIn), "MemoryMax=384M") || !strings.Contains(string(rawDropIn), "MemoryHigh=307M") || !strings.Contains(string(rawDropIn), "MemorySwapMax=64M") || !strings.Contains(string(rawDropIn), "OOMPolicy=kill") || !strings.Contains(string(rawDropIn), "Restart=always") {
+			t.Fatalf("unexpected drop-in content:\n%s", string(rawDropIn))
+		}
+
+		// Disable memory guard (0) removes drop-in and reloads systemd.
+		res2, err2 := r.runCFMeshManageTask(context.Background(), model.CFMeshManageTaskPayload{
+			OperationID:       "op-guard-2",
+			Action:            model.CFMeshActionConfigureMemoryGuard,
+			Organization:      "obrdx",
+			MeshCIDR:          "100.96.0.0/12",
+			WarpMemoryLimitMB: 0,
+		})
+		if err2 != nil || !res2.OK || res2.WarpMemoryLimitMB != 0 {
+			t.Fatalf("expected disable memory guard success, got res=%+v err=%v", res2, err2)
+		}
+		if _, statErr := os.Stat(filepath.Join(rootDir, strings.TrimPrefix(cfMeshMemoryGuardPath, "/"))); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("expected drop-in removed when limit=0, statErr=%v", statErr)
+		}
+	})
+}
+
+func TestCFMeshChannelSwitchAndUpgradeFlow(t *testing.T) {
+	t.Run("switches APT channel stable -> beta -> stable via isolated installer", func(t *testing.T) {
+		rootDir := t.TempDir()
+		root := true
+		currentVersion := "2026.9.3927.0"
+		var installedSpecs []string
+		var restarted bool
+
+		installerRunner := &Runner{
+			cfMeshRootDir:           rootDir,
+			cfMeshRootOverride:      &root,
+			cfMeshOSOverride:        "linux",
+			cfMeshArchOverride:      "amd64",
+			cfMeshCodenameOverride:  "bookworm",
+			cfMeshLookPath:          func(name string) bool { return name == "gpg" || name == "apt-get" || name == "warp-cli" },
+			cfMeshFileExists:        func(p string) bool { return p == "/etc/ssl/certs/ca-certificates.crt" },
+			cfMeshFetchURL:          func(_ context.Context, _ string, _ int64) ([]byte, error) { return []byte("fake-key"), nil },
+			cfMeshVerifyAptReadable: func(_ context.Context, _ string) error { return nil },
+			cfMeshExec: func(_ context.Context, name string, args ...string) (string, error) {
+				cmd := strings.TrimSpace(name + " " + strings.Join(args, " "))
+				switch {
+				case strings.HasPrefix(cmd, "gpg --yes --dearmor -o "):
+					_ = mockGPGDearmorWrite0600(args)
+					return "", nil
+				case cmd == "dpkg-query -W -f=${Status}\n cloudflare-mesh":
+					return "install ok installed\n", nil
+				case cmd == "apt-cache policy cloudflare-mesh":
+					rawSources, _ := os.ReadFile(filepath.Join(rootDir, strings.TrimPrefix(cfMeshAPTSourcesPath, "/")))
+					if strings.Contains(string(rawSources), " beta") {
+						return "cloudflare-mesh:\n  Installed: 2026.9.3927.0\n  Candidate: 2026.10.2792.1\n  Version table:\n     2026.10.2792.1 500\n        500 https://pkg.cloudflareclient.com bookworm/beta amd64 Packages\n *** 2026.9.3927.0 100\n        100 /var/lib/dpkg/status\n", nil
+					}
+					return "cloudflare-mesh:\n  Installed: 2026.10.2792.1\n  Candidate: 2026.10.2792.1\n  Version table:\n *** 2026.10.2792.1 100\n        100 /var/lib/dpkg/status\n     2026.9.3927.0 500\n        500 https://pkg.cloudflareclient.com bookworm/main amd64 Packages\n", nil
+				case strings.HasPrefix(cmd, "apt-get install -y -qq --allow-downgrades "):
+					spec := args[len(args)-1]
+					installedSpecs = append(installedSpecs, spec)
+					if idx := strings.IndexByte(spec, '='); idx > 0 {
+						currentVersion = spec[idx+1:]
+					}
+					return "", nil
+				case cmd == "warp-cli --version":
+					return "warp-cli " + currentVersion, nil
+				case cmd == "systemctl cat warp-svc":
+					return "[Unit]\n", nil
+				default:
+					return "", nil
+				}
+			},
+		}
+		installerRunner.hostInfo = hostStaticInfo{Distro: distroInfo{ID: "debian", Version: "12", ServiceManager: "systemd"}}
+		sockPath := startTestCFMeshInstaller(t, installerRunner)
+
+		// Reject unsupported channel ("nightly") with HTTP 400.
+		client := cfMeshInstallerHTTPClient(sockPath, 5*time.Second)
+		badReq, _ := http.NewRequest(http.MethodPost, "http://cf-mesh-installer/ensure-cf-mesh-client", bytes.NewReader([]byte(`{"channel":"nightly","upgrade":true}`)))
+		badResp, err := client.Do(badReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = badResp.Body.Close()
+		if badResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected HTTP 400 for unsupported channel, got %d", badResp.StatusCode)
+		}
+
+		resident := &Runner{
+			cfMeshRootDir:             rootDir,
+			cfMeshInstallerSocketPath: sockPath,
+			cfMeshRootOverride:        &root,
+			cfMeshOSOverride:          "linux",
+			cfMeshArchOverride:        "amd64",
+			cfMeshLookPath:            func(name string) bool { return name == "warp-cli" },
+			cfMeshDialController:      func(_ context.Context, _ string) error { return nil },
+			cfMeshExec: func(_ context.Context, name string, args ...string) (string, error) {
+				cmd := strings.TrimSpace(name + " " + strings.Join(args, " "))
+				switch cmd {
+				case "warp-cli --version":
+					return "warp-cli " + currentVersion, nil
+				case "systemctl cat warp-svc":
+					return "[Unit]\n", nil
+				case "systemctl restart warp-svc":
+					restarted = true
+					return "", nil
+				case "warp-cli --accept-tos registration show":
+					return "Organization: obrdx\nDevice ID: dev-1\n", nil
+				case "warp-cli --accept-tos status":
+					return "Status update: Connected\n", nil
+				case "warp-cli --accept-tos connect":
+					return "Success", nil
+				case "ip -4 route show":
+					return "default via 198.51.100.1 dev eth0\nunreachable 100.96.0.0/12 metric 9999\n100.96.0.0/12 dev CloudflareWARP scope link\n", nil
+				case "ip -4 -o addr show":
+					return "3: CloudflareWARP inet 100.96.0.10/32 scope global CloudflareWARP\n", nil
+				case "ip -4 route show default":
+					return "default via 198.51.100.1 dev eth0\n", nil
+				case "ip -4 route get 8.8.8.8":
+					return "8.8.8.8 via 198.51.100.1 dev eth0 src 198.51.100.10\n", nil
+				case "ip -4 route get 100.96.0.1":
+					return "100.96.0.1 dev CloudflareWARP src 100.96.0.10\n", nil
+				default:
+					return "", nil
+				}
+			},
+		}
+		resident.hostInfo = hostStaticInfo{Distro: distroInfo{ID: "debian", Version: "12", ServiceManager: "systemd"}}
+		resident.config.Store(&Config{StateDir: t.TempDir()})
+		_ = resident.saveCFMeshLocalState(cfMeshLocalState{NetworkID: 1, Organization: "obrdx", CFNodeID: "node-1", MeshCIDR: "100.96.0.0/12"})
+
+		// 1. Upgrade to official beta + apply 384 MiB memory guard.
+		resBeta, err := resident.runCFMeshManageTask(context.Background(), model.CFMeshManageTaskPayload{
+			OperationID:       "op-upg-beta",
+			Action:            model.CFMeshActionUpgradeClient,
+			Organization:      "obrdx",
+			MeshCIDR:          "100.96.0.0/12",
+			ClientChannel:     model.CFMeshChannelBeta,
+			ApplyMemoryGuard:  true,
+			WarpMemoryLimitMB: 384,
+		})
+		if err != nil || !resBeta.OK {
+			t.Fatalf("expected beta upgrade success, got res=%+v err=%v", resBeta, err)
+		}
+		if resBeta.ClientVersion != "2026.10.2792.1" || resBeta.ClientChannel != model.CFMeshChannelBeta || resBeta.WarpMemoryLimitMB != 384 || !restarted {
+			t.Fatalf("unexpected beta upgrade result: %+v restarted=%v", resBeta, restarted)
+		}
+
+		// 2. Switch back to stable (downgrade from beta 2026.10.2792.1 to main 2026.9.3927.0).
+		resStable, err := resident.runCFMeshManageTask(context.Background(), model.CFMeshManageTaskPayload{
+			OperationID:   "op-upg-stable",
+			Action:        model.CFMeshActionUpgradeClient,
+			Organization:  "obrdx",
+			MeshCIDR:      "100.96.0.0/12",
+			ClientChannel: model.CFMeshChannelStable,
+		})
+		if err != nil || !resStable.OK {
+			t.Fatalf("expected stable switch success, got res=%+v err=%v", resStable, err)
+		}
+		if resStable.ClientVersion != "2026.9.3927.0" || resStable.ClientChannel != model.CFMeshChannelStable {
+			t.Fatalf("unexpected stable switch result: %+v", resStable)
+		}
+		if len(installedSpecs) != 2 || installedSpecs[0] != "cloudflare-mesh=2026.10.2792.1" || installedSpecs[1] != "cloudflare-mesh=2026.9.3927.0" {
+			t.Fatalf("unexpected apt install specs: %v", installedSpecs)
+		}
+	})
+
+	t.Run("switches RPM channel to beta via dnf distro-sync", func(t *testing.T) {
+		rootDir := t.TempDir()
+		root := true
+		var fetchedURL string
+		var distroSynced bool
+		r := &Runner{
+			cfMeshRootDir:      rootDir,
+			cfMeshRootOverride: &root,
+			cfMeshOSOverride:   "linux",
+			cfMeshArchOverride: "amd64",
+			cfMeshLookPath:     func(name string) bool { return name == "dnf" || name == "warp-cli" },
+			cfMeshFileExists:   func(p string) bool { return p == "/etc/pki/tls/certs/ca-bundle.crt" },
+			cfMeshFetchURL: func(_ context.Context, rawURL string, _ int64) ([]byte, error) {
+				fetchedURL = rawURL
+				return []byte("[cloudflare-warp-beta]\nbaseurl=https://pkg.cloudflareclient.com/rpm-beta/$releasever\n"), nil
+			},
+			cfMeshExec: func(_ context.Context, name string, args ...string) (string, error) {
+				cmd := strings.TrimSpace(name + " " + strings.Join(args, " "))
+				switch cmd {
+				case "rpm -q cloudflare-mesh":
+					return "cloudflare-mesh-2026.9.3927.0-1.x86_64", nil
+				case "dnf distro-sync -y --refresh cloudflare-mesh":
+					distroSynced = true
+					return "", nil
+				case "warp-cli --version":
+					return "warp-cli 2026.10.2792.1", nil
+				case "systemctl cat warp-svc":
+					return "[Unit]\n", nil
+				default:
+					return "", nil
+				}
+			},
+		}
+		r.hostInfo = hostStaticInfo{Distro: distroInfo{ID: "rocky", Version: "9.4", ServiceManager: "systemd"}}
+		resp := r.ensureCFMeshClientLocally(context.Background(), CFMeshInstallerEnsureRequest{
+			Channel: model.CFMeshChannelBeta,
+			Upgrade: true,
+		})
+		if !resp.OK || !distroSynced || fetchedURL != cfMeshRPMBetaRepoURL || resp.ClientChannel != model.CFMeshChannelBeta || resp.PackageName != "cloudflare-mesh" {
+			t.Fatalf("unexpected RPM beta upgrade result: resp=%+v fetchedURL=%q distroSynced=%v", resp, fetchedURL, distroSynced)
 		}
 	})
 }

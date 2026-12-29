@@ -39,21 +39,26 @@ var (
 )
 
 type CFMeshInstallerVersionResponse struct {
-	APIVersion   string `json:"api_version"`
-	AgentVersion string `json:"agent_version"`
-	AgentBuild   string `json:"agent_build"`
+	APIVersion   string   `json:"api_version"`
+	AgentVersion string   `json:"agent_version"`
+	AgentBuild   string   `json:"agent_build"`
+	Features     []string `json:"features,omitempty"`
 }
 
-// CFMeshInstallerEnsureRequest intentionally has NO fields: the local socket
-// only accepts fixed requests and strictly rejects arbitrary repos, package
-// names, paths, shell commands, or connector tokens.
-type CFMeshInstallerEnsureRequest struct{}
+// CFMeshInstallerEnsureRequest strictly accepts ONLY fixed enum/boolean fields:
+// the local socket never accepts arbitrary repos, package names, paths, shell
+// commands, or connector tokens.
+type CFMeshInstallerEnsureRequest struct {
+	Channel string `json:"channel,omitempty"`
+	Upgrade bool   `json:"upgrade,omitempty"`
+}
 
 type CFMeshInstallerEnsureResponse struct {
 	OK                  bool     `json:"ok"`
 	APIVersion          string   `json:"api_version"`
 	PackageName         string   `json:"package_name,omitempty"`
 	ClientVersion       string   `json:"client_version,omitempty"`
+	ClientChannel       string   `json:"client_channel,omitempty"`
 	FailureCode         string   `json:"failure_code,omitempty"`
 	Retryable           bool     `json:"retryable"`
 	MissingDependencies []string `json:"missing_dependencies,omitempty"`
@@ -317,16 +322,49 @@ func (r *Runner) checkCFMeshInstallerReady(ctx context.Context) bool {
 	return ok
 }
 
-func (r *Runner) callCFMeshInstallerEnsure(ctx context.Context) (CFMeshInstallerEnsureResponse, error) {
+func (r *Runner) callCFMeshInstallerEnsure(ctx context.Context, ensureReq CFMeshInstallerEnsureRequest) (CFMeshInstallerEnsureResponse, error) {
+	channel, err := normalizeCFMeshChannel(ensureReq.Channel)
+	if err != nil {
+		return CFMeshInstallerEnsureResponse{
+			OK:         false,
+			APIVersion: CFMeshInstallerAPIVersion,
+			Error:      err.Error(),
+		}, err
+	}
+	ensureReq.Channel = channel
+
 	socketPath := r.cfMeshInstallerSocket()
 	verCtx, verCancel := context.WithTimeout(ctx, 5*time.Second)
-	_, verErr := CheckCFMeshInstallerSocket(verCtx, socketPath)
+	verResp, verErr := CheckCFMeshInstallerSocket(verCtx, socketPath)
 	verCancel()
 	if verErr != nil {
 		return CFMeshInstallerEnsureResponse{}, fmt.Errorf("%w: %v", errCFMeshInstallerUnavailable, verErr)
 	}
+	if ensureReq.Upgrade || ensureReq.Channel != model.CFMeshChannelStable {
+		hasUpgradeFeature := false
+		for _, f := range verResp.Features {
+			if f == "upgrade" {
+				hasUpgradeFeature = true
+				break
+			}
+		}
+		if !hasUpgradeFeature {
+			return CFMeshInstallerEnsureResponse{}, fmt.Errorf("%w: 当前安装服务版本不支持切换通道或升级，请先升级 Agent", errCFMeshInstallerUnavailable)
+		}
+	}
+
+	var bodyBytes []byte
+	if ensureReq.Upgrade || ensureReq.Channel != model.CFMeshChannelStable {
+		bodyBytes, err = json.Marshal(ensureReq)
+		if err != nil {
+			return CFMeshInstallerEnsureResponse{}, err
+		}
+	} else {
+		bodyBytes = []byte(`{}`)
+	}
+
 	client := cfMeshInstallerHTTPClient(socketPath, 5*time.Minute)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://cf-mesh-installer/ensure-cf-mesh-client", bytes.NewReader([]byte(`{}`)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://cf-mesh-installer/ensure-cf-mesh-client", bytes.NewReader(bodyBytes))
 	if err != nil {
 		return CFMeshInstallerEnsureResponse{}, err
 	}
@@ -350,6 +388,7 @@ func (r *Runner) callCFMeshInstallerEnsure(ctx context.Context) (CFMeshInstaller
 }
 
 type cfMeshInflightCall struct {
+	req  CFMeshInstallerEnsureRequest
 	done chan struct{}
 	resp CFMeshInstallerEnsureResponse
 }
@@ -396,6 +435,7 @@ func (s *CFMeshInstallerServer) Handler() http.Handler {
 			APIVersion:   CFMeshInstallerAPIVersion,
 			AgentVersion: version.Version,
 			AgentBuild:   version.Build,
+			Features:     []string{"channel_switch", "upgrade"},
 		})
 	})
 	mux.HandleFunc("/ensure-cf-mesh-client", func(w http.ResponseWriter, r *http.Request) {
@@ -410,18 +450,18 @@ func (s *CFMeshInstallerServer) Handler() http.Handler {
 			http.Error(w, "invalid request body", http.StatusBadRequest)
 			return
 		}
+		var ensureReq CFMeshInstallerEnsureRequest
 		trimmed := strings.TrimSpace(string(body))
 		if trimmed != "" {
-			var req CFMeshInstallerEnsureRequest
 			dec := json.NewDecoder(strings.NewReader(trimmed))
 			dec.DisallowUnknownFields()
-			if err := dec.Decode(&req); err != nil {
+			if err := dec.Decode(&ensureReq); err != nil {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusBadRequest)
 				_ = json.NewEncoder(w).Encode(CFMeshInstallerEnsureResponse{
 					OK:         false,
 					APIVersion: CFMeshInstallerAPIVersion,
-					Error:      "安装服务仅接受固定空请求，拒绝自定义参数",
+					Error:      "安装服务仅接受受限枚举参数（channel/upgrade），拒绝自定义参数",
 				})
 				return
 			}
@@ -430,8 +470,20 @@ func (s *CFMeshInstallerServer) Handler() http.Handler {
 				return
 			}
 		}
+		channel, chErr := normalizeCFMeshChannel(ensureReq.Channel)
+		if chErr != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(CFMeshInstallerEnsureResponse{
+				OK:         false,
+				APIVersion: CFMeshInstallerAPIVersion,
+				Error:      chErr.Error(),
+			})
+			return
+		}
+		ensureReq.Channel = channel
 
-		resp := s.coalescedEnsure(r.Context())
+		resp := s.coalescedEnsure(r.Context(), ensureReq)
 		s.touchActivity()
 		w.Header().Set("Content-Type", "application/json")
 		if !resp.OK {
@@ -442,11 +494,45 @@ func (s *CFMeshInstallerServer) Handler() http.Handler {
 	return mux
 }
 
-func (s *CFMeshInstallerServer) coalescedEnsure(ctx context.Context) CFMeshInstallerEnsureResponse {
-	s.mu.Lock()
-	if s.inflight != nil {
-		call := s.inflight
+func (s *CFMeshInstallerServer) coalescedEnsure(ctx context.Context, req CFMeshInstallerEnsureRequest) CFMeshInstallerEnsureResponse {
+	for {
+		s.mu.Lock()
+		if s.inflight != nil {
+			call := s.inflight
+			same := call.req == req
+			s.mu.Unlock()
+			select {
+			case <-call.done:
+				if same {
+					return call.resp
+				}
+				continue
+			case <-ctx.Done():
+				return CFMeshInstallerEnsureResponse{
+					OK:          false,
+					APIVersion:  CFMeshInstallerAPIVersion,
+					FailureCode: model.CFMeshFailureAptBusy,
+					Retryable:   true,
+					Error:       "等待并发安装请求完成时超时",
+				}
+			}
+		}
+		call := &cfMeshInflightCall{req: req, done: make(chan struct{})}
+		s.inflight = call
 		s.mu.Unlock()
+
+		go func() {
+			execCtx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
+			defer cancel()
+			call.resp = s.executeEnsureUnderHostLock(execCtx, req)
+			close(call.done)
+			s.mu.Lock()
+			if s.inflight == call {
+				s.inflight = nil
+			}
+			s.mu.Unlock()
+		}()
+
 		select {
 		case <-call.done:
 			return call.resp
@@ -456,41 +542,13 @@ func (s *CFMeshInstallerServer) coalescedEnsure(ctx context.Context) CFMeshInsta
 				APIVersion:  CFMeshInstallerAPIVersion,
 				FailureCode: model.CFMeshFailureAptBusy,
 				Retryable:   true,
-				Error:       "等待并发安装请求完成时超时",
+				Error:       "等待安装任务完成超时，后台安装仍在继续，请稍后重试",
 			}
-		}
-	}
-	call := &cfMeshInflightCall{done: make(chan struct{})}
-	s.inflight = call
-	s.mu.Unlock()
-
-	go func() {
-		execCtx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
-		defer cancel()
-		call.resp = s.executeEnsureUnderHostLock(execCtx)
-		close(call.done)
-		s.mu.Lock()
-		if s.inflight == call {
-			s.inflight = nil
-		}
-		s.mu.Unlock()
-	}()
-
-	select {
-	case <-call.done:
-		return call.resp
-	case <-ctx.Done():
-		return CFMeshInstallerEnsureResponse{
-			OK:          false,
-			APIVersion:  CFMeshInstallerAPIVersion,
-			FailureCode: model.CFMeshFailureAptBusy,
-			Retryable:   true,
-			Error:       "等待安装任务完成超时，后台安装仍在继续，请稍后重试",
 		}
 	}
 }
 
-func (s *CFMeshInstallerServer) executeEnsureUnderHostLock(ctx context.Context) CFMeshInstallerEnsureResponse {
+func (s *CFMeshInstallerServer) executeEnsureUnderHostLock(ctx context.Context, req CFMeshInstallerEnsureRequest) CFMeshInstallerEnsureResponse {
 	lockFile, err := cfMeshAcquireInstallerLock(ctx, s.runner.cfMeshInstallerLock(), cfMeshInstallerLockWait)
 	if err != nil {
 		code := model.CFMeshFailureInstallFailed
@@ -507,7 +565,7 @@ func (s *CFMeshInstallerServer) executeEnsureUnderHostLock(ctx context.Context) 
 		}
 	}
 	defer cfMeshReleaseInstallerLock(lockFile)
-	return s.runner.ensureCFMeshClientLocally(ctx)
+	return s.runner.ensureCFMeshClientLocally(ctx, req)
 }
 
 func ServeCFMeshInstaller(ctx context.Context, r *Runner, socketPath string, idleTimeout time.Duration) error {

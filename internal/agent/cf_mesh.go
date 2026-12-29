@@ -32,13 +32,214 @@ const (
 	cfMeshDefaultInterface  = "CloudflareWARP"
 	cfMeshGPGKeyURL         = "https://pkg.cloudflareclient.com/pubkey.gpg"
 	cfMeshRPMRepoURL        = "https://pkg.cloudflareclient.com/cloudflare-warp-ascii.repo"
+	cfMeshRPMBetaRepoURL    = "https://pkg.cloudflareclient.com/cloudflare-warp-ascii-beta.repo"
 	cfMeshAPTKeyringPath    = "/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg"
 	cfMeshAPTSourcesPath    = "/etc/apt/sources.list.d/cloudflare-client.list"
 	cfMeshRPMRepoPath       = "/etc/yum.repos.d/cloudflare-warp.repo"
+	cfMeshMemoryGuardDir    = "/etc/systemd/system/warp-svc.service.d"
+	cfMeshMemoryGuardPath   = "/etc/systemd/system/warp-svc.service.d/oboard-memory-guard.conf"
+	cfMeshMemoryLimitMinMB  = 128
+	cfMeshMemoryLimitMaxMB  = 8192
 	cfMeshPublicProbeIPv4   = "8.8.8.8"
 	cfMeshPublicProbeIPv6   = "2001:4860:4860::8888"
 	cfMeshMaxErrorLen       = 512
 )
+
+func normalizeCFMeshChannel(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", model.CFMeshChannelStable:
+		return model.CFMeshChannelStable, nil
+	case model.CFMeshChannelBeta:
+		return model.CFMeshChannelBeta, nil
+	default:
+		return "", fmt.Errorf("不支持的 Cloudflare 客户端通道 %q（仅支持 stable 或 beta）", strings.TrimSpace(raw))
+	}
+}
+
+func validateCFMeshMemoryLimitMB(limitMB int) error {
+	if limitMB == 0 {
+		return nil
+	}
+	if limitMB < cfMeshMemoryLimitMinMB || limitMB > cfMeshMemoryLimitMaxMB {
+		return fmt.Errorf("warp-svc 内存上限须为 0（关闭）或 %d-%d MiB", cfMeshMemoryLimitMinMB, cfMeshMemoryLimitMaxMB)
+	}
+	return nil
+}
+
+func validPackageVersion(ver string) bool {
+	ver = strings.TrimSpace(ver)
+	if ver == "" || len(ver) > 96 || ver == "(none)" {
+		return false
+	}
+	for _, r := range ver {
+		if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+			r == '.' || r == '+' || r == '-' || r == '~' || r == ':' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func renderWarpMemoryGuardDropIn(limitMB int) string {
+	highMB := (limitMB * 80) / 100
+	if highMB < 64 {
+		highMB = 64
+	}
+	swapMaxMB := limitMB / 4
+	if swapMaxMB > 64 {
+		swapMaxMB = 64
+	}
+	if swapMaxMB < 16 {
+		swapMaxMB = 16
+	}
+	return fmt.Sprintf(`# Managed by OBoard CF Mesh memory guard
+[Service]
+MemoryAccounting=yes
+MemoryHigh=%dM
+MemoryMax=%dM
+MemorySwapMax=%dM
+OOMPolicy=kill
+Restart=always
+RestartSec=3
+`, highMB, limitMB, swapMaxMB)
+}
+
+func parseProcStatusMemory(content string) (memBytes, rssBytes, swapBytes int64) {
+	var rssAnonBytes int64
+	for _, line := range strings.Split(content, "\n") {
+		parts := strings.SplitN(line, ":", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		key := strings.TrimSpace(parts[0])
+		fields := strings.Fields(parts[1])
+		if len(fields) == 0 {
+			continue
+		}
+		kb, err := strconv.ParseInt(fields[0], 10, 64)
+		if err != nil || kb < 0 {
+			continue
+		}
+		bytesVal := kb * 1024
+		switch key {
+		case "RssAnon":
+			rssAnonBytes = bytesVal
+		case "VmRSS":
+			rssBytes = bytesVal
+		case "VmSwap":
+			swapBytes = bytesVal
+		}
+	}
+	if rssAnonBytes > 0 {
+		memBytes = rssAnonBytes + swapBytes
+	} else if rssBytes > 0 {
+		memBytes = rssBytes + swapBytes
+	}
+	return memBytes, rssBytes, swapBytes
+}
+
+func (r *Runner) detectCFMeshClientChannel() string {
+	if raw, err := os.ReadFile(r.cfMeshFSPath(cfMeshAPTSourcesPath)); err == nil {
+		for _, line := range strings.Split(string(raw), "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") || !strings.HasPrefix(trimmed, "deb ") {
+				continue
+			}
+			fields := strings.Fields(trimmed)
+			for _, f := range fields[1:] {
+				switch f {
+				case "beta":
+					return model.CFMeshChannelBeta
+				case "main":
+					return model.CFMeshChannelStable
+				}
+			}
+		}
+	}
+	if raw, err := os.ReadFile(r.cfMeshFSPath(cfMeshRPMRepoPath)); err == nil {
+		lower := strings.ToLower(string(raw))
+		if strings.Contains(lower, "rpm-beta") || strings.Contains(lower, "[cloudflare-warp-beta]") {
+			return model.CFMeshChannelBeta
+		}
+		if strings.Contains(lower, "pkg.cloudflareclient.com") {
+			return model.CFMeshChannelStable
+		}
+	}
+	return ""
+}
+
+func (r *Runner) detectWarpMemoryLimitMB() int {
+	raw, err := os.ReadFile(r.cfMeshFSPath(cfMeshMemoryGuardPath))
+	if err != nil {
+		return 0
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "MemoryMax=") {
+			continue
+		}
+		val := strings.TrimSpace(strings.TrimPrefix(trimmed, "MemoryMax="))
+		if strings.HasSuffix(val, "M") || strings.HasSuffix(val, "m") {
+			if n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimSuffix(val, "M"), "m")); err == nil && n > 0 {
+				return n
+			}
+		}
+		if strings.HasSuffix(val, "G") || strings.HasSuffix(val, "g") {
+			if n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimSuffix(val, "G"), "g")); err == nil && n > 0 {
+				return n * 1024
+			}
+		}
+	}
+	return 0
+}
+
+func (r *Runner) detectWarpMemoryStats(ctx context.Context) (memBytes, rssBytes, swapBytes int64) {
+	out, err := r.runCFMeshCommand(ctx, "systemctl", "show", "-p", "MainPID", "--value", "warp-svc")
+	if err != nil {
+		return 0, 0, 0
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(out))
+	if err != nil || pid <= 0 {
+		return 0, 0, 0
+	}
+	raw, err := os.ReadFile(r.cfMeshFSPath(fmt.Sprintf("/proc/%d/status", pid)))
+	if err != nil {
+		return 0, 0, 0
+	}
+	return parseProcStatusMemory(string(raw))
+}
+
+func (r *Runner) applyWarpMemoryGuard(ctx context.Context, limitMB int) (bool, error) {
+	if err := validateCFMeshMemoryLimitMB(limitMB); err != nil {
+		return false, err
+	}
+	guardPath := r.cfMeshFSPath(cfMeshMemoryGuardPath)
+	if limitMB == 0 {
+		if _, err := os.Stat(guardPath); errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		if err := os.Remove(guardPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, fmt.Errorf("移除 warp-svc 内存保护配置失败: %w", err)
+		}
+		_ = os.Remove(r.cfMeshFSPath(cfMeshMemoryGuardDir))
+		if out, err := r.runCFMeshCommand(ctx, "systemctl", "daemon-reload"); err != nil {
+			return true, fmt.Errorf("systemctl daemon-reload 失败: %v (%s)", err, boundedCFMeshError(out))
+		}
+		return true, nil
+	}
+	desired := renderWarpMemoryGuardDropIn(limitMB)
+	if existing, err := os.ReadFile(guardPath); err == nil && string(existing) == desired {
+		return false, nil
+	}
+	if err := writeRootUnitFileAtomic(guardPath, desired); err != nil {
+		return false, fmt.Errorf("写入 warp-svc 内存保护配置失败: %w", err)
+	}
+	if out, err := r.runCFMeshCommand(ctx, "systemctl", "daemon-reload"); err != nil {
+		return true, fmt.Errorf("systemctl daemon-reload 失败: %v (%s)", err, boundedCFMeshError(out))
+	}
+	return true, nil
+}
 
 type cfMeshCommandRunner func(ctx context.Context, name string, args ...string) (string, error)
 
@@ -301,6 +502,11 @@ func cfMeshHealthReportFromSnapshot(snap model.CFMeshManageTaskResult, st cfMesh
 		MeshIPv6:          snap.MeshIPv6,
 		InterfaceName:     snap.InterfaceName,
 		ClientVersion:     snap.ClientVersion,
+		ClientChannel:     snap.ClientChannel,
+		WarpMemoryBytes:   snap.WarpMemoryBytes,
+		WarpRSSBytes:      snap.WarpRSSBytes,
+		WarpSwapBytes:     snap.WarpSwapBytes,
+		WarpMemoryLimitMB: snap.WarpMemoryLimitMB,
 		RouteVerified:     snap.RouteVerified,
 		DNSVerified:       snap.DNSVerified,
 		ConflictReason:    snap.ConflictReason,
@@ -482,6 +688,10 @@ func (r *Runner) runCFMeshManageTask(ctx context.Context, payload model.CFMeshMa
 
 	case model.CFMeshActionInstall:
 		return r.installCFMeshClient(ctx, payload, meshCIDR, localPtr)
+	case model.CFMeshActionUpgradeClient:
+		return r.upgradeCFMeshClient(ctx, payload, meshCIDR, localPtr)
+	case model.CFMeshActionConfigureMemoryGuard:
+		return r.configureCFMeshMemoryGuard(ctx, payload, meshCIDR, localPtr)
 	case model.CFMeshActionRegister:
 		return r.registerCFMeshNode(ctx, payload, meshCIDR, localPtr)
 	case model.CFMeshActionConnect:
@@ -542,10 +752,13 @@ func (r *Runner) inspectCFMeshStateWithBaseline(
 
 	installed := r.cfMeshHasBinary("warp-cli")
 	res.Installed = installed
+	res.ClientChannel = r.detectCFMeshClientChannel()
+	res.WarpMemoryLimitMB = r.detectWarpMemoryLimitMB()
 	if installed {
 		if verOut, err := r.runCFMeshCommand(ctx, "warp-cli", "--version"); err == nil {
 			res.ClientVersion = parseWarpVersion(verOut)
 		}
+		res.WarpMemoryBytes, res.WarpRSSBytes, res.WarpSwapBytes = r.detectWarpMemoryStats(ctx)
 		if regOut, err := r.runCFMeshCommand(ctx, "warp-cli", "--accept-tos", "registration", "show"); err == nil {
 			reg, org, devID := parseWarpRegistration(regOut)
 			res.Registered = reg
@@ -616,12 +829,36 @@ func (r *Runner) installCFMeshClient(ctx context.Context, payload model.CFMeshMa
 		res.Error = res.ConflictReason
 		return res, errors.New(res.Error)
 	}
+	channel, chErr := normalizeCFMeshChannel(payload.ClientChannel)
+	if chErr != nil {
+		res.FailureCode = model.CFMeshFailureInstallFailed
+		res.Retryable = false
+		res.Error = chErr.Error()
+		return res, errors.New(res.Error)
+	}
+	if payload.ApplyMemoryGuard {
+		if err := validateCFMeshMemoryLimitMB(payload.WarpMemoryLimitMB); err != nil {
+			res.FailureCode = model.CFMeshFailureInstallFailed
+			res.Retryable = false
+			res.Error = err.Error()
+			return res, errors.New(res.Error)
+		}
+	}
 	if res.Installed {
 		if err := r.verifyCFMeshClientInstalled(ctx); err != nil {
 			res.FailureCode = model.CFMeshFailureInstallFailed
 			res.Retryable = true
 			res.Error = boundedCFMeshError("已安装的 Cloudflare 客户端校验失败: " + err.Error())
 			return res, errors.New(res.Error)
+		}
+		if payload.ApplyMemoryGuard {
+			if _, err := r.applyWarpMemoryGuard(ctx, payload.WarpMemoryLimitMB); err != nil {
+				res.FailureCode = model.CFMeshFailureInstallFailed
+				res.Retryable = true
+				res.Error = boundedCFMeshError(err.Error())
+				return res, errors.New(res.Error)
+			}
+			res.WarpMemoryLimitMB = r.detectWarpMemoryLimitMB()
 		}
 		res.OK = true
 		return res, nil
@@ -630,7 +867,10 @@ func (r *Runner) installCFMeshClient(ctx context.Context, payload model.CFMeshMa
 	// Uninstalled hosts NEVER run APT/RPM directly inside the hardened resident
 	// Agent process; they invoke the dedicated root-managed socket-activated
 	// oboard-cf-mesh-installer service and never fall back to in-process APT.
-	installResp, err := r.callCFMeshInstallerEnsure(ctx)
+	installResp, err := r.callCFMeshInstallerEnsure(ctx, CFMeshInstallerEnsureRequest{
+		Channel: channel,
+		Upgrade: false,
+	})
 	if err != nil {
 		if errors.Is(err, errCFMeshInstallerUnavailable) {
 			res.InstallerReady = false
@@ -654,12 +894,24 @@ func (r *Runner) installCFMeshClient(ctx context.Context, payload model.CFMeshMa
 		res.Error = boundedCFMeshError("软件包安装后校验失败: " + err.Error())
 		return res, errors.New(res.Error)
 	}
+	if payload.ApplyMemoryGuard {
+		if _, err := r.applyWarpMemoryGuard(ctx, payload.WarpMemoryLimitMB); err != nil {
+			res.FailureCode = model.CFMeshFailureInstallFailed
+			res.Retryable = true
+			res.PackageName = installedPkg
+			res.Error = boundedCFMeshError(err.Error())
+			return res, errors.New(res.Error)
+		}
+	}
 
 	after := r.inspectCFMeshState(ctx, payload.Organization, meshCIDR, local)
 	after.OperationID = payload.OperationID
 	after.Action = model.CFMeshActionInstall
 	after.Stage = "install_client"
 	after.PackageName = installedPkg
+	if after.ClientChannel == "" {
+		after.ClientChannel = firstNonEmptyString(installResp.ClientChannel, channel)
+	}
 	after.InstallerReady = true
 	if !after.Installed {
 		after.FailureCode = model.CFMeshFailureInstallFailed
@@ -671,12 +923,280 @@ func (r *Runner) installCFMeshClient(ctx context.Context, payload model.CFMeshMa
 	return after, nil
 }
 
-// ensureCFMeshClientLocally executes the fixed local package installation inside
-// the dedicated root-managed oboard-cf-mesh-installer service process.
-func (r *Runner) ensureCFMeshClientLocally(ctx context.Context) CFMeshInstallerEnsureResponse {
+func (r *Runner) ensureConnectedAndVerified(
+	ctx context.Context,
+	payload model.CFMeshManageTaskPayload,
+	meshCIDR string,
+	local *cfMeshLocalState,
+	baseline cfMeshRouteBaseline,
+	stage string,
+) (model.CFMeshManageTaskResult, error) {
+	if out, err := r.runCFMeshCommand(ctx, "ip", "-4", "route", "replace", "unreachable", meshCIDR, "metric", cfMeshFailClosedMetric); err != nil {
+		res := r.inspectCFMeshState(ctx, payload.Organization, meshCIDR, local)
+		res.OperationID = payload.OperationID
+		res.Action = payload.Action
+		res.Stage = stage
+		res.FailureCode = model.CFMeshFailureRouteVerification
+		res.Retryable = true
+		res.Error = boundedCFMeshError("配置 Mesh 故障封闭路由失败: " + redact.Text(out))
+		return res, errors.New(res.Error)
+	}
+	if out, err := r.runCFMeshCommand(ctx, "warp-cli", "--accept-tos", "connect"); err != nil {
+		res := r.inspectCFMeshState(ctx, payload.Organization, meshCIDR, local)
+		res.OperationID = payload.OperationID
+		res.Action = payload.Action
+		res.Stage = stage
+		res.FailureCode = model.CFMeshFailureRouteVerification
+		res.Retryable = true
+		res.Error = boundedCFMeshError("恢复 CF Mesh 连接失败: " + redact.Text(out))
+		return res, errors.New(res.Error)
+	}
+
+	var verified model.CFMeshManageTaskResult
+	var routeCheck cfMeshRouteCheckResult
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		verified = r.inspectCFMeshStateWithBaseline(ctx, payload.Organization, meshCIDR, local, &baseline, &routeCheck)
+		if verified.Connected && verified.MeshIP != "" && verified.RouteVerified && verified.DefaultRouteIntact {
+			break
+		}
+		if r.cfMeshExec != nil || time.Now().After(deadline) || ctx.Err() != nil {
+			break
+		}
+		time.Sleep(1 * time.Second)
+	}
+	verified.OperationID = payload.OperationID
+	verified.Action = payload.Action
+	verified.Stage = stage
+
+	rollbackDisconnect := func(reason string) (model.CFMeshManageTaskResult, error) {
+		_, _ = r.runCFMeshCommand(ctx, "warp-cli", "--accept-tos", "disconnect")
+		verified.Connected = false
+		verified.RouteVerified = false
+		verified.FailureCode = model.CFMeshFailureRouteVerification
+		verified.Retryable = true
+		verified.Error = boundedCFMeshError(reason)
+		return verified, errors.New(verified.Error)
+	}
+
+	if !verified.Connected {
+		return rollbackDisconnect("CF Mesh 客户端未能进入 Connected 状态，已自动断开本次连接")
+	}
+	if verified.MeshIP == "" {
+		return rollbackDisconnect("CF Mesh 已连接，但未检测到网段内的有效 Mesh IP 地址，已自动断开本次连接")
+	}
+	if !routeCheck.ok {
+		reason := routeCheck.errMsg
+		if reason == "" {
+			reason = "CF Mesh 实际路由核验未通过"
+		}
+		return rollbackDisconnect(reason + "；已自动断开本次连接以保护管理链路和公网出口，请检查 Split Tunnel（Include）配置")
+	}
+	if err := r.cfMeshCheckControllerDial(ctx, baseline.controllerDialAddr); err != nil {
+		verified.ControllerDialOK = false
+		return rollbackDisconnect(fmt.Sprintf("连接 CF Mesh 后无法新建到主控（%s）的管理连接: %v", baseline.controllerDialAddr, err))
+	}
+	verified.ControllerDialOK = true
+	verified.OK = true
+	return verified, nil
+}
+
+func (r *Runner) upgradeCFMeshClient(ctx context.Context, payload model.CFMeshManageTaskPayload, meshCIDR string, local *cfMeshLocalState) (model.CFMeshManageTaskResult, error) {
+	res := r.inspectCFMeshState(ctx, payload.Organization, meshCIDR, local)
+	res.OperationID = payload.OperationID
+	res.Action = model.CFMeshActionUpgradeClient
+	res.Stage = "upgrade_client"
+	if !res.DistroSupported {
+		res.FailureCode = model.CFMeshFailureUnsupportedSystem
+		res.Retryable = false
+		res.Error = res.UnsupportedReason
+		return res, errors.New(res.Error)
+	}
+	if !r.cfMeshIsRoot() {
+		res.FailureCode = model.CFMeshFailurePermissionDenied
+		res.Retryable = false
+		res.Error = "Agent 缺少 root 权限，无法升级 Cloudflare 客户端"
+		return res, errors.New(res.Error)
+	}
+	if res.ConflictReason != "" {
+		res.FailureCode = model.CFMeshFailureConflict
+		res.Retryable = false
+		res.Error = res.ConflictReason
+		return res, errors.New(res.Error)
+	}
+	channel, chErr := normalizeCFMeshChannel(payload.ClientChannel)
+	if chErr != nil {
+		res.FailureCode = model.CFMeshFailureInstallFailed
+		res.Retryable = false
+		res.Error = chErr.Error()
+		return res, errors.New(res.Error)
+	}
+	if payload.ApplyMemoryGuard {
+		if err := validateCFMeshMemoryLimitMB(payload.WarpMemoryLimitMB); err != nil {
+			res.FailureCode = model.CFMeshFailureInstallFailed
+			res.Retryable = false
+			res.Error = err.Error()
+			return res, errors.New(res.Error)
+		}
+	}
+
+	wasConnected := res.Connected
+	shouldConnect := wasConnected || (local != nil && !local.DesiredDisabled && res.Registered)
+	baseline := r.captureCFMeshRouteBaseline(ctx)
+
+	installResp, err := r.callCFMeshInstallerEnsure(ctx, CFMeshInstallerEnsureRequest{
+		Channel: channel,
+		Upgrade: true,
+	})
+	if err != nil {
+		if errors.Is(err, errCFMeshInstallerUnavailable) {
+			res.InstallerReady = false
+			res.FailureCode = model.CFMeshFailureInstallerUnavailable
+			res.Retryable = false
+			res.Error = boundedCFMeshError(err.Error())
+			return res, errors.New(res.Error)
+		}
+		res.FailureCode = firstNonEmptyString(installResp.FailureCode, model.CFMeshFailureInstallFailed)
+		res.Retryable = installResp.Retryable
+		res.MissingDependencies = installResp.MissingDependencies
+		res.Error = boundedCFMeshError(firstNonEmptyString(installResp.Error, err.Error()))
+		return res, errors.New(res.Error)
+	}
+
+	if err := r.verifyCFMeshClientInstalled(ctx); err != nil {
+		res.FailureCode = model.CFMeshFailureInstallFailed
+		res.Retryable = true
+		res.PackageName = installResp.PackageName
+		res.Error = boundedCFMeshError("升级后校验 Cloudflare 客户端失败: " + err.Error())
+		return res, errors.New(res.Error)
+	}
+
+	guardChanged := false
+	if payload.ApplyMemoryGuard {
+		changed, guardErr := r.applyWarpMemoryGuard(ctx, payload.WarpMemoryLimitMB)
+		if guardErr != nil {
+			res.FailureCode = model.CFMeshFailureInstallFailed
+			res.Retryable = true
+			res.PackageName = installResp.PackageName
+			res.Error = boundedCFMeshError(guardErr.Error())
+			return res, errors.New(res.Error)
+		}
+		guardChanged = changed
+	}
+
+	if guardChanged || payload.RestartService {
+		if out, restartErr := r.runCFMeshCommand(ctx, "systemctl", "restart", "warp-svc"); restartErr != nil {
+			res.FailureCode = model.CFMeshFailureInstallFailed
+			res.Retryable = true
+			res.PackageName = installResp.PackageName
+			res.Error = boundedCFMeshError("重启 warp-svc 失败: " + redact.Text(out))
+			return res, errors.New(res.Error)
+		}
+	} else {
+		_, _ = r.runCFMeshCommand(ctx, "systemctl", "enable", "--now", "warp-svc")
+	}
+
+	if shouldConnect {
+		verified, connErr := r.ensureConnectedAndVerified(ctx, payload, meshCIDR, local, baseline, "upgrade_client")
+		verified.PackageName = installResp.PackageName
+		if verified.ClientChannel == "" {
+			verified.ClientChannel = firstNonEmptyString(installResp.ClientChannel, channel)
+		}
+		verified.InstallerReady = true
+		return verified, connErr
+	}
+
+	after := r.inspectCFMeshState(ctx, payload.Organization, meshCIDR, local)
+	after.OperationID = payload.OperationID
+	after.Action = model.CFMeshActionUpgradeClient
+	after.Stage = "upgrade_client"
+	after.PackageName = installResp.PackageName
+	if after.ClientChannel == "" {
+		after.ClientChannel = firstNonEmptyString(installResp.ClientChannel, channel)
+	}
+	after.InstallerReady = true
+	after.OK = true
+	return after, nil
+}
+
+func (r *Runner) configureCFMeshMemoryGuard(ctx context.Context, payload model.CFMeshManageTaskPayload, meshCIDR string, local *cfMeshLocalState) (model.CFMeshManageTaskResult, error) {
+	res := r.inspectCFMeshState(ctx, payload.Organization, meshCIDR, local)
+	res.OperationID = payload.OperationID
+	res.Action = model.CFMeshActionConfigureMemoryGuard
+	res.Stage = "configure_memory_guard"
+	if !r.cfMeshIsRoot() {
+		res.FailureCode = model.CFMeshFailurePermissionDenied
+		res.Retryable = false
+		res.Error = "Agent 缺少 root 权限，无法配置 warp-svc 内存保护"
+		return res, errors.New(res.Error)
+	}
+	if !res.Installed {
+		res.FailureCode = model.CFMeshFailureInstallFailed
+		res.Retryable = false
+		res.Error = "尚未安装 Cloudflare 客户端（未找到 warp-cli）"
+		return res, errors.New(res.Error)
+	}
+	if res.ConflictReason != "" {
+		res.FailureCode = model.CFMeshFailureConflict
+		res.Retryable = false
+		res.Error = res.ConflictReason
+		return res, errors.New(res.Error)
+	}
+	if err := validateCFMeshMemoryLimitMB(payload.WarpMemoryLimitMB); err != nil {
+		res.FailureCode = model.CFMeshFailureInstallFailed
+		res.Retryable = false
+		res.Error = err.Error()
+		return res, errors.New(res.Error)
+	}
+
+	wasConnected := res.Connected
+	shouldConnect := wasConnected || (local != nil && !local.DesiredDisabled && res.Registered)
+	baseline := r.captureCFMeshRouteBaseline(ctx)
+
+	changed, err := r.applyWarpMemoryGuard(ctx, payload.WarpMemoryLimitMB)
+	if err != nil {
+		res.FailureCode = model.CFMeshFailureInstallFailed
+		res.Retryable = true
+		res.Error = boundedCFMeshError(err.Error())
+		return res, errors.New(res.Error)
+	}
+
+	if changed || payload.RestartService {
+		if out, restartErr := r.runCFMeshCommand(ctx, "systemctl", "restart", "warp-svc"); restartErr != nil {
+			res.FailureCode = model.CFMeshFailureInstallFailed
+			res.Retryable = true
+			res.Error = boundedCFMeshError("重启 warp-svc 使内存上限生效失败: " + redact.Text(out))
+			return res, errors.New(res.Error)
+		}
+		if shouldConnect {
+			return r.ensureConnectedAndVerified(ctx, payload, meshCIDR, local, baseline, "configure_memory_guard")
+		}
+	}
+
+	after := r.inspectCFMeshState(ctx, payload.Organization, meshCIDR, local)
+	after.OperationID = payload.OperationID
+	after.Action = model.CFMeshActionConfigureMemoryGuard
+	after.Stage = "configure_memory_guard"
+	after.OK = true
+	return after, nil
+}
+
+// ensureCFMeshClientLocally executes the fixed local package installation or
+// channel switch/upgrade inside the dedicated root-managed oboard-cf-mesh-installer
+// service process.
+func (r *Runner) ensureCFMeshClientLocally(ctx context.Context, req CFMeshInstallerEnsureRequest) CFMeshInstallerEnsureResponse {
 	resp := CFMeshInstallerEnsureResponse{
 		APIVersion: CFMeshInstallerAPIVersion,
 	}
+	channel, chErr := normalizeCFMeshChannel(req.Channel)
+	if chErr != nil {
+		resp.FailureCode = model.CFMeshFailureInstallFailed
+		resp.Retryable = false
+		resp.Error = chErr.Error()
+		return resp
+	}
+	resp.ClientChannel = channel
+
 	osName, archName := r.cfMeshHostOSArch()
 	supported, unsupportedReason := checkCFMeshDistroSupport(
 		osName, archName, r.hostInfo.Distro.ID, r.hostInfo.Distro.Version, r.hostInfo.Distro.ServiceManager,
@@ -693,11 +1213,15 @@ func (r *Runner) ensureCFMeshClientLocally(ctx context.Context) CFMeshInstallerE
 		resp.Error = "安装服务缺少 root 权限，无法安装 Cloudflare 客户端"
 		return resp
 	}
-	// Preserve any already-installed client without uninstalling or replacing it.
-	if r.cfMeshHasBinary("warp-cli") {
+	// Preserve any already-installed client without uninstalling or replacing it
+	// during ordinary activation (req.Upgrade == false).
+	if !req.Upgrade && r.cfMeshHasBinary("warp-cli") {
 		if err := r.verifyCFMeshClientInstalled(ctx); err == nil {
 			if verOut, verErr := r.runCFMeshCommand(ctx, "warp-cli", "--version"); verErr == nil {
 				resp.ClientVersion = parseWarpVersion(verOut)
+			}
+			if detected := r.detectCFMeshClientChannel(); detected != "" {
+				resp.ClientChannel = detected
 			}
 			resp.OK = true
 			return resp
@@ -718,9 +1242,9 @@ func (r *Runner) ensureCFMeshClientLocally(ctx context.Context) CFMeshInstallerE
 			resp.Error = "无法识别 Debian/Ubuntu 发行版代号（VERSION_CODENAME）"
 			return resp
 		}
-		installedPkg, installErr = r.installCloudflareAptPackage(ctx, codename)
+		installedPkg, installErr = r.installCloudflareAptPackage(ctx, codename, channel, req.Upgrade)
 	case "rhel", "rocky", "almalinux", "centos", "ol", "fedora":
-		installedPkg, installErr = r.installCloudflareRPMPackage(ctx)
+		installedPkg, installErr = r.installCloudflareRPMPackage(ctx, channel, req.Upgrade)
 	default:
 		resp.FailureCode = model.CFMeshFailureUnsupportedSystem
 		resp.Retryable = false
@@ -757,6 +1281,9 @@ func (r *Runner) ensureCFMeshClientLocally(ctx context.Context) CFMeshInstallerE
 	}
 	if verOut, verErr := r.runCFMeshCommand(ctx, "warp-cli", "--version"); verErr == nil {
 		resp.ClientVersion = parseWarpVersion(verOut)
+	}
+	if detected := r.detectCFMeshClientChannel(); detected != "" {
+		resp.ClientChannel = detected
 	}
 	resp.PackageName = installedPkg
 	resp.OK = true
@@ -821,9 +1348,17 @@ func (r *Runner) verifyCFMeshKeyringReadableByApt(ctx context.Context, path stri
 	return cfMeshVerifyKeyringReadableByAptOS(ctx, path)
 }
 
-func (r *Runner) installCloudflareAptPackage(ctx context.Context, codename string) (string, error) {
+func (r *Runner) installCloudflareAptPackage(ctx context.Context, codename, channel string, upgrade bool) (string, error) {
 	if !validCodename(codename) {
 		return "", errors.New("invalid distro codename")
+	}
+	channel, err := normalizeCFMeshChannel(channel)
+	if err != nil {
+		return "", err
+	}
+	component := "main"
+	if channel == model.CFMeshChannelBeta {
+		component = "beta"
 	}
 
 	// Ensure prerequisites (gnupg, ca-certificates) are installed from the
@@ -948,16 +1483,21 @@ func (r *Runner) installCloudflareAptPackage(ctx context.Context, codename strin
 	if err := os.MkdirAll(sourcesDir, 0o755); err != nil {
 		return "", err
 	}
-	_, prevSourcesErr := os.Stat(sourcesPath)
+	prevSources, prevSourcesErr := os.ReadFile(sourcesPath)
 	sourcesExisted := prevSourcesErr == nil
-	repoLine := fmt.Sprintf("deb [signed-by=%s] https://pkg.cloudflareclient.com/ %s main\n", cfMeshAPTKeyringPath, codename)
+	restoreSources := func() {
+		if sourcesExisted {
+			_ = writeRootUnitFileAtomic(sourcesPath, string(prevSources))
+		} else {
+			_ = os.Remove(sourcesPath)
+		}
+	}
+	repoLine := fmt.Sprintf("deb [signed-by=%s] https://pkg.cloudflareclient.com/ %s %s\n", cfMeshAPTKeyringPath, codename, component)
 	if err := writeRootUnitFileAtomic(sourcesPath, repoLine); err != nil {
 		return "", err
 	}
 	if out, err := r.runCFMeshCommand(ctx, "apt-get", "update", "-qq"); err != nil {
-		if !sourcesExisted {
-			_ = os.Remove(sourcesPath)
-		}
+		restoreSources()
 		code, retryable := classifyAptCommandError(out, err)
 		return "", &cfMeshTypedError{
 			Code:      code,
@@ -965,8 +1505,23 @@ func (r *Runner) installCloudflareAptPackage(ctx context.Context, codename strin
 			Err:       fmt.Errorf("apt-get update: %v (%s)", err, boundedCFMeshError(out)),
 		}
 	}
-	pkgName := r.selectCloudflareAptPackage(ctx)
-	if out, err := r.runCFMeshCommand(ctx, "apt-get", "install", "-y", "-qq", pkgName); err != nil {
+	pkgName := ""
+	if upgrade {
+		pkgName = r.detectInstalledCloudflareAptPackage(ctx)
+	}
+	if pkgName == "" {
+		pkgName = r.selectCloudflareAptPackage(ctx)
+	}
+	installArgs := []string{"install", "-y", "-qq", pkgName}
+	if upgrade {
+		if candidate := r.selectCloudflareAptCandidateVersion(ctx, pkgName); candidate != "" {
+			installArgs = []string{"install", "-y", "-qq", "--allow-downgrades", pkgName + "=" + candidate}
+		}
+	}
+	if out, err := r.runCFMeshCommand(ctx, "apt-get", installArgs...); err != nil {
+		if upgrade {
+			restoreSources()
+		}
 		code, retryable := classifyAptCommandError(out, err)
 		return "", &cfMeshTypedError{
 			Code:      code,
@@ -975,6 +1530,58 @@ func (r *Runner) installCloudflareAptPackage(ctx context.Context, codename strin
 		}
 	}
 	return pkgName, nil
+}
+
+func (r *Runner) detectInstalledCloudflareAptPackage(ctx context.Context) string {
+	for _, candidate := range []string{"cloudflare-mesh", "cloudflare-warp"} {
+		out, err := r.runCFMeshCommand(ctx, "dpkg-query", "-W", "-f=${Status}\n", candidate)
+		if err == nil && strings.Contains(strings.ToLower(out), "install ok installed") {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func (r *Runner) selectCloudflareAptCandidateVersion(ctx context.Context, pkgName string) string {
+	out, err := r.runCFMeshCommand(ctx, "apt-cache", "policy", pkgName)
+	if err != nil {
+		return ""
+	}
+	// Prefer an explicit version advertised by pkg.cloudflareclient.com in the
+	// version table (so switching beta -> stable picks the main repo version even
+	// when a newer beta version is currently installed).
+	lines := strings.Split(out, "\n")
+	for i, line := range lines {
+		if strings.Contains(line, "pkg.cloudflareclient.com") && i > 0 {
+			for j := i - 1; j >= 0; j-- {
+				prev := strings.TrimSpace(lines[j])
+				if prev == "" || strings.HasPrefix(prev, "500 ") || strings.HasPrefix(prev, "100 ") {
+					continue
+				}
+				fields := strings.Fields(prev)
+				ver := ""
+				if len(fields) >= 2 && fields[0] == "***" {
+					ver = fields[1]
+				} else if len(fields) >= 1 {
+					ver = fields[0]
+				}
+				if validPackageVersion(ver) {
+					return ver
+				}
+				break
+			}
+		}
+	}
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "Candidate:") {
+			ver := strings.TrimSpace(strings.TrimPrefix(trimmed, "Candidate:"))
+			if validPackageVersion(ver) {
+				return ver
+			}
+		}
+	}
+	return ""
 }
 
 func (r *Runner) selectCloudflareAptPackage(ctx context.Context) string {
@@ -986,6 +1593,15 @@ func (r *Runner) selectCloudflareAptPackage(ctx context.Context) string {
 	return "cloudflare-warp"
 }
 
+func (r *Runner) detectInstalledCloudflareRPMPackage(ctx context.Context) string {
+	for _, candidate := range []string{"cloudflare-mesh", "cloudflare-warp"} {
+		if _, err := r.runCFMeshCommand(ctx, "rpm", "-q", candidate); err == nil {
+			return candidate
+		}
+	}
+	return ""
+}
+
 func (r *Runner) selectCloudflareRPMPackage(ctx context.Context, pkgMgr string) string {
 	out, err := r.runCFMeshCommand(ctx, pkgMgr, "info", "cloudflare-mesh")
 	if err == nil && strings.TrimSpace(out) != "" {
@@ -994,7 +1610,11 @@ func (r *Runner) selectCloudflareRPMPackage(ctx context.Context, pkgMgr string) 
 	return "cloudflare-warp"
 }
 
-func (r *Runner) installCloudflareRPMPackage(ctx context.Context) (string, error) {
+func (r *Runner) installCloudflareRPMPackage(ctx context.Context, channel string, upgrade bool) (string, error) {
+	channel, err := normalizeCFMeshChannel(channel)
+	if err != nil {
+		return "", err
+	}
 	pkgMgr := "dnf"
 	if !r.cfMeshHasBinary("dnf") {
 		if r.cfMeshHasBinary("yum") {
@@ -1022,7 +1642,11 @@ func (r *Runner) installCloudflareRPMPackage(ctx context.Context) (string, error
 			}
 		}
 	}
-	repoData, err := r.cfMeshFetchHTTPS(ctx, cfMeshRPMRepoURL, 1<<20)
+	repoURL := cfMeshRPMRepoURL
+	if channel == model.CFMeshChannelBeta {
+		repoURL = cfMeshRPMBetaRepoURL
+	}
+	repoData, err := r.cfMeshFetchHTTPS(ctx, repoURL, 1<<20)
 	if err != nil {
 		return "", fmt.Errorf("下载 Cloudflare RPM 源配置失败: %w", err)
 	}
@@ -1030,10 +1654,33 @@ func (r *Runner) installCloudflareRPMPackage(ctx context.Context) (string, error
 	if err := os.MkdirAll(filepath.Dir(repoPath), 0o755); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(repoPath, repoData, 0o644); err != nil {
+	prevRepo, prevRepoErr := os.ReadFile(repoPath)
+	repoExisted := prevRepoErr == nil
+	restoreRepo := func() {
+		if repoExisted {
+			_ = writeRootUnitFileAtomic(repoPath, string(prevRepo))
+		} else {
+			_ = os.Remove(repoPath)
+		}
+	}
+	if err := writeRootUnitFileAtomic(repoPath, string(repoData)); err != nil {
 		return "", err
 	}
-	pkgName := r.selectCloudflareRPMPackage(ctx, pkgMgr)
+	pkgName := ""
+	if upgrade {
+		pkgName = r.detectInstalledCloudflareRPMPackage(ctx)
+	}
+	if pkgName == "" {
+		pkgName = r.selectCloudflareRPMPackage(ctx, pkgMgr)
+	}
+	if upgrade {
+		_, _ = r.runCFMeshCommand(ctx, pkgMgr, "clean", "expire-cache")
+		if out, err := r.runCFMeshCommand(ctx, pkgMgr, "distro-sync", "-y", "--refresh", pkgName); err != nil {
+			restoreRepo()
+			return "", fmt.Errorf("%s distro-sync %s: %v (%s)", pkgMgr, pkgName, err, boundedCFMeshError(out))
+		}
+		return pkgName, nil
+	}
 	if out, err := r.runCFMeshCommand(ctx, pkgMgr, "install", "-y", pkgName); err != nil {
 		return "", fmt.Errorf("%s install %s: %v (%s)", pkgMgr, pkgName, err, boundedCFMeshError(out))
 	}
@@ -1160,6 +1807,19 @@ func (r *Runner) connectCFMeshNode(ctx context.Context, payload model.CFMeshMana
 	// Capture pre-connect route baseline (enabled IPv4/IPv6 families and resolved
 	// Controller IPs) so post-connect checks verify policy routing against reality.
 	baseline := r.captureCFMeshRouteBaseline(ctx)
+
+	if payload.ApplyMemoryGuard {
+		changed, err := r.applyWarpMemoryGuard(ctx, payload.WarpMemoryLimitMB)
+		if err != nil {
+			res.FailureCode = model.CFMeshFailureInstallFailed
+			res.Retryable = true
+			res.Error = boundedCFMeshError(err.Error())
+			return res, errors.New(res.Error)
+		}
+		if changed {
+			_, _ = r.runCFMeshCommand(ctx, "systemctl", "restart", "warp-svc")
+		}
+	}
 
 	_, _ = r.runCFMeshCommand(ctx, "systemctl", "enable", "--now", "warp-svc")
 
@@ -1299,6 +1959,7 @@ func (r *Runner) removeCFMeshNode(ctx context.Context, payload model.CFMeshManag
 		}
 	}
 	_, _ = r.runCFMeshCommand(ctx, "ip", "-4", "route", "del", "unreachable", meshCIDR, "metric", cfMeshFailClosedMetric)
+	_, _ = r.applyWarpMemoryGuard(ctx, 0)
 	r.clearCFMeshLocalState()
 
 	after := r.inspectCFMeshState(ctx, payload.Organization, meshCIDR, nil)

@@ -1995,7 +1995,8 @@ func (r *Runner) executeAgentTask(task model.AgentTask) (string, string) {
 			return "failed", jsonResult(err.Error())
 		}
 		timeout := 90 * time.Second
-		if strings.EqualFold(strings.TrimSpace(payload.Action), model.CFMeshActionInstall) {
+		actionLower := strings.ToLower(strings.TrimSpace(payload.Action))
+		if actionLower == model.CFMeshActionInstall || actionLower == model.CFMeshActionUpgradeClient {
 			timeout = 6 * time.Minute
 		}
 		taskCtx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -4055,6 +4056,7 @@ func (r *Runner) agentCapabilities(kernelCapabilities []string) []string {
 		model.AgentCapabilityPortForwardCluster,
 		model.AgentCapabilityTunnelPreflight,
 		model.AgentCapabilityCFMesh,
+		model.AgentCapabilityCFMeshClientManage,
 		model.AgentCapabilityCFMeshLatency)
 	if detectTunnelCapabilities()["wireguard"] {
 		capabilities = append(capabilities, model.AgentCapabilityTunnelWireGuard)
