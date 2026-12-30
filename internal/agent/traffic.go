@@ -44,15 +44,16 @@ const (
 var coreAPISocket = defaultCoreAPISocket()
 
 type trafficSnapshotItem struct {
-	Key          string `json:"key"`
-	CounterEpoch string `json:"counter_epoch,omitempty"`
-	Source       string `json:"source,omitempty"`
-	UserID       int64  `json:"user_id"`
-	InboundID    int64  `json:"inbound_id"`
-	PathID       int64  `json:"path_id"`
-	PeriodKey    string `json:"period_key"`
-	Upload       int64  `json:"upload_bytes"`
-	Download     int64  `json:"download_bytes"`
+	Billing      []model.BillingMark `json:"billing_marks,omitempty"`
+	Key          string              `json:"key"`
+	CounterEpoch string              `json:"counter_epoch,omitempty"`
+	Source       string              `json:"source,omitempty"`
+	UserID       int64               `json:"user_id"`
+	InboundID    int64               `json:"inbound_id"`
+	PathID       int64               `json:"path_id"`
+	PeriodKey    string              `json:"period_key"`
+	Upload       int64               `json:"upload_bytes"`
+	Download     int64               `json:"download_bytes"`
 }
 
 type trafficLocalState struct {
@@ -70,19 +71,20 @@ type trafficLocalState struct {
 }
 
 type trafficStreamState struct {
-	Source           string `json:"source"`
-	SnapshotKey      string `json:"snapshot_key,omitempty"`
-	CounterEpoch     string `json:"counter_epoch"`
-	PeriodKey        string `json:"period_key"`
-	UserID           int64  `json:"user_id"`
-	InboundID        int64  `json:"inbound_id,omitempty"`
-	PathID           int64  `json:"path_id,omitempty"`
-	ObservedUpload   int64  `json:"observed_upload"`
-	ObservedDownload int64  `json:"observed_download"`
-	AcceptedUpload   int64  `json:"accepted_upload"`
-	AcceptedDownload int64  `json:"accepted_download"`
-	Status           string `json:"status"`
-	LastError        string `json:"last_error,omitempty"`
+	Billing          []model.BillingMark `json:"billing_marks,omitempty"`
+	Source           string              `json:"source"`
+	SnapshotKey      string              `json:"snapshot_key,omitempty"`
+	CounterEpoch     string              `json:"counter_epoch"`
+	PeriodKey        string              `json:"period_key"`
+	UserID           int64               `json:"user_id"`
+	InboundID        int64               `json:"inbound_id,omitempty"`
+	PathID           int64               `json:"path_id,omitempty"`
+	ObservedUpload   int64               `json:"observed_upload"`
+	ObservedDownload int64               `json:"observed_download"`
+	AcceptedUpload   int64               `json:"accepted_upload"`
+	AcceptedDownload int64               `json:"accepted_download"`
+	Status           string              `json:"status"`
+	LastError        string              `json:"last_error,omitempty"`
 	// LastObservedAt dates the last local counter snapshot that carried this
 	// stream. It is what lets a stream whose inbound or user is gone leave the
 	// state file; without it, every stream this Agent ever saw was resent in
@@ -140,21 +142,22 @@ func (s *trafficStreamState) resetRebase() {
 }
 
 type trafficPendingRange struct {
-	ReportID     string `json:"report_id"`
-	Source       string `json:"source"`
-	StreamID     string `json:"stream_id"`
-	CounterEpoch string `json:"counter_epoch"`
-	PeriodKey    string `json:"period_key"`
-	UserID       int64  `json:"user_id"`
-	InboundID    *int64 `json:"inbound_id,omitempty"`
-	PathID       *int64 `json:"path_id,omitempty"`
-	FromUpload   int64  `json:"from_upload_bytes"`
-	ToUpload     int64  `json:"to_upload_bytes"`
-	FromDownload int64  `json:"from_download_bytes"`
-	ToDownload   int64  `json:"to_download_bytes"`
-	StartedAt    string `json:"started_at"`
-	EndedAt      string `json:"ended_at"`
-	SnapshotKey  string `json:"snapshot_key,omitempty"`
+	Billing      []model.BillingMark `json:"billing_marks,omitempty"`
+	ReportID     string              `json:"report_id"`
+	Source       string              `json:"source"`
+	StreamID     string              `json:"stream_id"`
+	CounterEpoch string              `json:"counter_epoch"`
+	PeriodKey    string              `json:"period_key"`
+	UserID       int64               `json:"user_id"`
+	InboundID    *int64              `json:"inbound_id,omitempty"`
+	PathID       *int64              `json:"path_id,omitempty"`
+	FromUpload   int64               `json:"from_upload_bytes"`
+	ToUpload     int64               `json:"to_upload_bytes"`
+	FromDownload int64               `json:"from_download_bytes"`
+	ToDownload   int64               `json:"to_download_bytes"`
+	StartedAt    string              `json:"started_at"`
+	EndedAt      string              `json:"ended_at"`
+	SnapshotKey  string              `json:"snapshot_key,omitempty"`
 }
 
 type trafficSyncState struct {
@@ -186,20 +189,21 @@ type trafficPendingReport struct {
 }
 
 type trafficLedgerReportItem struct {
-	ReportID     string `json:"report_id"`
-	Source       string `json:"source"`
-	StreamID     string `json:"stream_id"`
-	CounterEpoch string `json:"counter_epoch"`
-	PeriodKey    string `json:"period_key"`
-	UserID       int64  `json:"user_id"`
-	InboundID    *int64 `json:"inbound_id,omitempty"`
-	PathID       *int64 `json:"path_id,omitempty"`
-	FromUpload   int64  `json:"from_upload_bytes"`
-	ToUpload     int64  `json:"to_upload_bytes"`
-	FromDownload int64  `json:"from_download_bytes"`
-	ToDownload   int64  `json:"to_download_bytes"`
-	StartedAt    string `json:"started_at"`
-	EndedAt      string `json:"ended_at"`
+	Billing      []model.BillingMark `json:"billing_marks,omitempty"`
+	ReportID     string              `json:"report_id"`
+	Source       string              `json:"source"`
+	StreamID     string              `json:"stream_id"`
+	CounterEpoch string              `json:"counter_epoch"`
+	PeriodKey    string              `json:"period_key"`
+	UserID       int64               `json:"user_id"`
+	InboundID    *int64              `json:"inbound_id,omitempty"`
+	PathID       *int64              `json:"path_id,omitempty"`
+	FromUpload   int64               `json:"from_upload_bytes"`
+	ToUpload     int64               `json:"to_upload_bytes"`
+	FromDownload int64               `json:"from_download_bytes"`
+	ToDownload   int64               `json:"to_download_bytes"`
+	StartedAt    string              `json:"started_at"`
+	EndedAt      string              `json:"ended_at"`
 }
 
 type trafficStreamWire struct {
@@ -561,6 +565,15 @@ func (r *Runner) observeTrafficSnapshotLocked(state *trafficLocalState, items []
 		}
 		stream.CounterEpoch = item.CounterEpoch
 		stream.PeriodKey = period
+		stream.Billing = item.Billing
+		if stream.BaseUpload != 0 || stream.BaseDownload != 0 {
+			stream.Billing = slices.Clone(item.Billing)
+			for j := range stream.Billing {
+				m := &stream.Billing[j]
+				m.Upload = max(0, m.Upload-stream.BaseUpload)
+				m.Download = max(0, m.Download-stream.BaseDownload)
+			}
+		}
 		stream.ObservedUpload = ledgerUpload
 		stream.ObservedDownload = ledgerDownload
 		if recovering || state.RecoveryRequired {
@@ -629,7 +642,7 @@ func trafficStreamHasPending(state *trafficLocalState, streamID, snapshotKey str
 // queueTrafficRangeLocked queues the range from the stream's accepted
 // checkpoint to the given ledger position under the stream's ledger identity.
 func (r *Runner) queueTrafficRangeLocked(state *trafficLocalState, streamID string, stream *trafficStreamState, toUpload, toDownload int64, now string) {
-	report := &trafficPendingRange{
+	report := &trafficPendingRange{Billing: stream.Billing,
 		Source: stream.Source, StreamID: streamID, CounterEpoch: stream.ledgerEpoch(), PeriodKey: stream.PeriodKey,
 		UserID: stream.UserID, FromUpload: stream.AcceptedUpload, ToUpload: toUpload,
 		FromDownload: stream.AcceptedDownload, ToDownload: toDownload,
@@ -888,7 +901,19 @@ func (r *Runner) reportTrafficLedger(ctx context.Context, state *trafficLocalSta
 			reportedRegressions[stream.StreamID] = true
 		}
 	}
+	var billingAck []int64
+	for _, p := range state.Policies {
+		if p.Billing != nil {
+			for _, v := range p.Billing.Rates {
+				if v.From == 0 {
+					billingAck = append(billingAck, v.Revision)
+				}
+			}
+		}
+	}
+	slices.Sort(billingAck)
 	req := map[string]any{
+		"billing_ack":       billingAck,
 		"agent_instance_id": state.AgentInstanceID,
 		"streams":           streams,
 		"reports":           trafficLedgerReportBatch(state.PendingReports),
@@ -1103,7 +1128,7 @@ func trafficLedgerReportBatch(pending map[string]*trafficPendingRange) []traffic
 			continue
 		}
 		out = append(out, trafficLedgerReportItem{
-			ReportID: report.ReportID, Source: report.Source, StreamID: report.StreamID, CounterEpoch: report.CounterEpoch,
+			Billing: report.Billing, ReportID: report.ReportID, Source: report.Source, StreamID: report.StreamID, CounterEpoch: report.CounterEpoch,
 			PeriodKey: report.PeriodKey, UserID: report.UserID, InboundID: report.InboundID, PathID: report.PathID,
 			FromUpload: report.FromUpload, ToUpload: report.ToUpload, FromDownload: report.FromDownload, ToDownload: report.ToDownload,
 			StartedAt: report.StartedAt, EndedAt: report.EndedAt,

@@ -4047,7 +4047,7 @@ func (r *Runner) agentCapabilities(kernelCapabilities []string) []string {
 		"agentlink_v1",
 		model.AgentCapabilityTrafficPolicy,
 		model.AgentCapabilityAuthorizationControl,
-		"offline_service_control_v1",
+		"offline_service_control_v1", "billing_rates_control_v1",
 		model.AgentCapabilityRuntimeUsers,
 		"runtime_users_snell_psk_control_v1",
 		model.AgentCapabilityStealth, model.RuntimeSecurityCapability, model.ProxyDSCPCapability,

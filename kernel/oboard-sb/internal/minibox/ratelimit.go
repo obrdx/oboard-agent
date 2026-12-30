@@ -104,6 +104,7 @@ type runtimeConfig struct {
 }
 
 type runtimeCounters struct {
+	meter                BillingMeter
 	epoch                string
 	upload               atomic.Int64
 	download             atomic.Int64
@@ -124,16 +125,17 @@ type runtimeUsagePeriod struct {
 }
 
 type TrafficCounter struct {
-	Key          string `json:"key"`
-	CounterEpoch string `json:"counter_epoch,omitempty"`
-	User         string `json:"user"`
-	Inbound      string `json:"inbound"`
-	UserID       int64  `json:"user_id"`
-	InboundID    int64  `json:"inbound_id,omitempty"`
-	PathID       int64  `json:"path_id,omitempty"`
-	PeriodKey    string `json:"period_key,omitempty"`
-	Upload       int64  `json:"upload_bytes"`
-	Download     int64  `json:"download_bytes"`
+	Billing      []BillingMark `json:"billing_marks,omitempty"`
+	Key          string        `json:"key"`
+	CounterEpoch string        `json:"counter_epoch,omitempty"`
+	User         string        `json:"user"`
+	Inbound      string        `json:"inbound"`
+	UserID       int64         `json:"user_id"`
+	InboundID    int64         `json:"inbound_id,omitempty"`
+	PathID       int64         `json:"path_id,omitempty"`
+	PeriodKey    string        `json:"period_key,omitempty"`
+	Upload       int64         `json:"upload_bytes"`
+	Download     int64         `json:"download_bytes"`
 }
 
 type TrafficCounterAcknowledgement struct {
@@ -346,16 +348,26 @@ func (s *runtimeState) currentWriteLimiter() *rate.Limiter {
 }
 
 func (s *runtimeState) addTraffic(upload, download int64) {
-	config := s.currentConfig()
+	s.currentConfig()
+	s.periodMu.Lock()
+	defer s.periodMu.Unlock()
+	config := s.loadedConfig()
 	policy := config.policy
 	if !policy.Billable || policy.UserID <= 0 {
 		return
 	}
+	c := config.counters
+	up, down := c.upload.Load(), c.download.Load()
+	if policy.Billing != nil {
+		c.meter.Select(policy.Billing, policy.InboundID, policy.PathID, s.now().Unix(), up, down)
+	}
 	if upload > 0 {
 		config.counters.upload.Add(upload)
+		upload = c.meter.Delta(up, up+upload, true)
 	}
 	if download > 0 {
 		config.counters.download.Add(download)
+		download = c.meter.Delta(down, down+download, false)
 	}
 	if s.usage != nil {
 		period := s.usage.period(policy.PeriodKey)
@@ -485,7 +497,10 @@ func (s *runtimeState) unacknowledged(config *runtimeConfig) int64 {
 	if s.usage != nil {
 		return s.usage.period(config.policy.PeriodKey).unacknowledged()
 	}
-	return runtimePositiveDifference(config.counters.upload.Load(), config.counters.acknowledgedUpload.Load()) + runtimePositiveDifference(config.counters.download.Load(), config.counters.acknowledgedDownload.Load())
+	s.periodMu.Lock()
+	defer s.periodMu.Unlock()
+	c := config.counters
+	return c.meter.Delta(c.acknowledgedUpload.Load(), c.upload.Load(), true) + c.meter.Delta(c.acknowledgedDownload.Load(), c.download.Load(), false)
 }
 
 func (s *runtimeState) acknowledge(checkpoint TrafficCounterAcknowledgement) {
@@ -521,9 +536,10 @@ func (s *runtimeState) acknowledge(checkpoint TrafficCounterAcknowledgement) {
 	config.counters.acknowledgedDownload.Store(download)
 	if s.usage != nil {
 		period := s.usage.period(checkpoint.PeriodKey)
-		period.acknowledgedUpload.Add(upload - previousUpload)
-		period.acknowledgedDownload.Add(download - previousDownload)
+		period.acknowledgedUpload.Add(config.counters.meter.Delta(previousUpload, upload, true))
+		period.acknowledgedDownload.Add(config.counters.meter.Delta(previousDownload, download, false))
 	}
+	config.counters.meter.Prune(upload, download)
 }
 
 func (u *runtimeUserUsage) period(periodKey string) *runtimeUsagePeriod {
@@ -562,20 +578,26 @@ func (s *runtimeState) updatePolicy(policy RuntimeUserLimit) {
 	s.periodMu.Lock()
 	defer s.periodMu.Unlock()
 	current := s.loadedPolicy()
+	if current.Billing != nil && (policy.Billing == nil || policy.Billing.Revision < current.Billing.Revision) {
+		policy.Billing = current.Billing
+	}
 	periodChanged := current.PeriodKey != "" && policy.PeriodKey != "" && current.PeriodKey != policy.PeriodKey
 	reset := periodChanged && (policy.PreviousPeriodKey == "" || policy.PreviousPeriodKey != current.PeriodKey)
 	s.storePolicyLocked(policy, reset)
 }
 
 func (s *runtimeState) snapshot() (TrafficCounter, bool) {
-	config := s.currentConfig()
+	s.currentConfig()
+	s.periodMu.Lock()
+	defer s.periodMu.Unlock()
+	config := s.loadedConfig()
 	upload := config.counters.upload.Load()
 	download := config.counters.download.Load()
 	if upload == 0 && download == 0 {
 		return TrafficCounter{}, false
 	}
 	policy := config.policy
-	return TrafficCounter{Key: s.key, CounterEpoch: config.counters.epoch, User: s.user, Inbound: s.inbound, UserID: policy.UserID, InboundID: policy.InboundID, PathID: policy.PathID, PeriodKey: policy.PeriodKey, Upload: upload, Download: download}, true
+	return TrafficCounter{Billing: append([]BillingMark(nil), config.counters.meter.Marks...), Key: s.key, CounterEpoch: config.counters.epoch, User: s.user, Inbound: s.inbound, UserID: policy.UserID, InboundID: policy.InboundID, PathID: policy.PathID, PeriodKey: policy.PeriodKey, Upload: upload, Download: download}, true
 }
 
 func (t *RateLimitTracker) Enabled() bool {
@@ -1194,6 +1216,7 @@ func mergeRuntimeIdentity(current, update RuntimeUserLimit, hasPolicy bool) Runt
 	current.CredentialStatus = update.CredentialStatus
 	if hasPolicy {
 		periodChanged := update.PeriodKey != "" && update.PeriodKey != current.PeriodKey
+		current.Billing = update.Billing
 		current.SpeedLimitMbps = update.SpeedLimitMbps
 		current.TrafficLimitBytes = update.TrafficLimitBytes
 		current.LeaseBytes = update.LeaseBytes

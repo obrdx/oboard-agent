@@ -593,6 +593,7 @@ func UserSnapshotDigest(snapshot *UserSnapshot) (string, error) {
 func userSnapshotContentDigest(snapshot *UserSnapshot) (string, error) {
 	stable := make([]UserInstallEntry, len(snapshot.Entries))
 	for i, entry := range snapshot.Entries {
+		entry.Policy.Billing = nil
 		entry.Policy.UsedBaselineBytes = 0
 		entry.Policy.LeaseBytes = 0
 		entry.Policy.ResetLeaseBytes = 0

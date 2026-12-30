@@ -101,6 +101,10 @@ type sshInboundCredential struct {
 }
 
 type sshInboundCounter struct {
+	branches             map[int64]*sshInboundCounter
+	branchID             int64
+	meter                model.BillingMeter
+	billingInbound       int64
 	mu                   sync.RWMutex
 	epoch                string
 	policy               model.TrafficRuntimePolicy
@@ -1124,7 +1128,7 @@ func (m *sshInboundManager) ensureSSHInboundCounters(inbound *managedSSHInbound,
 			m.usage[user.UserID] = usage
 		}
 		uid := user.UserID
-		inbound.counters[uid] = &sshInboundCounter{epoch: newTrafficCounterEpoch(), usage: usage, offlineAllows: func() bool { return inbound.offlineForUser(uid) }}
+		inbound.counters[uid] = &sshInboundCounter{billingInbound: inbound.plan.InboundID, epoch: newTrafficCounterEpoch(), usage: usage, offlineAllows: func() bool { return inbound.offlineForUser(uid) }}
 	}
 }
 
@@ -1293,7 +1297,7 @@ func newManagedSSHInbound(plan model.SSHInbound, usageByUser map[int64]*sshInbou
 			usage = &sshInboundUserUsage{periods: map[string]*sshInboundUsagePeriod{}}
 			usageByUser[user.UserID] = usage
 		}
-		counter := &sshInboundCounter{epoch: newTrafficCounterEpoch(), usage: usage, offlineAllows: func() bool { return inbound.offlineForUser(user.UserID) }}
+		counter := &sshInboundCounter{billingInbound: plan.InboundID, epoch: newTrafficCounterEpoch(), usage: usage, offlineAllows: func() bool { return inbound.offlineForUser(user.UserID) }}
 		if policy, ok := sshInboundPolicyForUser(plan.Policies, user.UserID); ok {
 			counter.setPolicy(policy)
 		}
@@ -1516,7 +1520,7 @@ func (m *managedSSHInbound) handleDirectTCPIP(connection *ssh.ServerConn, newCha
 	routeInboundTag := connection.Permissions.Extensions["oboard_route_inbound"]
 	routeAuthUser := connection.Permissions.Extensions["oboard_route_user"]
 	sourceIP := sourceIPFromNetAddr(connection.RemoteAddr())
-	counter := m.counterFor(userID)
+	counter := m.counterFor(userID).branch(pathID)
 	if counter == nil || !counter.allowNewConnection() {
 		_ = newChannel.Reject(ssh.Prohibited, "user traffic quota is exhausted")
 		return
@@ -1716,18 +1720,62 @@ func copySSHInboundTraffic(dst io.Writer, src io.Reader, counter *sshInboundCoun
 	}
 }
 
+// The SSH login selects a path before opening either TCP or UDP channels.
+// All branches share the parent budget, but have independent raw checkpoints.
+func (c *sshInboundCounter) branch(id int64) *sshInboundCounter {
+	if c == nil || id == 0 {
+		return c
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.branches == nil {
+		c.branches = map[int64]*sshInboundCounter{}
+	}
+	if child := c.branches[id]; child != nil {
+		return child
+	}
+	child := &sshInboundCounter{branchID: id, billingInbound: c.billingInbound, usage: c.usage, epoch: newTrafficCounterEpoch(), offlineAllows: c.offlineAllows}
+	child.setPolicy(c.policy)
+	c.branches[id] = child
+	return child
+}
+
+func (c *sshInboundCounter) eachStream(key string, visit func(string, *sshInboundCounter)) {
+	visit(key, c)
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for path, child := range c.branches {
+		visit(fmt.Sprintf("%s:path:%d", key, path), child)
+	}
+}
 func (c *sshInboundCounter) setPolicy(policy model.TrafficRuntimePolicy) {
 	c.mu.Lock()
 	previous := c.policy
+	if previous.Billing != nil && (policy.Billing == nil || policy.Billing.Revision < previous.Billing.Revision) {
+		policy.Billing = previous.Billing
+	}
 	periodChanged := previous.PeriodKey != "" && policy.PeriodKey != "" && previous.PeriodKey != policy.PeriodKey
 	if periodChanged && (policy.PreviousPeriodKey == "" || policy.PreviousPeriodKey != previous.PeriodKey) {
 		c.resetCountersLocked()
 	}
+	if c.branchID > 0 && policy.Billing != nil {
+		policy.PathID = 0
+		for _, rate := range policy.Billing.Rates {
+			if rate.InboundID == c.billingInbound && rate.PathID == c.branchID {
+				policy.PathID = c.branchID
+				break
+			}
+		}
+	}
 	c.policy = policy
+	for _, child := range c.branches {
+		child.setPolicy(policy)
+	}
 	c.mu.Unlock()
 }
 
 func (c *sshInboundCounter) resetCountersLocked() {
+	c.meter = model.BillingMeter{}
 	c.epoch = newTrafficCounterEpoch()
 	c.upload.Store(0)
 	c.download.Store(0)
@@ -1897,11 +1945,18 @@ func (c *sshInboundCounter) addTraffic(upload bool, bytes int64) {
 	if bytes <= 0 {
 		return
 	}
-	policy := c.currentPolicy()
+	c.currentPolicy()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	policy := c.policy
+	u, d := c.upload.Load(), c.download.Load()
+	c.meter.Select(policy.Billing, c.billingInbound, policy.PathID, time.Now().Unix(), u, d)
 	if upload {
 		c.upload.Add(bytes)
+		bytes = c.meter.Delta(u, u+bytes, true)
 	} else {
 		c.download.Add(bytes)
+		bytes = c.meter.Delta(d, d+bytes, false)
 	}
 	if c.usage != nil {
 		period := c.usage.period(policy.PeriodKey)
@@ -1945,16 +2000,19 @@ func (c *sshInboundCounter) acknowledge(checkpoint trafficCounterCheckpoint) {
 	c.acknowledgedDownload.Store(download)
 	if c.usage != nil {
 		period := c.usage.period(checkpoint.PeriodKey)
-		period.acknowledgedUpload.Add(upload - previousUpload)
-		period.acknowledgedDownload.Add(download - previousDownload)
+		period.acknowledgedUpload.Add(c.meter.Delta(previousUpload, upload, true))
+		period.acknowledgedDownload.Add(c.meter.Delta(previousDownload, download, false))
 	}
+	c.meter.Prune(upload, download)
 }
 
 func (c *sshInboundCounter) unacknowledged(periodKey string) int64 {
 	if c.usage != nil {
 		return c.usage.period(periodKey).unacknowledged()
 	}
-	return positiveDifference(c.upload.Load(), c.acknowledgedUpload.Load()) + positiveDifference(c.download.Load(), c.acknowledgedDownload.Load())
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.meter.Delta(c.acknowledgedUpload.Load(), c.upload.Load(), true) + c.meter.Delta(c.acknowledgedDownload.Load(), c.download.Load(), false)
 }
 
 func (u *sshInboundUserUsage) period(periodKey string) *sshInboundUsagePeriod {
@@ -2012,11 +2070,17 @@ func (m *sshInboundManager) snapshot() []trafficSnapshotItem {
 		inbound.authMu.RUnlock()
 		inbound.countersMu.RLock()
 		for userID, counter := range inbound.counters {
-			periodKey, epoch, upload, download := counter.snapshotState()
-			if upload == 0 && download == 0 {
-				continue
-			}
-			items = append(items, trafficSnapshotItem{Key: fmt.Sprintf("ssh-inbound:%d:user:%d", inboundID, userID), Source: trafficSourceSSH, CounterEpoch: epoch, UserID: userID, InboundID: inboundID, PeriodKey: periodKey, Upload: upload, Download: download})
+			counter.eachStream(fmt.Sprintf("ssh-inbound:%d:user:%d", inboundID, userID), func(key string, counter *sshInboundCounter) {
+				counter.mu.RLock()
+				periodKey, epoch, upload, download := counter.policy.PeriodKey, counter.epoch, counter.upload.Load(), counter.download.Load()
+				marks := append([]model.BillingMark(nil), counter.meter.Marks...)
+				path := counter.policy.PathID
+				counter.mu.RUnlock()
+				if upload == 0 && download == 0 {
+					return
+				}
+				items = append(items, trafficSnapshotItem{Billing: marks, Key: key, PathID: path, Source: trafficSourceSSH, CounterEpoch: epoch, UserID: userID, InboundID: inboundID, PeriodKey: periodKey, Upload: upload, Download: download})
+			})
 		}
 		inbound.countersMu.RUnlock()
 	}
@@ -2047,9 +2111,11 @@ func (m *sshInboundManager) updatePolicies(policies map[string]interface{}, ackn
 		inbound.countersMu.RLock()
 		for userID, counter := range inbound.counters {
 			key := fmt.Sprintf("ssh-inbound:%d:user:%d", inboundID, userID)
-			if checkpoint, ok := acknowledged[key]; ok {
-				counter.acknowledge(checkpoint)
-			}
+			counter.eachStream(key, func(key string, counter *sshInboundCounter) {
+				if checkpoint, ok := acknowledged[key]; ok {
+					counter.acknowledge(checkpoint)
+				}
+			})
 		}
 		inbound.countersMu.RUnlock()
 		for _, policy := range parsed {
