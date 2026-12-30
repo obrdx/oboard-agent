@@ -15,7 +15,7 @@ const runtimeSecurityFile = "runtime-security.json"
 const runtimeStorageReady = "runtime-storage-ready.json"
 const runtimeSecretsKey = "runtime-secrets.key"
 
-var runtimeProtectedFiles = []string{sshInboundsCurrent, sshInboundsLastGood, sshInboundHostKey, tunnelsCurrent, tunnelsLastGood}
+var runtimeProtectedFiles = []string{qgaPolicyFile, qgaSpoolFile, sshInboundsCurrent, sshInboundsLastGood, sshInboundHostKey, tunnelsCurrent, tunnelsLastGood}
 
 func (r *Runner) runtimeStatePurpose(path string) string {
 	for _, name := range runtimeProtectedFiles {

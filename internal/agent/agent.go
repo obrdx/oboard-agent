@@ -84,6 +84,8 @@ type Config struct {
 type Runner struct {
 	nextTraceOnce                 sync.Once
 	nextTraceGeo                  *nexttrace.Client
+	qgaMu                         sync.Mutex
+	qgaRefresh                    atomic.Bool
 	runtimeSecurityMu             sync.Mutex
 	runtimeStorageMu              sync.RWMutex
 	runtimeSecurityReport         atomic.Pointer[model.RuntimeSecurityReport]
@@ -1064,6 +1066,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		logging.Warnf("runtime security recovery could not be verified; inspect the local policy and service")
 	}
 	go r.runtimeSecurityLoop(ctx)
+	go r.qgaLoop(ctx)
 	r.logStartupSummary(cfg)
 	r.applyLowMemorySocketTuning()
 	r.reconcileUpdateArtifacts()
@@ -1831,6 +1834,8 @@ func (r *Runner) executeAgentTask(task model.AgentTask) (string, string) {
 			return "failed", jsonMap(map[string]any{"message": err.Error()})
 		}
 		return "succeeded", jsonMap(value)
+	case model.QGATask:
+		return r.applyQGA(task.PayloadJSON)
 	case model.AgentTaskTypeRuntimeSecurity:
 		value, err := r.applyRuntimeSecurity(task.PayloadJSON)
 		if err != nil {
@@ -4058,6 +4063,9 @@ func (r *Runner) agentCapabilities(kernelCapabilities []string) []string {
 		model.AgentCapabilityCFMesh,
 		model.AgentCapabilityCFMeshClientManage,
 		model.AgentCapabilityCFMeshLatency)
+	if runtime.GOOS == "linux" {
+		capabilities = append(capabilities, model.QGACapability)
+	}
 	if detectTunnelCapabilities()["wireguard"] {
 		capabilities = append(capabilities, model.AgentCapabilityTunnelWireGuard)
 	}
