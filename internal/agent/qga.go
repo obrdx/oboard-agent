@@ -106,6 +106,13 @@ type qgaRecord struct {
 	Message   json.RawMessage `json:"MESSAGE"`
 }
 
+func startQGAFollow(ctx context.Context, cursor string, since int64) (<-chan qgaRecord, context.CancelFunc) {
+	follow, cancel := context.WithCancel(ctx)
+	records := make(chan qgaRecord, 32)
+	go qgaFollow(follow, cursor, since, records)
+	return records, cancel
+}
+
 func qgaFollow(ctx context.Context, cursor string, since int64, records chan<- qgaRecord) {
 	defer close(records)
 	args := []string{"--no-pager", "--quiet", "--output=json", "--follow", "--no-tail", "--output-fields=MESSAGE", "_EXE=/usr/bin/qemu-ga", "_EXE=/usr/sbin/qemu-ga"}
@@ -234,13 +241,16 @@ func (r *Runner) qgaLoop(ctx context.Context) {
 	}
 	var nextStorageNotice time.Time
 	var status model.QGAStatus
-	var records chan qgaRecord
+	var records <-chan qgaRecord
 	var stop context.CancelFunc
-	defer func() {
+	stopFollow := func() {
 		if stop != nil {
 			stop()
+			stop = nil
+			records = nil
 		}
-	}()
+	}
+	defer stopFollow()
 	var nextCheck, nextSend time.Time
 	var expected string
 	tick := time.NewTicker(time.Second)
@@ -252,7 +262,7 @@ func (r *Runner) qgaLoop(ctx context.Context) {
 			return
 		case rec, ok := <-records:
 			if !ok {
-				records = nil
+				stopFollow()
 				status.Journal = "unavailable"
 				nextSend = time.Time{}
 				continue
@@ -296,17 +306,10 @@ func (r *Runner) qgaLoop(ctx context.Context) {
 						q.Since = now.Unix()
 						dirty = true
 					}
-					if stop != nil {
-						stop()
-					}
-					var follow context.Context
-					follow, stop = context.WithCancel(ctx)
-					records = make(chan qgaRecord, 32)
 					expected = q.Cursor
-					go qgaFollow(follow, q.Cursor, q.Since, records)
+					records, stop = startQGAFollow(ctx, q.Cursor, q.Since)
 				} else if status.Journal != "partial" && records != nil {
-					stop()
-					records = nil
+					stopFollow()
 				}
 				if err == nil && !req.Policy.Monitor && q.Since != 0 {
 					q.Since = 0

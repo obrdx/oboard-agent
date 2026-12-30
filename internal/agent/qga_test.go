@@ -2,12 +2,50 @@ package agent
 
 import (
 	"encoding/json"
-	"github.com/OboardProject/oboard-agent/internal/model"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/OboardProject/oboard-agent/internal/model"
 )
+
+func TestQGAFollowCancellation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("journalctl fixture requires /bin/sh")
+	}
+	dir := t.TempDir()
+	script := `#!/bin/sh
+echo '{"__CURSOR":"ready"}'
+exec /bin/sleep 30
+`
+	if err := os.WriteFile(filepath.Join(dir, "journalctl"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	records, stop := startQGAFollow(t.Context(), "", 1)
+	defer stop()
+	select {
+	case rec := <-records:
+		if rec.Cursor != "ready" {
+			t.Fatal("journal follower exited before reporting readiness")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("journal follower did not start")
+	}
+	stop()
+	select {
+	case _, ok := <-records:
+		if ok {
+			t.Fatal("unexpected journal record after cancellation")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("journal follower did not exit on cancellation")
+	}
+}
 
 func TestQGAEvidence(t *testing.T) {
 	ts := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
