@@ -4326,6 +4326,14 @@ func singBoxIdentity(binary string, timeout time.Duration) (string, []string) {
 	return formatCoreVersion(out), parseKernelCapabilities(out)
 }
 
+// Bounds for the kernel-reported capability list; kept equal to the
+// Controller's so a growing kernel list is never truncated before the Agent
+// merges its own capabilities.
+const (
+	maxKernelCapabilities     = 256
+	maxKernelCapabilityLength = 64
+)
+
 func parseKernelCapabilities(out string) []string {
 	out = strings.TrimSpace(out)
 	if !strings.HasPrefix(out, "{") {
@@ -4338,10 +4346,10 @@ func parseKernelCapabilities(out string) []string {
 		return nil
 	}
 	seen := map[string]bool{}
-	result := make([]string, 0, len(payload.Capabilities))
+	result := make([]string, 0, min(len(payload.Capabilities), maxKernelCapabilities))
 	for _, capability := range payload.Capabilities {
 		capability = strings.TrimSpace(capability)
-		if capability == "" || len(capability) > 64 || seen[capability] || len(result) >= 64 {
+		if capability == "" || len(capability) > maxKernelCapabilityLength || seen[capability] || len(result) >= maxKernelCapabilities {
 			continue
 		}
 		seen[capability] = true
